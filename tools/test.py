@@ -14,7 +14,10 @@ BIN = os.path.join(ROOT, "build", "hdlpdes")
 NL = os.path.join(ROOT, "designs", "netlists")
 
 DESIGNS = ["s9234", "s38417", "fir16", "mac4", "crc_bank", "picorv32", "picorv32_rand"]
-RTL_DESIGNS = ["mac4_rtl", "crc_bank_rtl", "systolic8_rtl", "picorv32_rand_rtl", "picorv32_mc4_rtl"]
+RTL_DESIGNS = ["mac4_rtl", "crc_bank_rtl", "systolic8_rtl", "picorv32_rand_rtl", "picorv32_mc4_rtl",
+               "mdsoc_2x2_rtl"]
+# multi-clock designs run with uneven clock ratios
+DESIGN_ARGS = {"mdsoc_2x2_rtl": ["--clock-ratio", "clk=2,clk_d1=3,clk_link=1"]}
 CONFIGS = [
     # (threads, lps, partition, cancel, delay, window_cycles[, extra args])
     (1, 1, "multilevel", "aggressive", "typed", 4),
@@ -41,7 +44,8 @@ RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
 
 
 def seq(design, extra):
-    cmd = [BIN, "sim", os.path.join(NL, design + ".net"), "--cycles", "300", "--json", "-"] + extra
+    cmd = [BIN, "sim", os.path.join(NL, design + ".net"), "--cycles", "300", "--json", "-"] + extra + \
+        DESIGN_ARGS.get(design, [])
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     return json.loads(out.stdout.strip().splitlines()[-1])["seq"]
 
@@ -49,7 +53,7 @@ def seq(design, extra):
 def main():
     quick = "--quick" in sys.argv
     designs = DESIGNS[:2] if quick else DESIGNS
-    rtl = RTL_DESIGNS[2:4] if quick else RTL_DESIGNS
+    rtl = RTL_DESIGNS[2:4] + RTL_DESIGNS[-1:] if quick else RTL_DESIGNS
     fails = 0
     for d in rtl:
         ev, lv = seq(d, ["--sched", "event"]), seq(d, ["--sched", "levelized"])
@@ -64,7 +68,7 @@ def main():
         cmd = [BIN, "sim", os.path.join(NL, d + ".net"), "--kernel", "tw", "--threads", str(t),
                "--lps", str(l), "--partition", p, "--cancel", c, "--delay", dl,
                "--window-cycles", str(w), "--cycles", "300" if d.endswith("_rtl") else "120",
-               "--verify", "--json", "-"] + extra
+               "--verify", "--json", "-"] + extra + DESIGN_ARGS.get(d, [])
         try:
             out = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             js = json.loads(out.stdout.strip().splitlines()[-1])

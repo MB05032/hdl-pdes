@@ -167,33 +167,37 @@ class LP {
       if (readHere) ns_[n].info |= 0x80;
       // A remote net whose every local reader is a flop data pin clocked by the global
       // clock is only observed at clock edges: stragglers on it can be absorbed.
-      if (readHere && (d < 0 || part.gateLP[d] != id) && nl.inputIndex[n] < 0 && nl.clockNet >= 0) {
-        int pol = -1;
-        for (uint32_t j = nl.readStart[n]; j < nl.readStart[n + 1] && pol != 2; j++) {
+      if (readHere && (d < 0 || part.gateLP[d] != id) && nl.inputIndex[n] < 0 && !nl.clocks.empty()) {
+        int key = -1;  // 2 * clock + polarity shared by every local reader, or -2
+        for (uint32_t j = nl.readStart[n]; j < nl.readStart[n + 1] && key != -2; j++) {
           uint32_t g = nl.readList[j];
           if (part.gateLP[g] != id) continue;
           const Gate& G = nl.gates[g];
-          int p = (G.type == G_DFFN || G.type == W_DFFN) ? 1 : 0;
-          bool ok = isFlop(G.type) && (int64_t)nl.clockOf(G) == nl.clockNet && nl.clockOf(G) != n;
-          pol = !ok || (pol >= 0 && pol != p) ? 2 : p;
+          uint32_t ck = isFlop(G.type) ? nl.clockOf(G) : n;
+          int c = ck != n ? nl.clockIndex[ck] : -1;
+          int k = c < 0 ? -2 : 2 * c + ((G.type == G_DFFN || G.type == W_DFFN) ? 1 : 0);
+          key = k == -2 || (key >= 0 && key != k) ? -2 : k;
         }
-        if (pol == 0 || pol == 1) {
+        if (key >= 0 && key < 65535) {
           if (absorb_.empty()) {
             absorb_.assign(N, 0);
             lastAbsorbTs_.assign(N, -1);
           }
-          absorb_[n] = (uint8_t)(1 + pol);  // 1: rising-edge readers, 2: falling-edge
+          absorb_[n] = (uint16_t)(1 + key);
         }
       }
       if (readHere && nl.inputIndex[n] >= 0) readsInput[nl.inputIndex[n]] = 1;
     }
     for (uint32_t i = 0; i < nl.inputs.size(); i++)
-      if (readsInput[i]) myInputs_.push_back(i);
+      if (readsInput[i]) {
+        myInputs_.push_back(i);
+        int c = cfg.stim.inputClock(nl, i);
+        if (std::find(myClocks_.begin(), myClocks_.end(), c) == myClocks_.end()) myClocks_.push_back(c);
+      }
     for (uint32_t l = 0; l < part.numLPs; l++)
       if (srcSeen[l]) sources.push_back(l);
 
-    H_ = cfg.stim.halfPeriod;
-    horizon_ = std::max<Time>(nl.maxDelay, H_);
+    horizon_ = std::max<Time>(nl.maxDelay, cfg.stim.maxH(nl));
     wheel_.init(horizon_);
     outbox_.resize(part.numLPs);
     // Every LP processes timestep 0 (initial evaluation of all its gates).
@@ -440,19 +444,13 @@ class LP {
   }
 
   void applyStim(Time t) {
-    int64_t k = t / H_;
     for (auto i : myInputs_)
-      if (cfg_.stim.changesAt(nl_, i, k)) apply(t, nl_.inputs[i], M::stim(nl_, cfg_.stim, i, k));
-    if (!myInputs_.empty() && t + H_ < cfg_.endTime) wheel_.push(t + H_, LocalEv{0, K_STIM, 0});
+      if (cfg_.stim.changesAt(nl_, i, t)) apply(t, nl_.inputs[i], M::stim(nl_, cfg_.stim, i, t));
+    if (myInputs_.empty()) return;
+    Time tn = cfg_.stim.next(t, myClocks_);
+    if (tn < cfg_.endTime) wheel_.push(tn, LocalEv{0, K_STIM, 0});
   }
 
-  // First clock edge strictly after ts of the given polarity (clock = phase & 1, so
-  // rising edges are at odd phases and falling edges at even phases >= 2).
-  Time nextEdge(Time ts, bool falling) const {
-    int64_t k = ts / H_ + 1;
-    if ((k & 1) == (falling ? 1 : 0)) k++;
-    return k * H_;
-  }
   // An absorbed message m (true time m.ts - m.shift) must still take effect before
   // any later message e on the same net with true time inside (m.ts - m.shift, m.ts):
   // move m forward to e.ts (still no sampling edge in between; ids, i.e. the sender's
@@ -471,7 +469,8 @@ class LP {
 
   bool absorbable(const Msg& e) const {
     if (!absorbEnabled_ || absorb_.empty() || !absorb_[e.net]) return false;
-    if (lvt_ + 1 >= nextEdge(e.ts, absorb_[e.net] == 2)) return false;
+    const int key = absorb_[e.net] - 1;  // first sampling edge of the readers' clock after e
+    if (lvt_ + 1 >= cfg_.stim.nextEdge(e.ts, key >> 1, key & 1)) return false;
     if (lvt_ + 1 - e.ts > 65535) return false;
     // Keep per-net order exact. Re-timing must not move e past another message on the
     // same net: neither a pending one, nor one already executed after e's timestamp
@@ -487,7 +486,7 @@ class LP {
   }
 
   Time localSendTs(Time ts, const LocalEv& e) const {
-    return e.kind == K_STIM ? ts - H_ : ts - ns_[e.net].delay();
+    return e.kind == K_STIM ? cfg_.stim.prev(ts, myClocks_) : ts - ns_[e.net].delay();
   }
 
   void send(uint32_t dst, Time ts, Time sendTs, uint32_t net, V v) {
@@ -575,7 +574,7 @@ class LP {
       if (te >= t && te <= oldLvt) wheel_.push(te, LocalEv{u.idx, K_SIG, u.newv});
     }
     {
-      Time ks = (t + H_ - 1) / H_ * H_;  // first stimulus phase >= t
+      Time ks = t <= 0 ? 0 : cfg_.stim.next(t - 1, myClocks_);  // first stimulus time >= t
       if (ks <= oldLvt && !myInputs_.empty()) wheel_.push(ks, LocalEv{0, K_STIM, 0});
     }
     // 3. Messages executed at >= t return to the pending set.
@@ -622,16 +621,17 @@ class LP {
   uint32_t step_ = 0;
   Time maxDelay_ = 1;
   std::vector<uint32_t> owned_, myInputs_;
+  std::vector<int> myClocks_;  // clocks whose edges schedule this LP's stimulus
   std::vector<uint32_t> ltStart_, ltList_, rdStart_, rdList_;
   std::vector<uint32_t> changed_, dirty_;
-  std::vector<uint8_t> absorb_;               // per net: 0 no, 1/2 flop-only readers (rise/fall)
+  std::vector<uint16_t> absorb_;  // per net: 0 no, else 1 + 2*clock + falling (flop-only readers)
   std::vector<Time> lastAbsorbTs_;            // per net: latest re-timed timestamp
   bool absorbEnabled_ = true;
   std::vector<uint16_t> level_;               // levelized mode: comb level within this LP
   std::vector<std::vector<uint32_t>> lq_;     // levelized mode: dirty cells per level
   std::vector<uint32_t> lateFlops_;
 
-  Time H_ = 1, horizon_ = 1;
+  Time horizon_ = 1;
   TimingWheel<LocalEv> wheel_;  // LP-local events (bounded lookahead)
   Time wheelFloor_ = 0;         // no local event is earlier than this
   std::vector<Msg> heap_;       // messages from other LPs

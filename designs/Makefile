@@ -5,9 +5,12 @@ NL := netlists
 RTL_DESIGNS := mac4 fir16 crc_bank systolic8
 RTL_ONLY := systolic16
 CPU_DESIGNS := picorv32_rand picorv32_mc4
+MDSOC := mdsoc_2x2 mdsoc_2x4 mdsoc_4x2
 ISCAS := s9234 s35932 s38417 s38584
 GATE := $(RTL_DESIGNS:%=$(NL)/%.net) $(NL)/picorv32.net $(CPU_DESIGNS:%=$(NL)/%.net) $(ISCAS:%=$(NL)/%.net)
-WORD := $(RTL_DESIGNS:%=$(NL)/%_rtl.net) $(RTL_ONLY:%=$(NL)/%_rtl.net) $(CPU_DESIGNS:%=$(NL)/%_rtl.net)
+WORD := $(RTL_DESIGNS:%=$(NL)/%_rtl.net) $(RTL_ONLY:%=$(NL)/%_rtl.net) $(CPU_DESIGNS:%=$(NL)/%_rtl.net) \
+        $(MDSOC:%=$(NL)/%_rtl.net)
+MDLIB = rtl/mdsoc_lib.v rtl/picorv32_rand.v $(PICO)
 PICO := third_party/picorv32/picorv32.v
 
 all: $(GATE) $(WORD)
@@ -34,6 +37,16 @@ $(NL)/picorv32_mc4_rtl.json: rtl/picorv32_mc4.v rtl/picorv32_rand.v $(PICO) $(TO
 
 $(NL)/picorv32_mc4.json: rtl/picorv32_mc4.v rtl/picorv32_rand.v $(PICO) $(TOOLS)/synth.sh
 	$(TOOLS)/synth.sh picorv32_mc4 $@ rtl/picorv32_mc4.v rtl/picorv32_rand.v $(PICO)
+
+# multi-die SoCs: rtl/mdsoc_<dies>x<cores>.v is generated
+$(MDSOC:%=rtl/%.v): rtl/mdsoc_%.v: $(TOOLS)/gen_mdsoc.py
+	python3 $(TOOLS)/gen_mdsoc.py $(subst x, ,$*) --out $@
+
+$(NL)/mdsoc_%_rtl.json: rtl/mdsoc_%.v $(MDLIB) $(TOOLS)/synth_word.sh
+	$(TOOLS)/synth_word.sh mdsoc_$* $@ $< $(MDLIB)
+
+$(NL)/mdsoc_%.json: rtl/mdsoc_%.v $(MDLIB) $(TOOLS)/synth.sh
+	$(TOOLS)/synth.sh mdsoc_$* $@ $< $(MDLIB)
 
 $(NL)/%_rtl.net: $(NL)/%_rtl.json $(TOOLS)/yosys2wnet.py
 	python3 $(TOOLS)/yosys2wnet.py $< $* $@

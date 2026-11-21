@@ -111,7 +111,8 @@ def main():
     ap.add_argument("--target-sec", type=float, default=0.6,
                     help="calibrate cycles so the sequential run takes about this long")
     ap.add_argument("--threads", type=int, default=os.cpu_count())
-    ap.add_argument("--delay", default="typed")
+    ap.add_argument("--delay", default=None,
+                    help="delay model; default: typed for gate level, unit for RTL")
     ap.add_argument("--out", default=os.path.join(ROOT, "results", time.strftime("%Y%m%d-%H%M%S")))
     ap.add_argument("--verilator", action="store_true", help="also time Verilator on RTL designs")
     a = ap.parse_args()
@@ -121,14 +122,14 @@ def main():
         designs += {"gate": DEFAULT_DESIGNS, "rtl": RTL_DESIGNS}.get(d, [d])
     os.makedirs(a.out, exist_ok=True)
     meta = {"suites": suites, "designs": designs, "reps": a.reps, "threads": a.threads,
-            "delay": a.delay, "cpus": os.cpu_count(), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "delay": a.delay or "default (typed gate / unit RTL)", "cpus": os.cpu_count(), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
             "host": os.uname().nodename and "local", "kernel": os.uname().release}
     json.dump(meta, open(os.path.join(a.out, "meta.json"), "w"), indent=1)
     log = open(os.path.join(a.out, "runs.jsonl"), "a")
 
     for d in designs:
         cycles = calibrate(d, a.target_sec)
-        common = ["--cycles", cycles, "--delay", a.delay]
+        common = ["--cycles", cycles] + (["--delay", a.delay] if a.delay else [])
         seqs = [run(d, ["--kernel", "seq"] + common) for _ in range(a.reps)]
         seq_t = statistics.median(s["seq"]["wall_sec"] for s in seqs)
         sig = seqs[0]["seq"]["signature"]

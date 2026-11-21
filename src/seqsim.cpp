@@ -25,7 +25,9 @@ SeqResult runSeq(const Netlist& nl, const SimConfig& cfg, const SeqOptions& opt)
   };
   SeqResult r;
   const uint32_t N = nl.numNets;
-  const Time H = cfg.stim.halfPeriod;
+  const Time H0 = cfg.stim.H(0);
+  std::vector<int> allClocks;
+  for (size_t c = 0; c < std::max<size_t>(1, nl.clocks.size()); c++) allClocks.push_back((int)c);
   std::vector<NS> ns(N, NS{});
   for (uint32_t n = 0; n < N; n++) ns[n].val = ns[n].proj = M::init(nl, n, cfg.xinit);
   std::vector<uint32_t> gstamp(nl.gates.size(), 0);
@@ -65,10 +67,9 @@ SeqResult runSeq(const Netlist& nl, const SimConfig& cfg, const SeqOptions& opt)
   };
 
   double t0 = nowSec();
-  int64_t k = 0;  // next stimulus phase
+  Time tStim = 0;  // next stimulus time
   Time t = 0;
   for (;;) {
-    Time tStim = k * H;
     Time tw = wheel.next(t);
     t = std::min(tStim, tw);
     if (t >= cfg.endTime) break;
@@ -78,14 +79,14 @@ SeqResult runSeq(const Netlist& nl, const SimConfig& cfg, const SeqOptions& opt)
     dirty.clear();
 
     if (t == tStim) {
-      if (opt.poDump && (k & 1)) {  // rising edge: sample settled outputs first
-        fprintf(opt.poDump, "%lld ", (long long)(k >> 1));
+      if (opt.poDump && t % H0 == 0 && ((t / H0) & 1)) {  // primary rising edge: sample first
+        fprintf(opt.poDump, "%lld ", (long long)((t / H0) >> 1));
         M::dumpPO(nl, ns.data(), opt.poDump);
         fputc('\n', opt.poDump);
       }
       for (uint32_t i = 0; i < nl.inputs.size(); i++)
-        if (cfg.stim.changesAt(nl, i, k)) apply(nl.inputs[i], M::stim(nl, cfg.stim, i, k));
-      k++;
+        if (cfg.stim.changesAt(nl, i, t)) apply(nl.inputs[i], M::stim(nl, cfg.stim, i, t));
+      tStim = cfg.stim.next(t, allClocks);
     }
     auto& b = wheel.bucket(t);
     r.events += b.size();

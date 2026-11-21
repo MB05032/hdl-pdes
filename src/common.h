@@ -2,7 +2,9 @@
 #pragma once
 #include <chrono>
 #include <cstdint>
+#include <algorithm>
 #include <limits>
+#include <vector>
 
 #include "netlist.h"
 
@@ -86,23 +88,64 @@ inline uint8_t evalComb(const Gate& g, const uint32_t* in, V&& val) {
   }
 }
 
-// Deterministic primary-input stimulus. Time advances in phases of length H (half a
-// clock period). At even phases the clock falls and data inputs take new random
-// values for cycle k/2; at odd phases the clock rises. Reset is asserted for the
-// first `resetCycles` cycles.
+// Deterministic primary-input stimulus over one or more clocks.
+//
+// Clock c (index into Netlist::clocks; 0 = primary) has half period H(c) =
+// halfPeriod * ratio[c]. Its phase k = t / H(c): the clock is k & 1, so it rises at odd
+// phases and falls at even ones. Each data input belongs to a clock domain
+// (Netlist::inputDomain) and takes new random values at that clock's falling edges
+// (even phases), for that domain's cycle k / 2. Reset follows the primary clock and is
+// asserted long enough to cover `resetCycles` cycles of the slowest clock. A single
+// clock with ratio 1 gives the original single-clock schedule.
 struct Stimulus {
-  Time halfPeriod = 10;
+  Time halfPeriod = 10;          // base half period (a clock with ratio 1)
   uint64_t seed = 1;
   uint32_t resetCycles = 4;
+  std::vector<uint32_t> ratio;   // per clock; empty = all 1
 
-  // Value of input `idx` (index into Netlist::inputs) during phase `k`.
-  uint8_t value(const Netlist& nl, uint32_t idx, int64_t k) const {
+  Time H(int c) const {
+    return halfPeriod * (Time)(c >= 0 && c < (int)ratio.size() ? ratio[c] : 1);
+  }
+  Time maxH(const Netlist& nl) const {
+    Time m = H(0);
+    for (size_t c = 0; c < nl.clocks.size(); c++) m = std::max(m, H((int)c));
+    return m;
+  }
+  // Reset is released after this many primary-clock cycles.
+  int64_t resetCycles0(const Netlist& nl) const {
+    Time h0 = H(0), hm = maxH(nl);
+    return (int64_t)resetCycles * ((hm + h0 - 1) / h0);
+  }
+  // Clock whose edges drive input idx: the clock itself, the primary clock for
+  // reset, else the input's domain.
+  int inputClock(const Netlist& nl, uint32_t idx) const {
     uint32_t net = nl.inputs[idx];
-    if ((int64_t)net == nl.clockNet) return (uint8_t)(k & 1);
-    int64_t cycle = k >> 1;
+    if (nl.clockIndex[net] >= 0) return nl.clockIndex[net];
+    if ((int64_t)net == nl.resetNet) return 0;
+    return nl.inputDomain[idx];
+  }
+  // Does input idx change at time t?
+  bool changesAt(const Netlist& nl, uint32_t idx, Time t) const {
+    uint32_t net = nl.inputs[idx];
+    int c = inputClock(nl, idx);
+    Time h = H(c);
+    if (t % h) return false;
+    return nl.clockIndex[net] >= 0 || ((t / h) & 1) == 0;
+  }
+  // Data cycle of input idx at a time where it changes.
+  int64_t cycleOf(const Netlist& nl, uint32_t idx, Time t) const {
+    return (t / H(inputClock(nl, idx))) >> 1;
+  }
+  // Value of 1-bit input idx at a time t where it changes (gate level; clock; reset).
+  uint8_t value(const Netlist& nl, uint32_t idx, Time t) const {
+    uint32_t net = nl.inputs[idx];
+    int c = nl.clockIndex[net];
+    if (c >= 0) return (uint8_t)((t / H(c)) & 1);
+    int64_t cycle = cycleOf(nl, idx, t);
     if ((int64_t)net == nl.resetNet)
-      return (uint8_t)(cycle < (int64_t)resetCycles ? nl.resetActive : !nl.resetActive);
-    return (uint8_t)((group(idx >> 6, cycle) >> (idx & 63)) & 1);
+      return (uint8_t)(cycle < resetCycles0(nl) ? nl.resetActive : !nl.resetActive);
+    uint64_t bit = nl.inputBitBase.empty() ? idx : nl.inputBitBase[idx];
+    return (uint8_t)((group(bit >> 6, cycle) >> (bit & 63)) & 1);
   }
   // Random data bits for global input bits [64g, 64g + 64) during `cycle`. Bit i of the
   // stimulus is bit (i % 64) of group(i / 64), so gate-level netlists (one input per
@@ -110,10 +153,32 @@ struct Stimulus {
   uint64_t group(uint64_t g, int64_t cycle) const {
     return mix64(seed * 0xff51afd7ed558ccdull ^ (g << 32) ^ (uint64_t)cycle);
   }
-  // Does input `idx` possibly change at phase k?
-  bool changesAt(const Netlist& nl, uint32_t idx, int64_t k) const {
-    if ((int64_t)nl.inputs[idx] == nl.clockNet) return true;
-    return (k & 1) == 0;
+  // First stimulus time strictly after t among the given clocks.
+  template <class C>
+  Time next(Time t, const C& clocks) const {
+    Time best = kTimeInf;
+    for (int c : clocks) {
+      Time h = H(c);
+      best = std::min(best, (t / h + 1) * h);
+    }
+    return best;
+  }
+  // Last stimulus time strictly before t among the given clocks (0 if none).
+  template <class C>
+  Time prev(Time t, const C& clocks) const {
+    Time best = 0;
+    for (int c : clocks) {
+      Time h = H(c);
+      if (t > 0) best = std::max(best, ((t - 1) / h) * h);
+    }
+    return best;
+  }
+  // First edge of clock c with the given polarity strictly after t.
+  Time nextEdge(Time t, int c, bool falling) const {
+    Time h = H(c);
+    int64_t k = t / h + 1;
+    if ((k & 1) == (falling ? 1 : 0)) k++;
+    return k * h;
   }
 };
 

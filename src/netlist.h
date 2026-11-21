@@ -79,7 +79,10 @@ struct Netlist {
   std::vector<std::string> inputNames;
   std::vector<uint32_t> outputs;
   std::vector<std::string> outputNames;
-  int64_t clockNet = -1;
+  int64_t clockNet = -1;                 // primary clock (= clocks[0])
+  std::vector<uint32_t> clocks;          // clock inputs: nets used as flop clock pins
+  std::vector<int32_t> clockIndex;       // per net: index in clocks or -1
+  std::vector<int32_t> inputDomain;      // per input: clock index of the flops it feeds
   int64_t resetNet = -1;
   int resetActive = 1;
 
@@ -93,6 +96,8 @@ struct Netlist {
   std::vector<WMem> mems;
   std::vector<uint32_t> outputOps;       // per output port: operand
   std::vector<uint32_t> outputWidth;
+  std::vector<std::string> cellPath;     // optional: hierarchical instance path per cell
+  std::vector<std::string> netName;      // optional: public name per net
 
   // derived
   std::vector<int32_t> driver;           // per net: driving gate or -1
@@ -118,6 +123,8 @@ struct Netlist {
   // Longest combinational path delay from any PI/flop output (or -1 on a loop).
   int64_t criticalPath() const;
   void buildFanout();
+  void deriveClocks();                   // clocks, clockIndex, inputDomain (end of buildFanout)
+  int clockByName(const std::string& name) const;
   // Topological level of every combinational cell among the cells with keep[gi] != 0,
   // counting only edges between kept cells (flops and other cells are sources).
   // Returns the maximum level; levels of flops / dropped cells are 0.

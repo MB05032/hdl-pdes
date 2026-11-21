@@ -7,6 +7,7 @@ Every cell output port becomes one net (at most 64 bits wide). A cell input is a
 no extra cells. Memories become an array of word nets driven by a MEMWR cell and
 read by MEMRD cells.
 """
+import collections
 import json
 import sys
 
@@ -40,6 +41,8 @@ class W:
         self.mems = []           # (base, size, width, offset)
         self.inits = []          # (net, value)
         self.cells = []          # (type, out, flags, mem, [operands])
+        self.paths = []          # per cell: hierarchical instance path ("" = top)
+        self.netname = {}        # net -> public name
         self.clock = None
         self.reset = None
         self.undriven = 0
@@ -119,6 +122,28 @@ def main():
         elif p["direction"] != "output":
             sys.exit(f"unsupported port direction {p['direction']}")
 
+    # Public (user-visible) net names, by bit: used to name nets and to place cells
+    # whose own name lost the hierarchy (registers re-sliced by yosys).
+    pubname = {}
+    for nm, v in sorted(mod["netnames"].items(), key=lambda x: (len(x[0]), x[0])):
+        if v.get("hide_name"):
+            continue
+        for b in v["bits"]:
+            if isinstance(b, int) and b not in pubname:
+                pubname[b] = nm
+
+    def cell_path(cname, outbits):
+        if cname.startswith("$flatten\\"):
+            inst = cname[len("$flatten\\"):]
+            inst = inst[:inst.rfind(".$")] if ".$" in inst else inst[:inst.rfind(".")]
+            return inst.replace("\\", "")
+        if not cname.startswith("$"):
+            return cname.replace("\\", "").rpartition(".")[0]
+        for b in outbits:
+            if isinstance(b, int) and b in pubname:
+                return pubname[b].rpartition(".")[0]
+        return None
+
     # Pass 1: define every cell output net (so operands can refer to any of them).
     cells = list(mod["cells"].items())
     memports = {}
@@ -164,19 +189,23 @@ def main():
         if t == "$mem_v2":
             mid, rd = memports[cname]
             base, size, width, _ = w.mems[mid]
+            mp = cell_path(cname, con["RD_DATA"]) or ""
             ab = pint(par["ABITS"])
             clk = op(con["WR_CLK"])
             fl = "-" if pint(par["WR_CLK_POLARITY"]) else "n"
             w.cells.append(("MEMWR", base, fl, mid,
                             [op(con["WR_ADDR"][:ab]), op(con["WR_DATA"][:width]),
                              op(con["WR_EN"][:width]), clk]))
+            w.paths.append(mp)
             for i, n in enumerate(rd):
                 w.cells.append(("MEMRD", n, "-", mid, [op(con["RD_ADDR"][i * ab:(i + 1) * ab])]))
+                w.paths.append(mp)
             continue
         if t == "$dff":
             q = w.bit[con["Q"][0]][0]
             typ = "DFF" if pint(par["CLK_POLARITY"]) else "DFFN"
             w.cells.append((typ, q, "-", -1, [op(con["D"]), op(con["CLK"])]))
+            w.paths.append(cell_path(cname, con["Q"]))
             continue
         y = w.bit[con["Y"][0]][0]
         if t in UNARY:
@@ -193,10 +222,29 @@ def main():
         elif t == "$slice":
             o, yw = pint(par["OFFSET"]), pint(par["Y_WIDTH"])
             w.cells.append(("BUF", y, "-", -1, [op(con["A"][o:o + yw])]))
+        w.paths.append(cell_path(cname, con["Y"]))
 
     for pname, p in mod["ports"].items():
         if p["direction"] == "output":
             w.outputs.append((pname, w.operand(p["bits"])))
+
+    # Cells whose path is still unknown take the most common path among the cells
+    # driving their operands (iterated, since those may be unknown too).
+    driver = {}
+    for ci, c in enumerate(w.cells):
+        driver[c[1]] = ci
+    for _ in range(4):
+        for ci, c in enumerate(w.cells):
+            if w.paths[ci] is not None:
+                continue
+            votes = collections.Counter(w.paths[driver[n]] for x in c[4] for n, _, _ in x
+                                        if n in driver and w.paths[driver[n]] is not None)
+            if votes:
+                w.paths[ci] = votes.most_common(1)[0][0]
+    w.paths = [p or "" for p in w.paths]
+    for b, (n, lo) in w.bit.items():
+        if lo == 0 and b in pubname and n not in w.netname:
+            w.netname[n] = pubname[b]
 
     with open(out, "w") as f:
         f.write("hdlpdes-netlist 2\n")
@@ -221,6 +269,12 @@ def main():
             f.write(f"init {n} {v:x}\n")
         for typ, o, fl, mid, ops in w.cells:
             f.write(f"c {typ} {o} {fl} {mid} : {' ; '.join(fmt_op(w, x) for x in ops)}\n")
+        # names (optional): instance path per cell, public name per net
+        for ci, p in enumerate(w.paths):
+            if p:
+                f.write(f"path {ci} {p.replace(' ', '_')}\n")
+        for n, nm in sorted(w.netname.items()):
+            f.write(f"name {n} {nm.replace(' ', '_')}\n")
     nff = sum(1 for c in w.cells if c[0] in ("DFF", "DFFN"))
     bits = sum(w.width[c[1]] for c in w.cells if c[0] in ("DFF", "DFFN"))
     print(f"{out}: {len(w.width)} nets, {len(w.cells)} cells ({nff} registers, {bits} flop bits, "

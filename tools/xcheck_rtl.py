@@ -6,7 +6,7 @@ are driven with bit-identical stimulus, so every primary output must agree at ev
 rising clock edge. The gate-level kernel is itself cross-checked against Icarus
 Verilog (tools/xcheck_iverilog.py), so this closes the loop for the RTL kernel.
 
-usage: tools/xcheck_rtl.py <design_rtl.net> <design.net> [cycles] [seed]
+usage: tools/xcheck_rtl.py <design_rtl.net> <design.net> [cycles] [seed] [clock-ratios]
 """
 import os
 import subprocess
@@ -39,10 +39,11 @@ def output_names(path):
     return names
 
 
-def dump(path, cycles, seed):
+def dump(path, cycles, seed, ratios=""):
     with tempfile.NamedTemporaryFile("r", suffix=".po") as f:
         subprocess.run([BIN, "sim", path, "--cycles", str(cycles), "--seed", str(seed),
-                        "--po-dump", f.name], check=True, capture_output=True)
+                        "--po-dump", f.name] + (["--clock-ratio", ratios] if ratios else []),
+                       check=True, capture_output=True)
         return [l.split()[1] if len(l.split()) > 1 else "" for l in f.read().splitlines()]
 
 
@@ -52,10 +53,11 @@ def main():
     rtl, gate = sys.argv[1], sys.argv[2]
     cycles = int(sys.argv[3]) if len(sys.argv) > 3 else 500
     seed = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+    ratios = sys.argv[5] if len(sys.argv) > 5 else ""
     rn, gn = output_names(rtl), output_names(gate)
     if rn != gn:
         sys.exit(f"output lists differ:\n rtl  {rn[:8]}...\n gate {gn[:8]}...")
-    r, g = dump(rtl, cycles, seed), dump(gate, cycles, seed)
+    r, g = dump(rtl, cycles, seed, ratios), dump(gate, cycles, seed, ratios)
     bad = 0
     for cyc, (a, b) in enumerate(zip(r, g)):
         if a != b:

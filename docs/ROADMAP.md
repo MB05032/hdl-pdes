@@ -132,6 +132,26 @@ verified on its own. The runtime should support both pin-accurate and
 transaction-level boundaries, so the same partition can be run both ways and the
 results compared at the transaction level.
 
+## Progress
+
+* **Multiple clock domains** (phase 0 prerequisite). Clock inputs are found from
+  flop clock pins; each clock gets a half-period ratio (`--clock-ratio`), data inputs
+  change on the falling edges of the domain they feed, and Time Warp absorption uses
+  each reader's own clock. Verified against Verilator and the gate-level netlist with
+  uneven ratios.
+* **Multi-die SoC benchmark** (`tools/gen_mdsoc.py`, `designs/rtl/mdsoc_lib.v`): D dies
+  × C picorv32 cores, one clock per die, die-to-die channels (async FIFO → serializer
+  → L-stage link → deserializer → async FIFO) on a link clock; `--mbox-bits` sets how
+  much traffic crosses the dies. Built as `mdsoc_2x2`, `mdsoc_2x4`, `mdsoc_4x2`.
+* **Partition analysis** (phase 1): RTL netlists carry instance paths and net names;
+  `hdlpdes graph` exports the design graph with an activity profile;
+  `tools/partan.py` runs partitioners (hierarchy, clock domain, METIS, hdlpdes's own)
+  and reports balance, cut types, traffic, inter-partition loop latency and
+  combinational paths through partitions, plus an uncalibrated cost model and
+  optional measured runs. First result (mdsoc_2x2, k = 2): the die boundary cuts 5
+  nets with an 8-cycle minimum feedback latency; METIS and activity-weighted
+  multilevel cut through combinational paths and create zero-latency loops.
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with

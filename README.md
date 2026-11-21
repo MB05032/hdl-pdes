@@ -69,6 +69,15 @@ python3 tools/xcheck_iverilog.py designs/netlists/picorv32_rand.net 300
 build/hdlpdes sim designs/netlists/picorv32_mc4_rtl.net --cycles 20000 --kernel tw \
     --threads 4 --cancel lazy --window-cycles 16 --verify
 
+# multi-clock: a 2-die SoC with die clocks at 2:3 and a fast link clock
+build/hdlpdes sim designs/netlists/mdsoc_2x2_rtl.net --cycles 5000 --kernel tw --threads 2 \
+    --clock-ratio clk=2,clk_d1=3,clk_link=1 --cancel lazy --verify
+
+# partition analysis (roadmap phase 1)
+build/hdlpdes graph designs/netlists/mdsoc_2x2_rtl.net --out g.json --clock-ratio clk=2,clk_d1=3
+python3 tools/partan.py g.json --k 2 --netlist designs/netlists/mdsoc_2x2_rtl.net \
+    --clock-ratio clk=2,clk_d1=3 --simulate 20000
+
 # RTL cross-checks: against the gate-level netlist, and against Verilator
 python3 tools/xcheck_rtl.py designs/netlists/systolic8_rtl.net designs/netlists/systolic8.net 1000
 python3 tools/verilator_ref.py xcheck picorv32_mc4 2000
@@ -167,6 +176,7 @@ verified; RTL speedups are relative to the levelized sequential kernel):
 | `picorv32` | YosysHQ picorv32 | 10.6k | 1.6k | RV32 CPU core (random bus; traps quickly) |
 | `picorv32_rand` | `designs/rtl` + picorv32 | 14.4k | 2.1k | RV32IM CPU executing random valid instructions; control-dominated |
 | `picorv32_mc4` | `designs/rtl` + picorv32 | 56.8k | 8.3k | four `picorv32_rand` cores in a ring (each core's loads see its predecessor's last store) |
+| `mdsoc_DxC` | `tools/gen_mdsoc.py` + picorv32 | 60k (2×2) | 9.7k (2×2) | D dies × C cores, one clock per die, die-to-die links (async FIFOs, serializer, pipelined link) on their own clock |
 | `systolic8`, `systolic16` | `designs/rtl` | 35.6k (8×8) | 2.6k (8×8) | output-stationary systolic MAC arrays; nearest-neighbour traffic every cycle (16×16: RTL only) |
 
 Every Verilog design (all but ISCAS) also exists as a word-level RTL netlist,
@@ -188,7 +198,8 @@ Third-party sources and licenses: [designs/third_party/README.md](designs/third_
 ```
 src/            C++20 simulator (netlist, models, seq kernel, partitioners, Time Warp kernel, CLI)
 tools/          synth.sh / synth_word.sh, yosys2net.py / yosys2wnet.py, bench2net.py, test.py,
-                xcheck_iverilog.py, xcheck_rtl.py, verilator_ref.py, bench.py, report.py
+                xcheck_iverilog.py, xcheck_rtl.py, verilator_ref.py, bench.py, report.py,
+                gen_mdsoc.py (multi-die SoC generator), partan.py (partition analysis)
 designs/        RTL, third-party sources, Makefile, generated netlists
 docs/           design notes and netlist format
 results/        benchmark outputs (not tracked)

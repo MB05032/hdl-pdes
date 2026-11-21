@@ -1,6 +1,7 @@
 // hdlpdes: partitioned, optimistic (Time Warp) parallel HDL simulator (gate level and RTL).
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <numeric>
 #include <sstream>
@@ -19,6 +20,8 @@ namespace {
 const char* kUsage = R"(usage:
   hdlpdes info      <design.net> [common options]     (gate-level v1 or RTL v2 netlist)
   hdlpdes partition <design.net> --lps K [--partition ALGO] [partition options]
+  hdlpdes graph     <design.net> --out FILE [--profile-cycles N] [common options]
+                    design graph + activity profile as JSON (for tools/partan.py)
   hdlpdes sim       <design.net> [--kernel seq|tw] [options]
 
 common options:
@@ -26,6 +29,9 @@ common options:
   --delay MODEL        unit | typed | random (default: typed for gate level; unit for RTL,
                        i.e. one delta cycle per cell)
   --half-period H      half clock period in time units (default: critical path + 2)
+  --clock-ratio C=R,.. multi-clock designs: clock input C has half period R x H (default 1).
+                       Data inputs change on the falling edges of the clock domain they feed;
+                       --cycles counts cycles of the primary clock
   --seed S             stimulus / partitioner seed (default 1)
   --reset-cycles N     cycles reset is asserted (default 4)
   --xinit              start all nets at X instead of 0
@@ -41,6 +47,8 @@ partition options:
   --partition ALGO     roundrobin | random | dfs | cone | multilevel (default multilevel)
   --weights W          structural | activity (activity = profile with a short seq run)
   --profile-cycles N   cycles for the activity profile (default 50)
+  --partition file:F   read one LP index per cell from F (e.g. written by tools/partan.py)
+  --dump-partition F   write the partition (one LP index per cell) to F
   --flop-edge F        weight multiplier for driver->flop-data edges (default 1; < 1 prefers cuts
                        at register inputs, where Time Warp can absorb stragglers)
 
@@ -137,6 +145,21 @@ Setup setup(const Args& a) {
   s.cfg.stim.halfPeriod = a.num("half-period", s.critPath + 2);
   s.cfg.stim.seed = (uint64_t)a.num("seed", 1);
   s.cfg.stim.resetCycles = (uint32_t)a.num("reset-cycles", 4);
+  // --clock-ratio clk_a=2,clk_b=3: half period of each clock in units of --half-period
+  s.cfg.stim.ratio.assign(std::max<size_t>(1, s.nl.clocks.size()), 1);
+  if (a.has("clock-ratio")) {
+    std::stringstream ss(a.str("clock-ratio", ""));
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+      size_t eq = item.find('=');
+      if (eq == std::string::npos) throw std::runtime_error("--clock-ratio expects name=ratio,...");
+      int c = s.nl.clockByName(item.substr(0, eq));
+      if (c < 0) throw std::runtime_error("--clock-ratio: no clock input named " + item.substr(0, eq));
+      long r = std::stol(item.substr(eq + 1));
+      if (r < 1) throw std::runtime_error("--clock-ratio: ratio must be >= 1");
+      s.cfg.stim.ratio[c] = (uint32_t)r;
+    }
+  }
   s.cfg.xinit = a.has("xinit");
   {
     std::string sched = a.str("sched", s.nl.word ? "levelized" : "event");
@@ -144,7 +167,7 @@ Setup setup(const Args& a) {
     s.cfg.levelized = sched == "levelized";
   }
   s.cycles = (uint64_t)a.num("cycles", 1000);
-  s.cfg.endTime = (Time)s.cycles * 2 * s.cfg.stim.halfPeriod;
+  s.cfg.endTime = (Time)s.cycles * 2 * s.cfg.stim.H(0);  // cycles of the primary clock
   if (s.nl.clockNet < 0) fprintf(stderr, "warning: design has no clock input\n");
   return s;
 }
@@ -160,6 +183,18 @@ void designJson(Json& j, const Setup& s) {
       .kv("outputs", (uint64_t)s.nl.outputs.size())
       .kv("critical_path", s.critPath)
       .kv("half_period", s.cfg.stim.halfPeriod)
+      .kv("clocks", (uint64_t)s.nl.clocks.size());
+  j.key("clock_list").arr();
+  for (size_t c = 0; c < s.nl.clocks.size(); c++)
+    j.obj().kv("name", s.nl.inputNames[s.nl.inputIndex[s.nl.clocks[c]]])
+        .kv("ratio", (uint64_t)s.cfg.stim.ratio[c])
+        .kv("half_period", s.cfg.stim.H((int)c)).end();
+  j.endArr();
+  j.key("input_domains").obj();
+  for (size_t i = 0; i < s.nl.inputs.size(); i++)
+    j.kv(s.nl.inputNames[i], (int64_t)s.cfg.stim.inputClock(s.nl, (uint32_t)i));
+  j.end();
+  j
       .kv("delay_model", s.delayModel)
       .kv("sched", s.cfg.levelized ? "levelized" : "event")
       .end();
@@ -205,7 +240,7 @@ BuiltPartition buildPartition(const Args& a, Setup& s, uint32_t lps) {
     ga.assign(s.nl.gates.size(), 0);
     na.assign(s.nl.numNets, 0);
     SimConfig pc = s.cfg;
-    pc.endTime = (Time)a.num("profile-cycles", 50) * 2 * s.cfg.stim.halfPeriod;
+    pc.endTime = (Time)a.num("profile-cycles", 50) * 2 * s.cfg.stim.H(0);
     pc.stim.seed = s.cfg.stim.seed ^ 0xabcdef;  // profile with different vectors
     SeqOptions o;
     o.gateActivity = &ga;
@@ -217,7 +252,24 @@ BuiltPartition buildPartition(const Args& a, Setup& s, uint32_t lps) {
     throw std::runtime_error("unknown weights " + b.weights);
   }
   w.flopEdgeFactor = std::stod(a.str("flop-edge", "1"));
-  b.part = partitionNetlist(s.nl, lps, b.algo, w, (uint64_t)a.num("seed", 1));
+  if (b.algo.rfind("file:", 0) == 0) {
+    // one LP index per cell, whitespace separated (tools/partan.py writes these)
+    std::ifstream in(b.algo.substr(5));
+    if (!in) throw std::runtime_error("cannot read " + b.algo.substr(5));
+    b.part.gateLP.clear();
+    uint64_t v, mx = 0;
+    while (in >> v) { b.part.gateLP.push_back((uint32_t)v); mx = std::max(mx, v); }
+    if (b.part.gateLP.size() != s.nl.gates.size())
+      throw std::runtime_error("partition file has " + std::to_string(b.part.gateLP.size()) +
+                               " entries, design has " + std::to_string(s.nl.gates.size()) + " cells");
+    b.part.numLPs = (uint32_t)mx + 1;
+  } else {
+    b.part = partitionNetlist(s.nl, lps, b.algo, w, (uint64_t)a.num("seed", 1));
+  }
+  if (a.has("dump-partition")) {
+    std::ofstream out(a.str("dump-partition", ""));
+    for (auto lp : b.part.gateLP) out << lp << "\n";
+  }
   b.sec = nowSec() - t0;
   b.stats = partitionStats(s.nl, b.part, w);
   return b;
@@ -240,11 +292,85 @@ int cmdInfo(const Args& a) {
     if (byType[t]) printf("  %-7s %llu\n", gateTypeName((GateType)t), (unsigned long long)byType[t]);
   printf("critical path %lld (delay model %s), half period %lld\n", (long long)s.critPath,
          s.delayModel.c_str(), (long long)s.cfg.stim.halfPeriod);
+  for (size_t c = 0; c < s.nl.clocks.size(); c++) {
+    size_t n = 0;
+    for (size_t i = 0; i < s.nl.inputs.size(); i++) n += s.cfg.stim.inputClock(s.nl, (uint32_t)i) == (int)c;
+    printf("clock %zu: %s, half period %lld, %zu inputs in its domain\n", c,
+           s.nl.inputNames[s.nl.inputIndex[s.nl.clocks[c]]].c_str(), (long long)s.cfg.stim.H((int)c), n);
+  }
   Json j;
   j.obj();
   designJson(j, s);
   j.end();
   emit(a, j);
+  return 0;
+}
+
+// Design graph with a sequential activity profile, for partition analysis.
+int cmdGraph(const Args& a) {
+  Setup s = setup(a);
+  const Netlist& nl = s.nl;
+  std::vector<uint64_t> ga(nl.gates.size(), 0), na(nl.numNets, 0);
+  SimConfig pc = s.cfg;
+  const uint64_t cyc = (uint64_t)a.num("profile-cycles", 2000);
+  pc.endTime = (Time)cyc * 2 * s.cfg.stim.H(0);
+  SeqOptions o;
+  o.gateActivity = &ga;
+  o.netActivity = &na;
+  SeqResult r = runSequential(nl, pc, o);
+  std::string path = a.str("out", "-");
+  FILE* f = path == "-" ? stdout : fopen(path.c_str(), "w");
+  if (!f) throw std::runtime_error("cannot write " + path);
+  auto str = [&](const std::string& x) {
+    fputc('"', f);
+    for (char ch : x) {
+      if (ch == '"' || ch == '\\') fputc('\\', f);
+      fputc(ch, f);
+    }
+    fputc('"', f);
+  };
+  fprintf(f, "{\"design\":");
+  str(nl.design);
+  fprintf(f, ",\"level\":\"%s\",\"profile_cycles\":%llu,\"sched\":\"%s\",\"profile_sec\":%.6f,",
+          nl.word ? "rtl" : "gate", (unsigned long long)cyc, s.cfg.levelized ? "levelized" : "event",
+          r.wallSec);
+  fprintf(f, "\"clocks\":[");
+  for (size_t c = 0; c < nl.clocks.size(); c++) {
+    if (c) fputc(',', f);
+    fprintf(f, "{\"net\":%u,\"name\":", nl.clocks[c]);
+    str(nl.inputNames[nl.inputIndex[nl.clocks[c]]]);
+    fprintf(f, ",\"ratio\":%u}", s.cfg.stim.ratio[c]);
+  }
+  fprintf(f, "],\"inputs\":[");
+  for (size_t i = 0; i < nl.inputs.size(); i++)
+    fprintf(f, "%s[%u,%d]", i ? "," : "", nl.inputs[i], s.cfg.stim.inputClock(nl, (uint32_t)i));
+  fprintf(f, "],\"outputs\":[");
+  for (size_t i = 0; i < nl.outputs.size(); i++) fprintf(f, "%s%u", i ? "," : "", nl.outputs[i]);
+  // cells: [type, out, clock (flops; -1 comb), evals, [ins], path]
+  fprintf(f, "],\"cells\":[");
+  for (uint32_t g = 0; g < nl.gates.size(); g++) {
+    const Gate& G = nl.gates[g];
+    int ck = isFlop(G.type) ? nl.clockIndex[nl.clockOf(G)] : -1;
+    fprintf(f, "%s[\"%s\",%u,%d,%llu,[", g ? "," : "", gateTypeName((GateType)G.type), G.out, ck,
+            (unsigned long long)ga[g]);
+    const uint32_t* in = nl.in(G);
+    for (uint16_t k = 0; k < G.nin; k++) fprintf(f, "%s%u", k ? "," : "", in[k]);
+    fputs("],", f);
+    str(g < nl.cellPath.size() ? nl.cellPath[g] : "");
+    fputc(']', f);
+  }
+  // nets: [width, driver, transitions, name]
+  fprintf(f, "],\"nets\":[");
+  for (uint32_t n = 0; n < nl.numNets; n++) {
+    fprintf(f, "%s[%u,%d,%llu,", n ? "," : "", nl.word ? nl.width[n] : 1u, nl.driver[n],
+            (unsigned long long)na[n]);
+    str(n < nl.netName.size() ? nl.netName[n] : "");
+    fputc(']', f);
+  }
+  fprintf(f, "]}\n");
+  if (f != stdout) fclose(f);
+  fprintf(stderr, "graph: %zu cells, %u nets, profiled %llu cycles in %.2fs\n", nl.gates.size(),
+          nl.numNets, (unsigned long long)cyc, r.wallSec);
   return 0;
 }
 
@@ -307,7 +433,7 @@ int cmdSim(const Args& a) {
     std::string cancel = a.str("cancel", "aggressive");
     if (cancel == "lazy") tw.cancel = Cancellation::Lazy;
     else if (cancel != "aggressive") throw std::runtime_error("unknown cancellation " + cancel);
-    tw.window = (Time)a.num("window-cycles", 4) * 2 * s.cfg.stim.halfPeriod;
+    tw.window = (Time)a.num("window-cycles", 4) * 2 * s.cfg.stim.H(0);
     tw.gvtPeriodSec = a.num("gvt-us", 500) * 1e-6;
     tw.pinThreads = a.has("pin");
     tw.flowLimit = (uint64_t)a.num("flow-limit", 20000);
@@ -315,7 +441,7 @@ int cmdSim(const Args& a) {
     {
       // --lp-window C: clock cycles (fractional ok); "auto" = just under one cycle
       std::string lw = a.str("lp-window", "0");
-      const Time H2 = 2 * s.cfg.stim.halfPeriod;
+      const Time H2 = 2 * s.cfg.stim.H(0);
       tw.lpLookahead = lw == "auto" ? H2 - 2 : (Time)(std::stod(lw) * H2);
     }
     tw.adaptiveWindow = a.str("adapt", "on") == "on";
@@ -324,7 +450,7 @@ int cmdSim(const Args& a) {
     else if (gm != "async") throw std::runtime_error("unknown gvt mode " + gm);
     auto b = buildPartition(a, s, lps);
     partJson(j, b.algo, b.weights, b.stats, b.sec);
-    j.key("tw_config").obj().kv("threads", tw.numThreads).kv("lps", lps).kv("cancel", cancel)
+    j.key("tw_config").obj().kv("threads", tw.numThreads).kv("lps", b.part.numLPs).kv("cancel", cancel)
         .kv("window", tw.window).kv("window_cycles", a.num("window-cycles", 4))
         .kv("gvt_us", a.num("gvt-us", 500)).kv("gvt_mode", gm)
         .kv("adapt", tw.adaptiveWindow).kv("flow_limit", tw.flowLimit).kv("absorb", tw.absorb).kv("lp_lookahead", tw.lpLookahead).kv("pin", tw.pinThreads).end();
@@ -341,7 +467,7 @@ int cmdSim(const Args& a) {
     double eff = tot.processed ? (double)tot.committed / tot.processed : 1.0;
     printf("tw %s: %u threads, %u LPs (%s), %.3fs, committed %llu / processed %llu events "
            "(efficiency %.1f%%), %llu rollbacks, %llu msgs, %llu anti, %llu absorbed, %llu GVT rounds, sig %016llx\n",
-           s.nl.design.c_str(), tw.numThreads, lps, b.algo.c_str(), r.wallSec,
+           s.nl.design.c_str(), tw.numThreads, b.part.numLPs, b.algo.c_str(), r.wallSec,
            (unsigned long long)tot.committed, (unsigned long long)tot.processed, 100 * eff,
            (unsigned long long)tot.rollbacks, (unsigned long long)tot.msgsSent,
            (unsigned long long)tot.antiSent, (unsigned long long)tot.absorbed, (unsigned long long)r.gvtRounds,
@@ -421,6 +547,7 @@ int main(int argc, char** argv) {
     Args a = parse(argc, argv);
     if (a.cmd == "info") return cmdInfo(a);
     if (a.cmd == "partition") return cmdPartition(a);
+    if (a.cmd == "graph") return cmdGraph(a);
     if (a.cmd == "sim") return cmdSim(a);
     throw std::runtime_error(kUsage);
   } catch (std::exception& e) {

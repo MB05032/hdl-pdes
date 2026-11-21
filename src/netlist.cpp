@@ -186,6 +186,13 @@ void Netlist::loadWord(std::istream& f, const std::string& path) {
       uint64_t n; ss >> n; clockNet = checkNet(n);
     } else if (kw == "reset") {
       uint64_t n; ss >> n >> resetActive; resetNet = checkNet(n);
+    } else if (kw == "path" || kw == "name") {
+      uint64_t i; std::string nm; ss >> i >> nm;
+      auto& v = kw == "path" ? cellPath : netName;
+      size_t n = kw == "path" ? gates.size() : numNets;
+      if (i >= n) fail(kw + " index out of range");
+      if (v.empty()) v.assign(n, "");
+      v[i] = nm;
     } else if (kw == "mem") {
       WMem m{}; ss >> m.base >> m.size >> m.width >> m.offset;
       if (m.size == 0 || m.base + m.size > numNets) fail("memory out of range");
@@ -304,6 +311,64 @@ void Netlist::buildFanout() {
   };
   build(true, trigStart, trigList);
   build(false, readStart, readList);
+  deriveClocks();
+}
+
+void Netlist::deriveClocks() {
+  clocks.clear();
+  clockIndex.assign(numNets, -1);
+  auto addClock = [&](uint32_t n) {
+    if (clockIndex[n] >= 0) return;
+    clockIndex[n] = (int32_t)clocks.size();
+    clocks.push_back(n);
+  };
+  if (clockNet >= 0) addClock((uint32_t)clockNet);
+  for (uint32_t n : inputs) {
+    bool isClk = false;
+    for (uint32_t j = readStart[n]; j < readStart[n + 1] && !isClk; j++) {
+      const Gate& g = gates[readList[j]];
+      isClk = isFlop(g.type) && clockOf(g) == n;
+    }
+    if (isClk) addClock(n);
+  }
+  if (clockNet < 0 && !clocks.empty()) clockNet = clocks[0];
+  // Domain of each data input: the clock of the first flops reached through
+  // combinational logic (breadth first); primary clock if none.
+  inputDomain.assign(inputs.size(), 0);
+  std::vector<uint32_t> seen(gates.size(), UINT32_MAX), q;
+  for (uint32_t i = 0; i < inputs.size(); i++) {
+    uint32_t n0 = inputs[i];
+    if (clockIndex[n0] >= 0 || clocks.size() < 2) continue;
+    q.clear();
+    int dom = -1;
+    auto visitNet = [&](uint32_t n) {
+      for (uint32_t j = readStart[n]; j < readStart[n + 1]; j++) {
+        uint32_t g = readList[j];
+        if (seen[g] == i) continue;
+        seen[g] = i;
+        if (isFlop(gates[g].type)) {
+          if (dom < 0 && clockOf(gates[g]) != n) dom = clockIndex[clockOf(gates[g])];
+        } else {
+          q.push_back(g);
+        }
+      }
+    };
+    visitNet(n0);
+    for (size_t h = 0; h < q.size() && dom < 0; h++) {
+      const Gate& g = gates[q[h]];
+      if (g.type == W_MEMWR) continue;
+      visitNet(g.out);
+    }
+    inputDomain[i] = dom >= 0 ? dom : 0;
+  }
+}
+
+int Netlist::clockByName(const std::string& name) const {
+  for (size_t c = 0; c < clocks.size(); c++) {
+    int idx = inputIndex[clocks[c]];
+    if (idx >= 0 && inputNames[idx] == name) return (int)c;
+  }
+  return -1;
 }
 
 void Netlist::assignDelays(DelayModel m, uint64_t seed) {

@@ -35,8 +35,8 @@ struct GateModel {
   static V init(const Netlist& nl, uint32_t n, bool xinit) {
     return nl.constVal[n] >= 0 ? (V)nl.constVal[n] : (xinit ? LX : L0);
   }
-  static V stim(const Netlist& nl, const Stimulus& s, uint32_t i, int64_t k) {
-    return s.value(nl, i, k);
+  static V stim(const Netlist& nl, const Stimulus& s, uint32_t i, Time t) {
+    return s.value(nl, i, t);
   }
   // Evaluate cell gi. Returns false if it produces no new output; otherwise sets the
   // driven net and its new value.
@@ -69,11 +69,11 @@ inline uint64_t sext(uint64_t v, unsigned w, bool s) {
 struct WordModel {
   using V = uint64_t;
   static V init(const Netlist& nl, uint32_t n, bool) { return nl.wInit[n]; }
-  static V stim(const Netlist& nl, const Stimulus& s, uint32_t i, int64_t k) {
+  static V stim(const Netlist& nl, const Stimulus& s, uint32_t i, Time t) {
     uint32_t net = nl.inputs[i];
-    if ((int64_t)net == nl.clockNet || (int64_t)net == nl.resetNet) return s.value(nl, i, k);
+    if (nl.clockIndex[net] >= 0 || (int64_t)net == nl.resetNet) return s.value(nl, i, t);
     // Same per-bit values as the gate-level netlist of the same design.
-    const int64_t cycle = k >> 1;
+    const int64_t cycle = s.cycleOf(nl, i, t);
     const unsigned w = nl.width[net];
     uint64_t v = 0;
     for (unsigned b = 0; b < w;) {
