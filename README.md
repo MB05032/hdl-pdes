@@ -27,7 +27,8 @@ well parallelization works across real designs.
   cycle against Icarus Verilog; the RTL kernel against the gate-level netlist of the
   same Verilog and against Verilator.
 
-See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the plan beyond this prototype, and
+[docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL
 simulation, and [docs/NETLIST_FORMAT.md](docs/NETLIST_FORMAT.md) for the netlist
 format.
 

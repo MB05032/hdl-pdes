@@ -1,0 +1,166 @@
+# Roadmap: partitioned, optimistic simulation of compiled RTL
+
+Status: proposal (2026-11-20). Follows from the prototype results in the README.
+
+## Where the prototype leaves us
+
+The prototype (interpreted gate-level and RTL kernels under a WARPED-style Time Warp
+runtime) showed that:
+
+* Time Warp gives 1.2–2.9× on 4 threads over our own sequential kernel at RTL, and
+  every parallel run is verified exactly.
+* Interpretation costs 10–120× against single-threaded Verilator. Verilator's own
+  multithreading is *slower* than one thread on 6 of 7 of our (small) designs,
+  because it synchronizes inside every evaluation.
+* Min-cut partitions with few messages still rolled back constantly. The partition
+  objective, not the synchronization protocol, decided most outcomes.
+
+## Direction
+
+Use **Verilator as the code generator and this project as the runtime and referee**:
+partition the RTL, emit each partition as its own module, verilate each one, and run
+the compiled partitions as LPs under our runtime. Rejected alternatives:
+
+* *Reaching Verilator parity with our own compile/elaborate layers*: it rebuilds
+  Verilator and does not test the PDES question.
+* *Modifying Verilator's scheduler first*: right destination, but weeks before the
+  first measurement and a fork to maintain. Do it only after the runtime shows a win
+  (phase 5).
+
+**Success criterion:** a measured performance win over the best Verilator
+configuration (1 thread or N threads) on *any* recognizable design pattern. That
+favours patterns where decoupling is structural: multi-die / chiplet SoCs, multiple
+clock domains, multi-core and tiled designs. Dense lockstep dataflow (systolic
+arrays) is the expected worst case and serves as a control.
+
+## Partitioning is the make-or-break problem
+
+### What the objective must capture
+
+Time per simulated cycle is set by the slowest partition. These properties decide
+it, roughly in order of importance:
+
+1. **Compute balance**, measured in compiled cost (Verilator cost estimates or a
+   profiling run), not cell counts.
+2. **Cut type.** A cut at a register boundary gives the receiver one full cycle of
+   slack: conservative-friendly, and optimistic stragglers there can be absorbed. A
+   combinational cut has zero slack and forces repeated evaluation within a cycle,
+   which is prohibitive for compiled partitions. Treat register-only cuts as a hard
+   constraint, and replicate combinational fan-in (RepCut-style) where unavoidable.
+3. **Cut activity and predictability.** Quasi-static configuration and status
+   signals are nearly free to cut; busy datapaths are not. Qualifiers matter: data
+   while `valid` is low need not be sent.
+4. **Feedback structure between partitions.** If the quotient graph is acyclic, every
+   partition can run ahead of its consumers with no rollback; speed is the slowest
+   stage. Feedback loops bound run-ahead by the number of register stages around the
+   loop. That loop latency is the lookahead available to both conservative and
+   optimistic synchronization, and a good partition makes it long.
+
+### Design-based partitioning (first: cheap and robust)
+
+* **Well-defined interfaces**, above all **die boundaries** in multi-chip-package
+  SoCs. These are how machine boundaries were chosen in prior distributed-simulation
+  practice. They allow the interface to be abstracted from the physical layer to the
+  link or protocol layer (see "Abstraction at partition boundaries"), provided the
+  physical interface is verified separately.
+* **Clock domains.** Crossings go through synchronizers: register cuts with ≥ 2
+  receiver cycles of built-in lookahead and deliberately narrow traffic. Unrelated
+  clocks need virtual time in picoseconds, each domain advancing on its own edges.
+  Most logic usually lives in one domain, so domains are the *top level* of a
+  hierarchical partition, not the whole answer.
+* **Cores, tiles, NoC routers, cache slices.** Registered, credit-based links give
+  long feedback latency.
+* **Protocol boundaries**: AXI / TileLink channels with register slices, credit
+  links (credits bound when the receiver can need data).
+* Constraints: memories stay with their ports; reset and test logic are treated as
+  fixed, rarely changing signals.
+
+### Algorithmic partitioning (under the design-based constraints)
+
+* **Multilevel hypergraph partitioning** (Mt-KaHyPar, KaHyPar, hMETIS). A net is one
+  hyperedge, so fan-out to several readers in one partition counts once (the
+  connectivity metric matches message cost). Edge weight = activity × cut-type
+  penalty × predictability penalty; vertex weight = compiled cost.
+* **Selective replication** of combinational cones only where a cut would otherwise
+  be combinational.
+* **Loop-latency-aware refinement** (new): after an initial partition, compute the
+  quotient graph's feedback loops and move logic to lengthen the short ones.
+* **Fine compilation, coarse scheduling**: compile many small blocks (e.g. 64) and
+  schedule groups of them per thread, so grouping, load balancing and migration can
+  change at runtime without re-verilating.
+
+### Topology-aware, hierarchical partitioning
+
+Partition hierarchically to match the hardware (machines → sockets / NUMA nodes →
+cores), with a different objective and synchronization at each level:
+
+| level | cut objective | synchronization |
+|---|---|---|
+| between machines | very low bandwidth, very high lookahead (die boundaries, clock-domain crossings, NoC links) | conservative, framed messages (latency tolerant) |
+| between cores of one machine | balance and moderate bandwidth | optimistic (cheap shared-memory rollback) |
+
+This hybrid avoids optimism's main weakness, its sensitivity to network latency.
+
+## Communication across boundaries
+
+* **Sampling at the receiver's clock.** A boundary value only matters at the
+  receiver's sampling edges (the principle behind the prototype's straggler
+  absorption). Sending each boundary signal as seen by the receiving domain's clock
+  is lossless for synchronous receivers, filters glitches, and needs no Nyquist
+  margin. This generalizes "digitizing" signals at the rate of the fastest toggle.
+* **Frames batched to the lookahead.** Between machines, one message per K cycles
+  carrying only changed bits (bit-packed, delta / run-length encoded), with K = the
+  lookahead across that cut. Message count drops ~K×; idle or `valid`-qualified buses
+  compress to almost nothing.
+* **Profile-driven rates**: quasi-static signals travel as "unchanged since frame N".
+* **Protocol-aware value prediction** for optimism: predict "valid stays low" and
+  "data unchanged"; credit counters tell when a prediction can no longer be wrong.
+
+### Abstraction at partition boundaries
+
+Where a boundary is a well-defined interface (e.g. a die-to-die link), the two sides
+can exchange **link- or protocol-layer transactions** (flits, packets, AXI beats)
+instead of pin-level signals: a transactor on each side converts between the
+interface's signals and transactions. This gives:
+
+* far smaller messages (one transaction instead of many toggling pins per cycle);
+* lookahead equal to the modelled link latency, which is usually many cycles;
+* a natural conservative protocol between machines.
+
+The cost is accuracy at the physical layer, acceptable when the physical interface is
+verified on its own. The runtime should support both pin-accurate and
+transaction-level boundaries, so the same partition can be run both ways and the
+results compared at the transaction level.
+
+## Phases
+
+**0. Benchmarks and hardware (prerequisite).** Large designs, including ones with
+multiple clock domains and well-defined inter-die or inter-cluster interfaces:
+OpenTitan Earl Grey (several clock domains), multi-core Rocket / OpenPiton
+configurations, CVA6, and a synthetic two-die SoC with a die-to-die link. A 16–64-core
+machine, and later two machines on a LAN.
+
+**1. Partition analysis without a simulator.** Yosys word-level graph with hierarchy
+and clock domains preserved, annotated with cut type, profiled activity and estimated
+compiled cost. A cost model predicts time per cycle for a candidate partition (max
+over partitions of compute + communication + lookahead penalty). Compare
+design-based, hypergraph, replication, loop-latency-aware and hierarchical
+partitioners on the model; validate the model against measurements later. This is
+fast to iterate and is where partitioning research happens.
+
+**2. Split and compile.** Yosys `submod` (or hierarchy-based extraction) to emit one
+Verilog module per partition with boundary ports; verilate each. The oracle carries
+over: outputs compared cycle by cycle against monolithic Verilator and the
+interpreted kernels.
+
+**3. Single-machine runtime.** LP = compiled partition; virtual time per clock domain
+in picoseconds; messages = changed boundary ports. Conservative first (a RepCut-like
+baseline), then optimistic with periodic checkpoints and coast-forward, lazy
+cancellation and absorption. Compare with Verilator 1 thread and N threads.
+
+**4. Distributed.** TCP or MPI transport, frames batched to the lookahead and
+compressed, transaction-level boundaries, conservative between machines and
+optimistic within, topology-aware mapping.
+
+**5. Inside Verilator.** Only if phases 3–4 show a win: an alternative multithreading
+mode emitting partitioned models plus this runtime, aimed at upstream.
