@@ -170,6 +170,46 @@ results compared at the transaction level.
   exchange costs far less than a window of compute, so lookahead will matter between
   machines (phase 4), not within one.
 
+* **Generic split** (`tools/gsplit.py`): any partition file (partan, hdlpdes) becomes
+  one Verilator model per partition under a generic conservative runtime. Steps:
+  - *RTL flow.* The partition is snapped to module instances: the coarsest instances
+    lying in one partition are compiled from the original Verilog; only the logic
+    above them (glue) is flattened. A partition that splits a leaf module falls back
+    to the *netlist flow* (yosys word-level cells, exact but compiled from a flat
+    netlist).
+  - *Cut at registers.* Combinational glue moves to the partitions of the registers it
+    feeds and is replicated (RepCut-style) when it feeds several; memories go with
+    their readers. Each boundary output's support (clocks of the flops in its fan-in,
+    primary inputs, reset) is computed through the unit hierarchy; a remaining
+    combinational path through a partition is rejected.
+  - *Runtime.* One channel per partition pair; the sender publishes at every time its
+    outputs to that receiver can change, with the next such time as horizon
+    (Chandy-Misra-Bryant with clock-derived lookahead). Structurally identical
+    partitions share one compiled model; boundary values and input changes share the
+    clock-edge eval.
+  - Every run is checked cycle by cycle against monolithic Verilator.
+* **Partitioning results with compiled partitions** (`tools/gsplit_suite.sh`,
+  results/split/gsplit.jsonl), 4 threads, vs single-threaded Verilator:
+  - multi-die SoC, die boundary 4.1×, METIS 5.0× (equal clocks); with die clocks at
+    4:5:6:7 the die boundary drops to 2.4× (sync at every edge, imbalance);
+  - unbalanced dies (1,1,2,4 cores): die-only partition 2.2× (imbalance 1.94), partan's
+    refined partition splitting the big die 3.3×: **balance beats cut size**;
+  - cuts inside dies (core per partition, replicated die glue) 2.2×; 4-core ring
+    (picorv32_mc4) 2.7–3.2×;
+  - systolic16, row bands 3.6× (Verilator's own best 1.7×), METIS 0.7×: on a lockstep
+    dataflow design, *which* cut matters more than anything;
+  - clock-domain partitions are the weakest (1.3–2.1×): one partition is the nearly
+    idle link domain.
+  - Rejected (combinational paths through a partition left after the netlist
+    fallback, which does not replicate yet): hdlpdes multilevel on three designs.
+  - *Netlist-flow cost.* One partition through the netlist flow runs 0.24× Verilator
+    on picorv32-based designs and 0.04× on crc_bank (bit-level loops), but 1.06× on
+    systolic16. Splitting inside modules needs RTL-preserving extraction, not
+    re-synthesized netlists; the RTL flow costs nothing (1.00–1.17×).
+  - Lookahead is the next lever: the generic runtime syncs at every relevant edge
+    (4–16 messages/cycle) where the hand-built link split (above) syncs once per link
+    latency and reaches 5.6×.
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with

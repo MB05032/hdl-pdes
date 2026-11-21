@@ -88,6 +88,12 @@ python3 tools/verilator_ref.py bench picorv32_mc4 --threads 1,4
 python3 tools/split_run.py xcheck mdsoc_4x2 2000 --threads 0,4
 python3 tools/split_run.py bench mdsoc_4x2 --threads 0,2,4
 python3 tools/test.py --split                         # adds the split cross-checks
+
+# any partition: one Verilator model per partition, generic conservative runtime
+python3 tools/gsplit.py info   mdsoc_2x2 partan:hier:4     # partitions, channels, lookahead
+python3 tools/gsplit.py xcheck mdsoc_2x2 partan:hier:4 2000 --threads 1,4
+python3 tools/gsplit.py bench  systolic16 'partan:band:row\[(\d+)\]:4' --threads 1,2,4
+tools/gsplit_suite.sh && python3 tools/gsplit_report.py results/split/gsplit.jsonl
 ```
 
 ## Benchmarking
@@ -190,6 +196,29 @@ Verilator cycle by cycle. Speedups are over single-threaded monolithic Verilator
 * Lookahead (LAT) barely matters within one machine. 4-thread numbers on a 4-core
   machine are noisy (±10%).
 
+## Results so far: generic compiled partitions (4-core machine)
+
+`tools/gsplit.py` turns any partition into one Verilator model per partition under a
+conservative runtime whose lookahead comes from the clocking of each boundary signal
+(see docs/ROADMAP.md). All runs match monolithic Verilator cycle by cycle. 4 threads,
+speedup over single-threaded monolithic Verilator (`results/split/gsplit.jsonl`):
+
+| design | partition | flow | split, 4 threads | Verilator best (2/4 threads) |
+|---|---|---|---|---|
+| mdsoc_4x2 | METIS / die boundary | rtl | 5.0× / 4.1× | 1.14× |
+| mdsoc_4x2, die clocks 4:5:6:7 | die boundary / clock domain | rtl | 2.4× / 1.3× | 0.60× |
+| mdsoc_4u (dies of 1,1,2,4 cores) | refined hierarchy / dies only | rtl | 3.3× / 2.2× | 1.12× |
+| mdsoc_2x2 | core per partition (cuts inside dies) | rtl | 2.2× | 0.84× |
+| picorv32_mc4 | METIS / core per partition | rtl | 3.2× / 2.7× | 0.74× |
+| systolic16 | row bands / METIS | netlist | 3.6× / 0.7× | 1.68× |
+| crc_bank | METIS | netlist | 0.20× | 0.21× |
+
+* Balance matters more than cut size (mdsoc_4u), and on dense dataflow the choice of
+  cut decides everything (systolic16: bands 3.6×, METIS 0.7×).
+* Compiling partitions from source RTL costs nothing; re-synthesized netlists cost 4×
+  on the picorv32 designs and 24× on crc_bank, which is why splitting inside modules
+  is expensive.
+
 ## Designs
 
 | design | origin | gates | flops | character |
@@ -225,7 +254,8 @@ src/            C++20 simulator (netlist, models, seq kernel, partitioners, Time
 tools/          synth.sh / synth_word.sh, yosys2net.py / yosys2wnet.py, bench2net.py, test.py,
                 xcheck_iverilog.py, xcheck_rtl.py, verilator_ref.py, bench.py, report.py,
                 gen_mdsoc.py (multi-die SoC generator), partan.py (partition analysis),
-                split_run.py (compiled partitions under a conservative runtime)
+                split_run.py (hand-built die split), gsplit.py (any partition, compiled),
+                gsplit_suite.sh / gsplit_report.py
 designs/        RTL, third-party sources, Makefile, generated netlists
 docs/           design notes and netlist format
 results/        benchmark outputs (not tracked)

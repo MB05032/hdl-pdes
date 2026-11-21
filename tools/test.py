@@ -45,6 +45,15 @@ SPLIT = [  # (design, cycles, threads, clock ratios)
     ("mdsoc_4x2_mb0", 1500, "0,4", "clk=2,clk_d1=3,clk_d2=5,clk_d3=4,clk_link=1"),
     ("mdsoc_4x2_l16", 1500, "4", "clk=4,clk_d1=5,clk_d2=6,clk_d3=7,clk_link=1"),
 ]
+GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threads, clock ratios)
+    ("mdsoc_4x2", "hier:4", 800, "1,4", "clk=2,clk_d1=3,clk_d2=5,clk_d3=4,clk_link=1"),
+    ("mdsoc_2x2", "partan:hier:4", 800, "1,4", "clk=2,clk_d1=3,clk_link=1"),   # cuts inside dies
+    ("mdsoc_4x2", "partan:domain:4", 800, "4", "clk=2,clk_d1=3,clk_d2=5,clk_d3=4,clk_link=1"),
+    ("picorv32_mc4", "partan:metis:4", 800, "4", ""),
+    ("mdsoc_4u", "hier:4", 800, "1,4", ""),             # units with non-default parameters
+    ("mdsoc_4x2_l16", "hier:4", 800, "4", ""),
+    ("systolic16", r"partan:band:row\[(\d+)\]:4", 800, "4", ""),              # netlist flow
+]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
     (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),
@@ -100,6 +109,16 @@ def main():
                 ok = out.returncode == 0 and "MATCH" in line
                 fails += not ok
                 print(f"{'PASS' if ok else 'FAIL'}  split  {line}", flush=True)
+    if "--split" in sys.argv:
+        for d, part, n, th, r in GSPLIT:
+            out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsplit.py"), "xcheck", d, part,
+                                  str(n), "--threads", th] + (["--clock-ratio", r] if r else []),
+                                 capture_output=True, text=True)
+            lines = [l for l in out.stdout.splitlines() if "monolithic" in l]
+            for line in lines or [f"{d} {part}: {(out.stdout + out.stderr).strip().splitlines()[-1:]}"]:
+                ok = out.returncode == 0 and "MATCH" in line
+                fails += not ok
+                print(f"{'PASS' if ok else 'FAIL'}  gsplit {line}", flush=True)
     print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 

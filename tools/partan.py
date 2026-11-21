@@ -209,6 +209,52 @@ def part_domain_hier(D, k, cost):
     return by_groups(D, key, k, cost)
 
 
+def part_band(D, k, cost, regex):
+    """Contiguous bands: each cell's index is the first number captured by `regex` in
+    the name of a net it drives (e.g. row\\[(\\d+)\\] for a systolic array); cells
+    without one take the most common index among their neighbours. Indices are cut
+    into k bands of balanced cost, so a band only talks to its neighbours."""
+    rx = re.compile(regex)
+    C = len(D.cells)
+    idx = [None] * C
+    for ci in range(C):
+        for n in D.driven[ci]:
+            m = rx.search(D.nets[n][3] or "")
+            if m:
+                idx[ci] = int(m.group(1))
+                break
+    for _ in range(20):
+        changed = False
+        for ci in range(C):
+            if idx[ci] is not None:
+                continue
+            votes = collections.Counter()
+            for n in D.cells[ci][4]:
+                d = D.nets[n][1]
+                if d >= 0 and idx[d] is not None:
+                    votes[idx[d]] += 1
+            for n in D.driven[ci]:
+                for r in D.readers[n]:
+                    if idx[r] is not None:
+                        votes[idx[r]] += 1
+            if votes:
+                idx[ci] = votes.most_common(1)[0][0]
+                changed = True
+        if not changed:
+            break
+    idx = [0 if i is None else i for i in idx]
+    w = collections.Counter()
+    for ci in range(C):
+        w[idx[ci]] += cost[ci]
+    total, acc, band, part_of = sum(w.values()), 0.0, 0, {}
+    for i in sorted(w):
+        if acc >= total * (band + 1) / k and band < k - 1:
+            band += 1
+        part_of[i] = band
+        acc += w[i]
+    return [part_of[idx[ci]] for ci in range(C)]
+
+
 def part_metis(D, k, cost):
     """gpmetis on the undirected cell graph: vertex weight = cost, edge weight =
     1 + profiled toggles per 100 cycles of the connecting nets."""
@@ -396,6 +442,8 @@ def main():
             part = part_domain_hier(D, k, cost)
         elif algo == "metis":
             part = part_metis(D, k, cost)
+        elif algo.startswith("band:"):
+            part = part_band(D, k, cost, algo[5:])
         elif algo.startswith("hdl:"):
             part = part_hdl(D, k, algo[4:], a.netlist)
         elif algo.startswith("file:"):
