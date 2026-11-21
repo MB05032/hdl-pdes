@@ -150,8 +150,9 @@ def testbench(design):
     return "\n".join(L) + "\n"
 
 
-def build(design, threads):
-    d = os.path.join(BUILD, f"{design}_t{threads}")
+def build(design, threads, noinline=False):
+    """noinline: --inline-mult 1, so module instances share code (smaller i-cache footprint)."""
+    d = os.path.join(BUILD, f"{design}_t{threads}{'_ni' if noinline else ''}")
     exe = os.path.join(d, f"V{design}")
     srcs = sources(design)
     deps = srcs + [os.path.abspath(__file__), netlist(design)]
@@ -165,6 +166,8 @@ def build(design, threads):
            "--top-module", design, "--Mdir", d, "-CFLAGS", "-O2 -march=native"]
     if threads > 1:
         cmd += ["--threads", str(threads)]
+    if noinline:
+        cmd += ["--inline-mult", "1"]
     subprocess.run(cmd + srcs + [tb], check=True, capture_output=True)
     return exe
 

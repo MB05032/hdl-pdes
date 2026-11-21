@@ -82,6 +82,12 @@ python3 tools/partan.py g.json --k 2 --netlist designs/netlists/mdsoc_2x2_rtl.ne
 python3 tools/xcheck_rtl.py designs/netlists/systolic8_rtl.net designs/netlists/systolic8.net 1000
 python3 tools/verilator_ref.py xcheck picorv32_mc4 2000
 python3 tools/verilator_ref.py bench picorv32_mc4 --threads 1,4
+
+# compiled partitions (roadmap phase 2): one Verilator model per die, conservative
+# runtime with lookahead = die-to-die link latency; checked against monolithic Verilator
+python3 tools/split_run.py xcheck mdsoc_4x2 2000 --threads 0,4
+python3 tools/split_run.py bench mdsoc_4x2 --threads 0,2,4
+python3 tools/test.py --split                         # adds the split cross-checks
 ```
 
 ## Benchmarking
@@ -165,6 +171,25 @@ verified; RTL speedups are relative to the levelized sequential kernel):
   *slower* than 1 thread on all but systolic16 (1.7×). These designs are small for
   parallel RTL simulation; absolute competitiveness needs compiled LP code.
 
+## Results so far: compiled partitions (4-core machine)
+
+From `results/split` (`tools/split_report.py`): `mdsoc_4x2` (4 dies × 2 picorv32
+cores) with link latency LAT = 2…32, one Verilator-compiled `die_half` per die under a
+conservative runtime whose window is the link latency. All runs match monolithic
+Verilator cycle by cycle. Speedups are over single-threaded monolithic Verilator.
+
+| clocks | Verilator best (1/2/4 threads, no-inline) | split, 1 thread | split, 2 threads | split, 4 threads |
+|---|---|---|---|---|
+| all equal | 1.08–1.18× | 1.44–1.48× | 2.90–3.07× | 4.46–5.73× |
+| dies 4:5:6:7, link 1 | 1.06–1.08× | 1.10–1.17× | 2.16–2.31× | 3.75–4.26× |
+
+* Splitting alone wins ~1.45× (equal clocks): every die shares one compiled model, so
+  the instruction working set is one die instead of four.
+* With uneven die clocks the fastest die bounds the run (load imbalance); Verilator's
+  multithreading collapses there (2 threads 0.6×, 4 threads 0.3×).
+* Lookahead (LAT) barely matters within one machine. 4-thread numbers on a 4-core
+  machine are noisy (±10%).
+
 ## Designs
 
 | design | origin | gates | flops | character |
@@ -199,7 +224,8 @@ Third-party sources and licenses: [designs/third_party/README.md](designs/third_
 src/            C++20 simulator (netlist, models, seq kernel, partitioners, Time Warp kernel, CLI)
 tools/          synth.sh / synth_word.sh, yosys2net.py / yosys2wnet.py, bench2net.py, test.py,
                 xcheck_iverilog.py, xcheck_rtl.py, verilator_ref.py, bench.py, report.py,
-                gen_mdsoc.py (multi-die SoC generator), partan.py (partition analysis)
+                gen_mdsoc.py (multi-die SoC generator), partan.py (partition analysis),
+                split_run.py (compiled partitions under a conservative runtime)
 designs/        RTL, third-party sources, Makefile, generated netlists
 docs/           design notes and netlist format
 results/        benchmark outputs (not tracked)

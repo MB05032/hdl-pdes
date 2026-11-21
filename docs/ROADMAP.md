@@ -152,6 +152,24 @@ results compared at the transaction level.
   nets with an 8-cycle minimum feedback latency; METIS and activity-weighted
   multilevel cut through combinational paths and create zero-latency loops.
 
+* **Compiled partitions, first win** (phase 2/3 on the multi-die SoC,
+  `tools/split_run.py`). The die-to-die channel is split at the last stage of its link
+  pipeline; each partition is one die plus the TX half of its outgoing link and the RX
+  half of its incoming one, compiled once by Verilator and instantiated per die. The
+  TX side owns the pipeline, so after a link edge it knows the next LAT lane values
+  the receiver will sample: the runtime runs windows of LAT link cycles and exchanges
+  one frame per window per link. Exact (matches monolithic Verilator cycle by cycle,
+  including uneven clocks and heavy traffic), never rolls back. On mdsoc_4x2, 4 threads
+  reach 5.0–5.7× single-threaded Verilator with equal clocks and 3.8–4.3× with die
+  clocks at 4:5:6:7 (load imbalance), while Verilator's own 2/4-thread modes reach at
+  most 1.18× and drop to 0.28× with uneven clocks. About 1.45× of the gain is
+  per-partition compilation alone (one die's code shared by all dies: ~25× fewer L1
+  i-cache misses than Verilator's fully inlined model, which `--inline-mult 1` only
+  improves by ~8%); the rest is parallel scaling (≈1.95× on 2 threads, 3.4–3.9× on 4).
+  Link latency from 2 to 32 cycles makes little difference on shared memory: a window
+  exchange costs far less than a window of compute, so lookahead will matter between
+  machines (phase 4), not within one.
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with

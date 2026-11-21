@@ -44,7 +44,96 @@ module afifo #(parameter W = 32, parameter A = 3) (
   end
 endmodule
 
-// One direction of a die-to-die link.
+// One direction of a die-to-die link, in two halves. d2d_tx (source die side) holds the
+// TX FIFO, the serializer and the LAT-stage link pipeline; d2d_rx (destination side)
+// holds the deserializer and the RX FIFO. The halves meet at the pipeline's last stage
+// (lane_v, lane_l, lane_d), so after any link-clock edge the TX side already knows the
+// next LAT lane values the RX side will sample (pipe_state): this is the lookahead the
+// partitioned runtime (tools/split_run.py) uses to run the two dies apart.
+module d2d_tx #(parameter LANE = 8, parameter LAT = 4) (
+  input  wire                  src_clk, link_clk, rstn,
+  input  wire                  in_valid,
+  input  wire [31:0]           in_data,
+  output wire                  in_ready,
+  output wire                  lane_v, lane_l,
+  output wire [LANE-1:0]       lane_d,
+  output wire [LAT*(LANE+2)-1:0] pipe_state   // {data[LAT], last[LAT], valid[LAT]}
+);
+  localparam BEATS = 32 / LANE;
+  wire        tx_empty, tx_full;
+  wire [31:0] tx_word;
+  reg  [31:0] shreg;
+  reg  [7:0]  beat;
+  reg         busy;
+  wire        take = !busy && !tx_empty;
+  wire                 lv = busy;
+  wire                 ll = busy && beat == BEATS - 1;
+  wire [LANE-1:0]      ld = shreg[LANE-1:0];
+  // link pipeline: LAT stages of {data, last, valid}, one register per stage
+  wire [LANE+1:0]      stage [0:LAT];
+  assign stage[0] = {ld, ll, lv};
+  genvar s;
+  generate for (s = 0; s < LAT; s = s + 1) begin : pipe
+    reg [LANE+1:0] q;
+    always @(posedge link_clk)
+      if (!rstn) q <= 0; else q <= stage[s];
+    assign stage[s + 1] = q;
+    assign pipe_state[s] = q[0];
+    assign pipe_state[LAT + s] = q[1];
+    assign pipe_state[2 * LAT + s * LANE +: LANE] = q[LANE+1:2];
+  end endgenerate
+  assign in_ready = !tx_full;
+  assign {lane_d, lane_l, lane_v} = stage[LAT];
+  afifo #(.W(32), .A(3)) txq (
+    .wclk(src_clk), .wrstn(rstn), .winc(in_valid), .wdata(in_data), .wfull(tx_full),
+    .rclk(link_clk), .rrstn(rstn), .rinc(take), .rdata(tx_word), .rempty(tx_empty));
+  always @(posedge link_clk) begin
+    if (!rstn) begin
+      busy <= 0; beat <= 0; shreg <= 0;
+    end else begin
+      if (take) begin
+        busy <= 1; beat <= 0; shreg <= tx_word;
+      end else if (busy) begin
+        shreg <= shreg >> LANE;
+        beat <= beat + 8'd1;
+        if (beat == BEATS - 1) busy <= 0;
+      end
+    end
+  end
+endmodule
+
+module d2d_rx #(parameter LANE = 8) (
+  input  wire            link_clk, dst_clk, rstn,
+  input  wire            lane_v, lane_l,
+  input  wire [LANE-1:0] lane_d,
+  output wire            out_valid,
+  output wire [31:0]     out_data,
+  input  wire            out_ready
+);
+  reg  [31:0] acc;
+  reg         push;
+  reg  [31:0] pushw;
+  wire        rx_full, rx_empty;
+  always @(posedge link_clk) begin
+    if (!rstn) begin
+      acc <= 0; push <= 0; pushw <= 0;
+    end else begin
+      push <= 0;
+      if (lane_v) begin
+        acc <= {lane_d, acc[31:LANE]};
+        if (lane_l) begin
+          push <= 1;
+          pushw <= {lane_d, acc[31:LANE]};
+        end
+      end
+    end
+  end
+  afifo #(.W(32), .A(3)) rxq (
+    .wclk(link_clk), .wrstn(rstn), .winc(push), .wdata(pushw), .wfull(rx_full),
+    .rclk(dst_clk), .rrstn(rstn), .rinc(out_ready), .rdata(out_data), .rempty(rx_empty));
+  assign out_valid = !rx_empty;
+endmodule
+
 module d2d_channel #(parameter LANE = 8, parameter LAT = 4) (
   input  wire        src_clk, dst_clk, link_clk, rstn,
   input  wire        in_valid,
@@ -54,57 +143,15 @@ module d2d_channel #(parameter LANE = 8, parameter LAT = 4) (
   output wire [31:0] out_data,
   input  wire        out_ready
 );
-  localparam BEATS = 32 / LANE;
-  wire        tx_empty, rx_full, tx_full;
-  wire [31:0] tx_word;
-  // serializer state (link clock)
-  reg  [31:0] shreg;
-  reg  [7:0]  beat;
-  reg         busy;
-  wire        take = !busy && !tx_empty;
-  // link pipeline: LAT stages of {valid, last, lane}
-  reg  [LAT-1:0]       pv, pl;
-  reg  [LAT*LANE-1:0]  pd;
-  wire                 lv = busy;
-  wire                 ll = busy && beat == BEATS - 1;
-  wire [LANE-1:0]      ld = shreg[LANE-1:0];
-  // deserializer
-  reg  [31:0] acc;
-  reg         push;
-  reg  [31:0] pushw;
-  assign in_ready = !tx_full;
-  afifo #(.W(32), .A(3)) txq (
-    .wclk(src_clk), .wrstn(rstn), .winc(in_valid), .wdata(in_data), .wfull(tx_full),
-    .rclk(link_clk), .rrstn(rstn), .rinc(take), .rdata(tx_word), .rempty(tx_empty));
-  always @(posedge link_clk) begin
-    if (!rstn) begin
-      busy <= 0; beat <= 0; shreg <= 0; pv <= 0; pl <= 0; pd <= 0; acc <= 0; push <= 0; pushw <= 0;
-    end else begin
-      if (take) begin
-        busy <= 1; beat <= 0; shreg <= tx_word;
-      end else if (busy) begin
-        shreg <= shreg >> LANE;
-        beat <= beat + 8'd1;
-        if (beat == BEATS - 1) busy <= 0;
-      end
-      pv <= {pv[LAT-2:0], lv};
-      pl <= {pl[LAT-2:0], ll};
-      pd <= {pd[(LAT-1)*LANE-1:0], ld};
-      push <= 0;
-      if (pv[LAT-1]) begin
-        acc <= {pd[LAT*LANE-1 -: LANE], acc[31:LANE]};
-        if (pl[LAT-1]) begin
-          push <= 1;
-          pushw <= {pd[LAT*LANE-1 -: LANE], acc[31:LANE]};
-        end
-      end
-    end
-  end
-  afifo #(.W(32), .A(3)) rxq (
-    .wclk(link_clk), .wrstn(rstn), .winc(push), .wdata(pushw), .wfull(rx_full),
-    .rclk(dst_clk), .rrstn(rstn), .rinc(out_ready), .rdata(out_data), .rempty(rx_empty));
-  wire rx_empty;
-  assign out_valid = !rx_empty;
+  wire            lv, ll;
+  wire [LANE-1:0] ld;
+  d2d_tx #(.LANE(LANE), .LAT(LAT)) tx (
+    .src_clk(src_clk), .link_clk(link_clk), .rstn(rstn), .in_valid(in_valid),
+    .in_data(in_data), .in_ready(in_ready), .lane_v(lv), .lane_l(ll), .lane_d(ld),
+    .pipe_state());
+  d2d_rx #(.LANE(LANE)) rx (
+    .link_clk(link_clk), .dst_clk(dst_clk), .rstn(rstn), .lane_v(lv), .lane_l(ll),
+    .lane_d(ld), .out_valid(out_valid), .out_data(out_data), .out_ready(out_ready));
 endmodule
 
 // A die: C cores and a mailbox. A store goes off-die when the top MB address bits
@@ -170,4 +217,33 @@ module die #(parameter C = 2, parameter MB = 4) (
     for (k = 0; k < C; k = k + 1) s = s ^ addr[32*k +: 32] ^ {wdata[32*k +: 28], wstrb[4*k +: 4]};
   end
   assign sig = s;
+endmodule
+
+// One partition of the split SoC: a die, the TX half of its outgoing link and the RX
+// half of its incoming link. Every die of an mdsoc ring is the same die_half; the
+// partitioned runtime connects pipe_state of one to the lane inputs of the next.
+module die_half #(parameter C = 2, parameter MB = 4, parameter LANE = 8, parameter LAT = 4) (
+  input  wire                    clk, clk_link, resetn,
+  input  wire [32*C-1:0]         rnd,
+  input  wire [3*C-1:0]          cls,
+  input  wire [32*C-1:0]         load,
+  input  wire [C-1:0]            ready,
+  output wire [31:0]             sig,
+  output wire [C-1:0]            valid,
+  output wire [C-1:0]            trap,
+  input  wire                    lane_v, lane_l,
+  input  wire [LANE-1:0]         lane_d,
+  output wire [LAT*(LANE+2)-1:0] pipe_state
+);
+  wire        tx_v, tx_r, rx_v, rx_r;
+  wire [31:0] tx_d, rx_d;
+  die #(.C(C), .MB(MB)) d (.clk(clk), .rstn(resetn), .rnd(rnd), .cls(cls), .load_data(load),
+    .ready(ready), .tx_valid(tx_v), .tx_data(tx_d), .tx_ready(tx_r), .rx_valid(rx_v),
+    .rx_data(rx_d), .rx_ready(rx_r), .sig(sig), .valid(valid), .trap(trap));
+  d2d_tx #(.LANE(LANE), .LAT(LAT)) tx (.src_clk(clk), .link_clk(clk_link), .rstn(resetn),
+    .in_valid(tx_v), .in_data(tx_d), .in_ready(tx_r), .lane_v(), .lane_l(), .lane_d(),
+    .pipe_state(pipe_state));
+  d2d_rx #(.LANE(LANE)) rx (.link_clk(clk_link), .dst_clk(clk), .rstn(resetn),
+    .lane_v(lane_v), .lane_l(lane_l), .lane_d(lane_d), .out_valid(rx_v), .out_data(rx_d),
+    .out_ready(rx_r));
 endmodule

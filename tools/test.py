@@ -2,7 +2,10 @@
 """Correctness sweep: every Time Warp configuration must reproduce the sequential
 kernel's commit signature exactly (same set of committed transitions), on gate-level
 and RTL netlists. For RTL netlists it also checks that event-driven (delta-cycle) and
-levelized scheduling agree on every register transition."""
+levelized scheduling agree on every register transition.
+
+--split adds the compiled partitioned runtime (tools/split_run.py): its primary
+outputs must match monolithic Verilator cycle by cycle (needs verilator)."""
 import itertools
 import json
 import os
@@ -35,6 +38,12 @@ CONFIGS = [
     (4, 4, "multilevel", "lazy", "typed", 4, ["--lp-window", "auto"]),
     (4, 8, "cone", "aggressive", "typed", 0, ["--absorb", "off"]),
     (4, 4, "multilevel", "lazy", "typed", 16, ["--flop-edge", "0.1", "--lp-window", "0.5"]),
+]
+SPLIT = [  # (design, cycles, threads, clock ratios)
+    ("mdsoc_2x2", 2000, "0,2", "clk=2,clk_d1=3,clk_link=1"),
+    ("mdsoc_2x2_mb0", 2000, "2", ""),
+    ("mdsoc_4x2_mb0", 1500, "0,4", "clk=2,clk_d1=3,clk_d2=5,clk_d3=4,clk_link=1"),
+    ("mdsoc_4x2_l16", 1500, "4", "clk=4,clk_d1=5,clk_d2=6,clk_d3=7,clk_link=1"),
 ]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
@@ -82,6 +91,15 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {d:17s} t={t} lps={l} {p:10s} {c:10s} {dl:6s} w={w} "
               f"{' '.join(extra):34s} {info}",
               flush=True)
+    if "--split" in sys.argv:
+        for d, n, th, r in SPLIT:
+            out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "split_run.py"), "xcheck", d,
+                                  str(n), "--threads", th] + (["--clock-ratio", r] if r else []),
+                                 capture_output=True, text=True)
+            for line in (out.stdout.strip().splitlines() or [f"{d}: error {out.stderr[-300:]}"]):
+                ok = out.returncode == 0 and "MATCH" in line
+                fails += not ok
+                print(f"{'PASS' if ok else 'FAIL'}  split  {line}", flush=True)
     print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 
