@@ -2,4 +2,193 @@
 
 # HDL PDES
 
-Created in [T3 Code](https://t3.codes).
+**hdlpdes** is a prototype open-source HDL simulator, at gate level and at RTL
+(word level), that partitions a design into logical processes and runs them in
+parallel with **optimistic (Time Warp) synchronization**: speculative execution, rollback through incremental
+state saving, aggressive or lazy cancellation, GVT, fossil collection, and bounded
+optimism. The design follows the WARPED/WARPED2 kernels from Philip Wilsey's group
+at the University of Cincinnati. It ships with partitioning algorithms, detailed
+performance instrumentation, and a benchmark and report pipeline for measuring how
+well parallelization works across real designs.
+
+* **Front end:** Verilog → Yosys → flat gate netlist, or flat word-level RTL netlist
+  (yosys coarse-grain cells: arithmetic, muxes, comparators, registers, memories);
+  or ISCAS'89 `.bench`.
+* **Kernels:** a lean sequential reference and a multi-threaded (shared-memory) Time
+  Warp kernel, both templates over a gate-level (3-valued) or word-level (64-bit,
+  2-state) model. RTL can run event-driven (delta cycles) or **levelized** (zero-delay
+  cells in level order within each LP; only flops and LP boundaries take a delta).
+* **RTL-specific Time Warp:** straggler absorption at register inputs, local
+  per-LP optimism windows, flop-aware partitioning.
+* **Partitioners:** round-robin, random, DFS-chunk, fan-in cone, and multilevel
+  min-cut (METIS-style), optionally weighted by profiled switching activity.
+* **Verified:** every parallel run must reproduce the sequential kernel's
+  64-bit commit signature exactly. The gate-level kernel is cross-checked cycle by
+  cycle against Icarus Verilog; the RTL kernel against the gate-level netlist of the
+  same Verilog and against Verilator.
+
+See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL
+simulation, and [docs/NETLIST_FORMAT.md](docs/NETLIST_FORMAT.md) for the netlist
+format.
+
+## Quick start
+
+```sh
+# prerequisites (Debian/Ubuntu): g++ >= 11, make, python3; yosys + iverilog to (re)build
+# designs; verilator for the RTL reference
+sudo apt-get install -y g++ make python3 yosys iverilog verilator
+
+make                 # builds build/hdlpdes
+make designs         # designs/netlists/<d>.net (gate level) and <d>_rtl.net (RTL)
+make test            # correctness sweep: Time Warp vs sequential, gate level and RTL
+```
+
+```sh
+# design statistics
+build/hdlpdes info designs/netlists/s38417.net
+
+# sequential baseline
+build/hdlpdes sim designs/netlists/mac4.net --cycles 3000
+
+# Time Warp on 4 threads, check against sequential
+build/hdlpdes sim designs/netlists/mac4.net --cycles 3000 --kernel tw --threads 4 --verify
+
+# try other policies
+build/hdlpdes sim designs/netlists/s38417.net --kernel tw --threads 4 --lps 8 \
+    --partition multilevel --weights activity --cancel lazy --window-cycles 2 \
+    --gvt-mode async --json run.json
+
+# partition quality only
+build/hdlpdes partition designs/netlists/s38417.net --lps 4 --partition cone
+
+# cross-check the sequential kernel against Icarus Verilog
+python3 tools/xcheck_iverilog.py designs/netlists/picorv32_rand.net 300
+
+# RTL: levelized Time Warp on a 4-core picorv32 SoC, lazy cancellation
+build/hdlpdes sim designs/netlists/picorv32_mc4_rtl.net --cycles 20000 --kernel tw \
+    --threads 4 --cancel lazy --window-cycles 16 --verify
+
+# RTL cross-checks: against the gate-level netlist, and against Verilator
+python3 tools/xcheck_rtl.py designs/netlists/systolic8_rtl.net designs/netlists/systolic8.net 1000
+python3 tools/verilator_ref.py xcheck picorv32_mc4 2000
+python3 tools/verilator_ref.py bench picorv32_mc4 --threads 1,4
+```
+
+## Benchmarking
+
+```sh
+python3 tools/bench.py --out results/myrun            # all suites, default designs
+python3 tools/bench.py --suite scaling,partition --designs s38417,mac4 --reps 5
+python3 tools/bench.py --designs rtl --verilator --out results/rtl   # RTL designs + Verilator
+python3 tools/report.py results/myrun                 # → results/myrun/report.html
+```
+
+`bench.py` calibrates the cycle count per design (so the sequential run takes
+about `--target-sec`), runs each configuration `--reps` times, and records the
+median. It also rejects any run whose commit signature differs from the
+sequential baseline. Suites:
+
+| suite | sweeps |
+|---|---|
+| `scaling` | worker threads 1..N (LPs = threads) |
+| `partition` | all partitioners, plus activity-weighted multilevel |
+| `cancel` | aggressive vs. lazy cancellation |
+| `window` | optimism window: 1, 2, 4, 8, 16 cycles, unbounded |
+| `lps` | over-decomposition: N, 2N, 4N LPs on N threads |
+| `gvt` | GVT period × {stop-the-world, asynchronous} |
+| `sched` | RTL: levelized vs event-driven (delta-cycle) scheduling |
+| `rtlopt` | RTL: straggler absorption, local optimism window, flop-aware partitioning |
+
+The HTML report shows speedup and event-efficiency curves, heat tables per suite,
+per-thread time breakdowns (execution / rollback / receive / GVT / idle),
+committed vs. rolled-back events per LP, GVT progress over wall time, and a table
+of every run.
+
+## Results so far: gate level (4-core machine)
+
+From `results/baseline` (7 designs, 189 parallel runs, all bit-identical to sequential;
+speedup is relative to the sequential kernel, median of 3):
+
+* **Best speedups on 4 threads:** crc_bank 2.47×, mac4 2.19×, s35932 1.71×,
+  s38417 1.55×, s38584 1.54×, fir16 1.33×, picorv32_rand 1.22×.
+* **Partitioning dominates everything else.** Round-robin and random partitions
+  are 2–5× *slower* than sequential, because over 100% of committed events become
+  messages. DFS, cone and multilevel cut traffic to ~1–15%. Weighting the
+  multilevel partitioner by profiled activity is the best choice on 4 of 7
+  designs.
+* **Lazy cancellation** helps on every design with real rollback traffic, by up
+  to +36% (fir16).
+* **Async GVT** beats stop-the-world GVT on every design by 5–35%, but needs
+  **adaptive optimism control**: without it, pathological partitions thrash
+  (efficiency below 2%).
+* **Over-decomposition** (more LPs than threads) hurts at this granularity.
+  The fixed window size barely matters once the partitioning is good.
+* **The ceiling** is single-LP Time Warp overhead: about 1.5× the sequential
+  kernel's cost (incremental state saving, GVT, queues). Gate-level events are
+  only ~30 ns of work. That makes coarser-grained (RTL / word-level) LPs the
+  natural next step.
+
+## Results so far: RTL (4-core machine)
+
+From `results/rtl` (7 RTL designs + 5 gate-level counterparts, 265 parallel runs, all
+verified; RTL speedups are relative to the levelized sequential kernel):
+
+* **Best 4-thread speedups at RTL:** crc_bank 2.90×, picorv32_mc4 2.18×, mac4 1.54×,
+  picorv32_rand 1.24×, systolic16 1.23×, systolic8 0.99×, fir16 0.68×. The same designs
+  at gate level reach 1.6–2.9× (mac4 2.83×, systolic8 2.72×, picorv32_mc4 2.41×):
+  gate-level netlists carry ~10–100× more events per cycle, so there is more work to
+  hide synchronization behind.
+* **Levelized scheduling is essential.** Delta-cycle (unit-delay) RTL Time Warp is
+  1.2–4.4× slower than levelized on the same partition, because an LP otherwise runs
+  ~10 tiny timesteps per clock phase.
+* **Lazy cancellation matters much more at RTL** (picorv32_rand 0.48× → 1.22×,
+  systolic8 0.60× → 0.94×): a rolled-back RTL phase usually regenerates identical
+  boundary values.
+* **Window:** small fixed windows are GVT-bound at RTL (each LP covers many cycles per
+  GVT round); unbounded/large windows are best (mac4 0.86× at 16 cycles → 1.54×
+  unbounded).
+* **Absorption, local windows and flop-aware partitioning** are design dependent:
+  flop-edge partitioning lifts picorv32_mc4 from 1.75× to 2.18× but halves
+  picorv32_rand; local windows raise efficiency but usually cost speed.
+* **Against Verilator:** single-threaded Verilator is 10–120× faster than hdlpdes's
+  interpreted sequential kernel on these designs, and Verilator's own 4-thread mode is
+  *slower* than 1 thread on all but systolic16 (1.7×). These designs are small for
+  parallel RTL simulation; absolute competitiveness needs compiled LP code.
+
+## Designs
+
+| design | origin | gates | flops | character |
+|---|---|---|---|---|
+| `s38417`, `s38584`, `s35932`, `s9234` | ISCAS'89 | 6k–24k | 0.2k–1.7k | classic parallel logic sim benchmarks |
+| `mac4` | `designs/rtl` | 7.8k | 416 | 4 independent 16×16 MAC lanes; arithmetic-heavy |
+| `fir16` | `designs/rtl` | 4.9k | 463 | 16-tap transposed FIR; long tap chain |
+| `crc_bank` | `designs/rtl` | 8.8k | 1,024 | 32 independent CRC-32 engines; embarrassingly parallel |
+| `picorv32` | YosysHQ picorv32 | 10.6k | 1.6k | RV32 CPU core (random bus; traps quickly) |
+| `picorv32_rand` | `designs/rtl` + picorv32 | 14.4k | 2.1k | RV32IM CPU executing random valid instructions; control-dominated |
+| `picorv32_mc4` | `designs/rtl` + picorv32 | 56.8k | 8.3k | four `picorv32_rand` cores in a ring (each core's loads see its predecessor's last store) |
+| `systolic8`, `systolic16` | `designs/rtl` | 35.6k (8×8) | 2.6k (8×8) | output-stationary systolic MAC arrays; nearest-neighbour traffic every cycle (16×16: RTL only) |
+
+Every Verilog design (all but ISCAS) also exists as a word-level RTL netlist,
+`designs/netlists/<d>_rtl.net`:
+
+| RTL netlist | cells | register bits | memories |
+|---|---|---|---|
+| `mac4_rtl` | 44 | 416 | – |
+| `fir16_rtl` | 59 | 488 | – |
+| `crc_bank_rtl` | 896 | 1,024 | – |
+| `systolic8_rtl` / `systolic16_rtl` | 636 / 2,548 | 2,566 / 10,246 | – |
+| `picorv32_rand_rtl` | 830 | 1,135 | 1 (register file) |
+| `picorv32_mc4_rtl` | 3,345 | 4,668 | 4 |
+
+Third-party sources and licenses: [designs/third_party/README.md](designs/third_party/README.md).
+
+## Repository layout
+
+```
+src/            C++20 simulator (netlist, models, seq kernel, partitioners, Time Warp kernel, CLI)
+tools/          synth.sh / synth_word.sh, yosys2net.py / yosys2wnet.py, bench2net.py, test.py,
+                xcheck_iverilog.py, xcheck_rtl.py, verilator_ref.py, bench.py, report.py
+designs/        RTL, third-party sources, Makefile, generated netlists
+docs/           design notes and netlist format
+results/        benchmark outputs (not tracked)
+```

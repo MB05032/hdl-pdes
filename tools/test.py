@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Correctness sweep: every Time Warp configuration must reproduce the sequential
+kernel's commit signature exactly (same set of committed transitions), on gate-level
+and RTL netlists. For RTL netlists it also checks that event-driven (delta-cycle) and
+levelized scheduling agree on every register transition."""
+import itertools
+import json
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "build", "hdlpdes")
+NL = os.path.join(ROOT, "designs", "netlists")
+
+DESIGNS = ["s9234", "s38417", "fir16", "mac4", "crc_bank", "picorv32", "picorv32_rand"]
+RTL_DESIGNS = ["mac4_rtl", "crc_bank_rtl", "systolic8_rtl", "picorv32_rand_rtl", "picorv32_mc4_rtl"]
+CONFIGS = [
+    # (threads, lps, partition, cancel, delay, window_cycles[, extra args])
+    (1, 1, "multilevel", "aggressive", "typed", 4),
+    (2, 2, "multilevel", "aggressive", "typed", 4),
+    (4, 4, "multilevel", "lazy", "typed", 4),
+    (4, 4, "random", "aggressive", "typed", 0),
+    (4, 8, "roundrobin", "lazy", "unit", 2),
+    (2, 8, "cone", "aggressive", "random", 8),
+    (3, 5, "dfs", "lazy", "typed", 1),
+    (4, 4, "random", "lazy", "random", 0),
+    (4, 4, "multilevel", "aggressive", "typed", 2, ["--gvt-mode", "sync"]),
+    (4, 8, "random", "lazy", "typed", 0, ["--gvt-mode", "sync", "--gvt-us", "50"]),
+    (4, 4, "random", "aggressive", "unit", 1, ["--gvt-us", "10"]),
+    (4, 6, "cone", "lazy", "typed", 2, ["--gvt-us", "10"]),
+    (4, 4, "multilevel", "lazy", "typed", 4, ["--lp-window", "auto"]),
+    (4, 8, "cone", "aggressive", "typed", 0, ["--absorb", "off"]),
+    (4, 4, "multilevel", "lazy", "typed", 16, ["--flop-edge", "0.1", "--lp-window", "0.5"]),
+]
+RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
+    (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
+    (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),
+    (3, 6, "cone", "lazy", "unit", 2, ["--sched", "event", "--gvt-mode", "sync"]),
+]
+
+
+def seq(design, extra):
+    cmd = [BIN, "sim", os.path.join(NL, design + ".net"), "--cycles", "300", "--json", "-"] + extra
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    return json.loads(out.stdout.strip().splitlines()[-1])["seq"]
+
+
+def main():
+    quick = "--quick" in sys.argv
+    designs = DESIGNS[:2] if quick else DESIGNS
+    rtl = RTL_DESIGNS[2:4] if quick else RTL_DESIGNS
+    fails = 0
+    for d in rtl:
+        ev, lv = seq(d, ["--sched", "event"]), seq(d, ["--sched", "levelized"])
+        ok = ev["reg_signature"] == lv["signature"] and ev["reg_transitions"] == lv["transitions"]
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {d:17s} seq: event-driven vs levelized register transitions "
+              f"({lv['transitions']} transitions)", flush=True)
+    runs = list(itertools.product(designs, CONFIGS)) + list(itertools.product(rtl, CONFIGS + RTL_EXTRA))
+    for d, cfg in runs:
+        t, l, p, c, dl, w = cfg[:6]
+        extra = cfg[6] if len(cfg) > 6 else []
+        cmd = [BIN, "sim", os.path.join(NL, d + ".net"), "--kernel", "tw", "--threads", str(t),
+               "--lps", str(l), "--partition", p, "--cancel", c, "--delay", dl,
+               "--window-cycles", str(w), "--cycles", "300" if d.endswith("_rtl") else "120",
+               "--verify", "--json", "-"] + extra
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            js = json.loads(out.stdout.strip().splitlines()[-1])
+            ok = js.get("verified", False)
+            tw = js["tw"]
+            info = (f"eff {100 * tw['efficiency']:5.1f}%  rollbacks {tw['rollbacks']:6d}  "
+                    f"anti {tw['anti_sent']:6d}  lazy_hits {tw['lazy_hits']:5d}")
+        except Exception as e:  # noqa: BLE001
+            ok, info = False, f"error: {e} {out.stderr[-300:] if 'out' in dir() else ''}"
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {d:17s} t={t} lps={l} {p:10s} {c:10s} {dl:6s} w={w} "
+              f"{' '.join(extra):34s} {info}",
+              flush=True)
+    print(f"\n{fails} failure(s)")
+    sys.exit(1 if fails else 0)
+
+
+if __name__ == "__main__":
+    main()

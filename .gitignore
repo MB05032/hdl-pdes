@@ -1,0 +1,8 @@
+build/
+results/
+__pycache__/
+*.pyc
+designs/netlists/*.json
+designs/netlists/*.log
+designs/netlists/*
+!designs/netlists/.gitkeep
