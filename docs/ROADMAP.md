@@ -345,6 +345,33 @@ results compared at the transaction level.
     Verilator 4T** (80.1k); rocket_s8 (`ip_fb1`): 62.3k, 1.32× (47.1k). rocket_s8 is
     now limited by balance (partitions 30k–42k TSC per cycle).
 
+* **Overnight measured search, rollback validated, cost model on ~290 runs**
+  (2026-11-22, cost model provisional).
+  - *Measured local search* (`tools/search.py`: move instances out of the busiest
+    partition, random moves and swaps; accept only gains confirmed by a second
+    measurement): ~150 candidates per design. The accepted "improvements"
+    (rocket_s4 128k, rocket_s8 64k instrumented) did not survive a proper benchmark
+    (123.8k and 59.6k vs 125.4k and 62.3k for the previous best): the measurement
+    noise (±4–5%) is as large as what local moves gain around a good partition.
+    Headline unchanged: **1.57× (4 tiles) and 1.32× (8 tiles) over Verilator 4T**.
+  - *Rollback works*: `HDLPDES_CKPT_TEST=N` makes every partition save its model state
+    every N cycles, run three real clock cycles, and restore. Rocket and the
+    regression suite stay exact; the control without restore mismatches in 29,856 of
+    30,000 cycles. Copying a Verilator model's root object is a complete checkpoint.
+  - *Cost models* (139 rocket_s4 + 148 rocket_s8 runs, current runtime):
+
+    | model | busy err s4 / s8 (CV) | rank ρ s4 / s8 | busy err s4→s8 / s8→s4 | wall err s4→s8 |
+    |---|---|---|---|---|
+    | vprof (additive) | 12% / 10% | 0.57 / 0.55 | 11% / 19% | 16% |
+    | + code beyond L2 | 12% / 10% | 0.61 / 0.65 | 11% / 15% | 7% |
+    | per-module-type learned | 5% / 7% | 0.52 / 0.41 | 30% / 49% | 25% |
+
+    Ceiling: even the measured per-partition eval times, put through max(eval +
+    overhead), rank runs only at ρ 0.77 / 0.84 (wall error 3–4%): dynamic coupling
+    between partitions is outside this model structure. Learned per-type costs
+    overfit a design; the code-footprint term is the one non-additive term that
+    transfers. The runtime overhead term differs per design (3.6k vs 5.7k TSC base).
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with

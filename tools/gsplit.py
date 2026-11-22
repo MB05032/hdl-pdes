@@ -1443,6 +1443,9 @@ class Split:
             'static bool dump = false;',
             '// HDLPDES_PROF=1: TSC cycles and counts of eval() per partition (0 rising edge, 1 comb phase, 2 inputs, 3 falling edge)',
             'static bool prof = false;',
+            '// HDLPDES_CKPT_TEST=N: every N cycles each partition saves its model state, runs three',
+            '// real clock cycles on it, and restores it (a rollback; outputs must not change)',
+            'static int ckt = 0;',
             'struct Stepper { virtual bool step() = 0; virtual ~Stepper() {} bool done = false; std::string po;',
             '  uint64_t evc[4] = {}, evn[4] = {}; uint64_t idle = 0;',
             '  std::vector<uint64_t> imsg, ichg, ich;   // per input channel: messages, messages changing a value',
@@ -1468,6 +1471,7 @@ class Split:
               '  cycles = strtoull(argv[1], 0, 10); seed = strtoull(argv[2], 0, 10);',
               '  const char* pof = strcmp(argv[3], "-") ? argv[3] : nullptr; dump = pof != nullptr;',
               '  int nthr = atoi(argv[4]); prof = getenv("HDLPDES_PROF") != nullptr;',
+              '  ckt = getenv("HDLPDES_CKPT_TEST") ? atoi(getenv("HDLPDES_CKPT_TEST")) : 0;',
               '  for (int c = 0; c < K; c++) r[c] = argc > 5 + c ? strtoll(argv[5 + c], 0, 10) : 1;',
               '  int64_t rmax = 1; for (int c = 0; c < K; c++) if (r[c] > rmax) rmax = r[c];',
               '  rst0 = 4 * ((rmax + r[0] - 1) / r[0]);',
@@ -1673,6 +1677,14 @@ class Split:
         # eval, unless outputs must be published now.
         L += ['      if (dump && t % r[0] == 0 && ((t / r[0]) & 1)) { if (pend) { EV(2); pend = false; } record(); }',
               '      bool e = false, d = false, up = false;']
+        if clocks:
+            ck = pn_(clocks[0][1])
+            L += ['      if (ckt && t % r[0] == 0 && ((t / r[0]) & 1) && ((t / r[0]) / 2) % ckt == 0) {',
+                  '        std::vector<char> b_(sizeof(*top.rootp)); memcpy(b_.data(), (void*)top.rootp, b_.size());',
+                  f'        const auto c0_ = top.{ck};',
+                  f'        for (int k_ = 0; k_ < 3; k_++) {{ top.{ck} = 1; top.eval(); top.{ck} = 0; top.eval(); }}',
+                  f'        if (!getenv("HDLPDES_CKPT_NORESTORE")) memcpy((void*)top.rootp, b_.data(), b_.size()); (void)c0_;',
+                  '      }']
         for c, pn in clocks:
             cidx = self.clocks.index(c)
             L.append(f'      if (t % r[{cidx}] == 0) {{ top.{pn_(pn)} = (t / r[{cidx}]) & 1; e = true; up |= (t / r[{cidx}]) & 1; }}')
