@@ -262,6 +262,35 @@ results compared at the transaction level.
     instead of phases; skip no-op falling-edge evals) and a cost model that is not
     additive (eval count × eval cost per partition, learned from measurements).
 
+* **Eval multiplicity on Rocket: combinational duplication vs change-driven phases**
+  (2026-11-21). Profiling split falling-edge evals out of edge evals: they cost ~300 TSC
+  cycles when nothing is pending, so skipping them is not a lever. Combinational phases
+  were (~25% of the critical partition).
+  - *Duplication* (`gsplit --expand-comb [--dup-max PCT]`, opt-in): find the unit
+    instances on a combinational path between partition boundaries; expand thin
+    wrappers (own logic ≤ 10% of subtree) into glue, duplicate other instances whole
+    (compiled from source, state included: every copy sees the same inputs) into every
+    partition reading them, iterate. `replicate()` now computes sinks over strongly
+    connected components (unit-level cycles such as xbar → atomics → xbar without a
+    port-level loop left copies missing). All variants exact. Results on rocket_s4
+    `ip_fb6`, 4 threads: flattening leaves into glue 46k cycles/s (Verilator runs the
+    flat netlist slowly and 2,762 cells were copied); whole-unit duplication with
+    dup-max 1% / 2% / 4%: 91k / 88k / 47k. Removing the last phases means copying the
+    system-bus xbar and TLToAXI4 into every partition, and the uncore is expensive
+    (finding 1). **Duplication loses on this design.**
+  - *Change-driven phases* (default): a received message marks the partition pending
+    only if it changes an input's value. Most combinational channels carry the same
+    ready/valid values most cycles, so phase evals all but vanish (critical partition
+    3.0 → 2.06 evals/cycle) without copying anything.
+  - **Results** (`results/scale/rocket_dup.jsonl`, exact vs monolithic, same session):
+    rocket_s4 109.1k cycles/s at 4 threads = 2.89× Verilator 1T, **1.38× Verilator
+    4T** (79.2k); rocket_s8 59.9k = 3.14×, **1.29× Verilator 4T** (46.3k). First win
+    over Verilator's own threading on a real SoC. One-thread split runs remain ~0.7×
+    (cache interference, finding 3).
+  - Implication for cost models: a partition's eval count depends on how often its
+    boundary *values* change, not on the static presence of combinational paths, so
+    activity belongs in the cost model.
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with

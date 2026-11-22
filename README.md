@@ -228,13 +228,16 @@ All runs match monolithic Verilator cycle by cycle (`results/scale/rocket.jsonl`
 
 | design | Verilator 1T | Verilator 2T / 4T | split 2T / 4T (best partition) |
 |---|---|---|---|
-| rocket_s4 (4 tiles) | 39.4k cycles/s | 1.70× / 2.03× | 1.01× / 2.12× |
-| rocket_s8 (8 tiles) | 18.7k cycles/s | 1.62× / 2.47× | 1.30× / 2.39× |
+| rocket_s4 (4 tiles) | 37.8k cycles/s | 1.73× / 2.10× | 1.19× / **2.89×** |
+| rocket_s8 (8 tiles) | 19.1k cycles/s | 1.60× / 2.43× | 1.49× / **3.14×** |
 
-Parity with Verilator's own threading, which does scale at this size. See
-docs/ROADMAP.md (Progress) for what limits the split: partition cost is evals per
-cycle × eval cost, combinational paths through the interconnect, and costs that are
-not additive across partition-mates.
+At 4 threads the split is 1.38× (4 tiles) and 1.29× (8 tiles) faster than Verilator's
+own multithreading, which does scale at this size (`results/scale/rocket_dup.jsonl`).
+Combinational paths through the interconnect run in per-step phases that evaluate only
+when a boundary value actually changes; duplicating the interconnect logic into its
+readers instead (`--expand-comb`) costs more than it saves on Rocket. See
+docs/ROADMAP.md (Progress) for the findings: partition cost is evals per cycle × eval
+cost, and costs are not additive across partition-mates.
 
 ```
 tools/costs.py rocket_s4 --cost vprof                 # instance costs (static | vprof | fb)

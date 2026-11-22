@@ -213,12 +213,13 @@ SEQ_TYPES = {"$dff", "$dffe", "$sdff", "$sdffe", "$sdffce", "$adff", "$adffe", "
              "$dffsr", "$dffsre", "$mem_v2", "$dlatch", "$adlatch", "$dlatchsr", "$sr"}
 
 
-def replicate(F, top, assign, fixed):
+def replicate(F, top, assign, fixed, dup=()):
     """Cut only at registers: every combinational glue cell moves to the partitions of
     the registers / memories / unit instances its outputs reach through combinational
     logic, and is replicated (RepCut-style) when they lie in several partitions. Then
     no partition passes a value combinationally from one boundary to another through
-    glue logic. Returns the number of replicas added."""
+    glue logic. Unit instances in `dup` are treated the same way (copied whole, with
+    their state, into every partition that reads them). Returns the number of replicas."""
     sys.setrecursionlimit(1000000)
     mods = F["modules"]
     T = mods[top]
@@ -230,7 +231,7 @@ def replicate(F, top, assign, fixed):
         return c.get("port_directions", {})
 
     def comb(cn):
-        return cn not in fixed and cells[cn]["type"] not in SEQ_TYPES and cells[cn]["type"] not in mods
+        return cn in dup or (cn not in fixed and cells[cn]["type"] not in SEQ_TYPES and cells[cn]["type"] not in mods)
     drv, readers = {}, collections.defaultdict(list)
     for cn, c in cells.items():
         for pn, d in dirs(c).items():
@@ -241,14 +242,15 @@ def replicate(F, top, assign, fixed):
                     else:
                         readers[x].append(cn)
     pos = {x for q in T["ports"].values() if q["direction"] == "output" for x in q["bits"] if isinstance(x, int)}
-    S = {}
-
-    def sinks(cn):
-        if cn in S:
-            return S[cn]
-        S[cn] = set()
-        out = set()
-        c = cells[cn]
+    # partitions each combinational cell feeds (through combinational cells). Cells can
+    # form cycles at cell level without a combinational loop (unit instances: a -> b on
+    # one port pair, b -> a on another), so sinks are unions over strongly connected
+    # components (iterative Tarjan; SCCs complete in reverse topological order)
+    succ, base = {}, {}
+    for cn, c in cells.items():
+        if not comb(cn):
+            continue
+        sc, bs = set(), set()
         for pn, d in dirs(c).items():
             if d != "output":
                 continue
@@ -256,11 +258,55 @@ def replicate(F, top, assign, fixed):
                 if not isinstance(x, int):
                     continue
                 if x in pos:
-                    out.add(assign[cn])
+                    bs.add(assign[cn])
                 for r in readers[x]:
-                    out |= sinks(r) if comb(r) else {assign[r]}
-        S[cn] = out or {assign[cn]}
-        return S[cn]
+                    if comb(r):
+                        sc.add(r)
+                    else:
+                        bs.add(assign[r])
+        succ[cn], base[cn] = sorted(sc), bs
+    S, idx, low, onst, st, n = {}, {}, {}, set(), [], 0
+    for root in succ:
+        if root in idx:
+            continue
+        work = [(root, 0)]
+        while work:
+            v, i = work.pop()
+            if i == 0:
+                idx[v] = low[v] = n
+                n += 1
+                st.append(v)
+                onst.add(v)
+            if i < len(succ[v]):
+                work.append((v, i + 1))
+                w = succ[v][i]
+                if w not in idx:
+                    work.append((w, 0))
+                elif w in onst:
+                    low[v] = min(low[v], idx[w])
+                continue
+            if low[v] == idx[v]:
+                comp = []
+                while True:
+                    w = st.pop()
+                    onst.discard(w)
+                    comp.append(w)
+                    if w == v:
+                        break
+                out = set()
+                for w in comp:
+                    out |= base[w]
+                    for r in succ[w]:
+                        if r in S:
+                            out |= S[r]
+                for w in comp:
+                    S[w] = out
+            if work:
+                u = work[-1][0]
+                low[u] = min(low[u], low[v])
+
+    def sinks(cn):
+        return S[cn] or {assign[cn]}
     copies = {}
     for cn in list(cells):
         if comb(cn):
@@ -388,8 +434,9 @@ def cell_path(cname):
 class Split:
     """Partitioned design: modules, ports, channels, stimulus and output maps."""
 
-    def __init__(self, design, spec, tag=None, mode="auto", replicate=True):
-        self.design, self.mode, self.replicate = design, mode, replicate
+    def __init__(self, design, spec, tag=None, mode="auto", replicate=True, expand_comb=False, dup_max=0.02):
+        self.design, self.mode, self.replicate, self.expand_comb = design, mode, replicate, expand_comb
+        self.dup_max = dup_max
         self.notes = []
         if spec.startswith(("inst:", "ipart:")):
             self._init_inst(design, spec, tag)
@@ -420,10 +467,51 @@ class Split:
         f = spec[5:]
         units = {P: int(q) for P, q in json.load(open(f))["units"].items()}
         tag = tag or re.sub(r"[^A-Za-z0-9_]+", "_", os.path.basename(f).replace(".json", ""))
-        self.dir = os.path.join(BUILD, design, f"{tag}_inst")
+        self.dir = os.path.join(BUILD, design, f"{tag}_inst" + (f"_d{round(100 * self.dup_max, 2):g}"
+                                                                if self.expand_comb else ""))
         os.makedirs(self.dir, exist_ok=True)
         self.mode = "rtl"
-        self._finish(self._tag_inst(units))
+        # combinational logic duplication: a unit instance that carries a combinational
+        # path from one partition boundary to another is expanded (its logic becomes glue,
+        # its child instances units of the same partition), repeatedly, until no unit
+        # does; replicate() then copies combinational glue into every partition it feeds,
+        # so that cuts fall on registers and no partition needs a combinational phase
+        # A wrapper (an instance with child instances) is expanded: its own logic becomes
+        # glue, its children units of the same partition. A leaf instance is duplicated
+        # whole, compiled from source, into every partition that reads it (state and all:
+        # every copy sees the same inputs, so all copies hold the same state).
+        # Which: a thin wrapper (own logic <= 10% of its subtree, static cost) is expanded;
+        # anything else is duplicated if its subtree costs at most dup_max (fraction of the
+        # design), else kept, and its paths run in combinational phases.
+        expand, dup, keep, rounds = {}, set(), set(), 0
+        own = tot = None
+        while True:
+            self.notes = []
+            self._finish(self._tag_inst(units, expand, dup))
+            cu = self._comb_units() if self.expand_comb and self.replicate else {}
+            cu = {P: q for P, q in cu.items() if P not in expand and P not in dup and P not in keep}
+            if not cu or rounds >= 16:
+                break
+            if own is None:
+                import costs
+                tree = costs.Tree(design)
+                own = costs.static_costs(tree)
+                tot = costs.subtree(tree, own)
+            T = tot[""] or 1.0
+            for P, q in cu.items():
+                if any(c["type"] in self.H for c in self.H[self.units[P][0]]["cells"].values()) and \
+                        own.get(P, 0.0) <= 0.1 * tot.get(P, 0.0):
+                    expand[P] = q
+                elif tot.get(P, 0.0) <= self.dup_max * T:
+                    dup.add(P)
+                else:
+                    keep.add(P)
+            rounds += 1
+        if expand or dup or keep:
+            self.notes.insert(0, f"combinational paths between partitions: expanded {len(expand)} wrapper "
+                                 f"instance(s), duplicated {len(dup)} instance(s), kept {len(keep)} "
+                                 f"({rounds} round(s))" + (f"; kept: {', '.join(sorted(keep)[:4])}" if keep else ""))
+        self.expanded, self.duplicated, self.kept = expand, dup, keep
 
     def _finish(self, tj):
         design = self.design
@@ -460,16 +548,22 @@ class Split:
     def _elaborate(self):
         return elaborate(self.design)
 
-    def _tag_inst(self, spec):
+    def _tag_inst(self, spec, expand=None, dup=()):
         """Instance flow: the partition names module instances (path -> partition).
         Every other instance that is not an ancestor of a named one is a unit too, placed
-        with its neighbours; only the logic of ancestors is flattened (glue)."""
+        with its neighbours; only the logic of ancestors is flattened (glue).
+        expand: further instances to flatten {path: partition} (their child instances
+        become units of that partition; their own logic is glue placed there)."""
         design = self.design
         hj, H = self._elaborate()
-        anc = set()
-        for P in spec:
+        expand = expand or {}
+        spec = dict(spec)
+        anc = set(expand)
+        for P in list(spec) + list(expand):
             parts = P.split(".")
             anc |= {".".join(parts[:i]) for i in range(1, len(parts))}
+        for P, q in expand.items():
+            spec[P] = q
         seen = set()
         forced = set()
         while True:
@@ -498,7 +592,7 @@ class Split:
         if forced:
             self.notes.append(f"module(s) {', '.join(sorted(forced)[:4])} are both expanded and units: "
                               "flattened everywhere")
-        return self._place(hj, H, units, {}, None)
+        return self._place(hj, H, units, {}, None, glue_hint=expand, dup=dup)
 
     def _tag_rtl(self, part):
         """RTL mode: snap the partition to module instances. The coarsest instances whose
@@ -592,9 +686,10 @@ class Split:
                 P = P.rsplit(".", 1)[0] if "." in P else ""
         return self._place(hj, H, units, name2part, glue_part)
 
-    def _place(self, hj, H, units, name2part, glue_part):
+    def _place(self, hj, H, units, name2part, glue_part, glue_hint=None, dup=()):
         """Flatten everything but the units, place the glue cells, tag them for submod.
-        units: path -> (module, partition or None: placed with its neighbours)."""
+        units: path -> (module, partition or None: placed with its neighbours).
+        glue_hint: instance path -> partition for the logic flattened from it."""
         design = self.design
         unit_types = {t for t, _ in units.values()}
         fj = os.path.join(self.dir, "flat.json")
@@ -640,6 +735,12 @@ class Split:
                                         if x in bitname and bitname[x] in name2part)
             if votes:
                 assign[cn] = votes.most_common(1)[0][0]
+            elif glue_hint:
+                q = cell_path(cn)
+                while q not in glue_hint and q:
+                    q = q.rpartition(".")[0]
+                if q in glue_hint:
+                    assign[cn] = glue_hint[q]
         missing = [P for P in units if P not in top["cells"]]
         if missing:
             sys.exit(f"internal error: unit instance(s) lost in flattening: {', '.join(missing[:3])}")
@@ -690,9 +791,10 @@ class Split:
                 if votes:
                     assign[cn] = votes.most_common(1)[0][0]
         if self.replicate:
-            nrep = replicate(F, design, assign, set(units))
+            nrep = replicate(F, design, assign, set(units), set(dup))
             if nrep:
-                self.notes.append(f"replicated {nrep} combinational glue cell(s) so that cuts fall on registers")
+                self.notes.append(f"replicated {nrep} combinational glue cell(s) / duplicated unit(s) "
+                                  "so that cuts fall on registers")
         renum = {p: i for i, p in enumerate(sorted(set(assign.values())))}
         counts = collections.Counter()
         for cn, c in top["cells"].items():
@@ -706,6 +808,7 @@ class Split:
             c["attributes"]["submod"] = f"p{rr[int(c['attributes']['submod'][1:])]}"
         self.units = units
         self.unit_part = {cn: rr[renum[assign[cn]]] for cn in units if cn in assign}
+        self.unit_assign = {cn: assign[cn] for cn in units if cn in assign}   # partition numbering of the spec
         self.H = H
         isolate(F, design)
         tj = os.path.join(self.dir, "tagged.json")
@@ -895,6 +998,85 @@ class Split:
                 sp |= set(map(tuple, self.chans[d]["spec"]))
             ch["spec"] = sorted(sp)
         self.ncomb = sum(1 for ch in self.chans if ch["deps"])
+
+    def _comb_units(self):
+        """Unit instances on a combinational path from a boundary input of their partition
+        to one of its combinational channel outputs: {instance path: partition (numbering
+        of the partition spec)}."""
+        found = {}
+        for p, mn in self.mods.items():
+            outs = [pn for ch in self.chans if ch["src"] == p and ch["deps"] for pn in ch["ports"]]
+            if not outs:
+                continue
+            M, drv, inbit = self._modinfo(mn)
+            mods = self.post["modules"]
+            bndport = {r[1] for r in self.pin[p] if r[0] == "bnd"}
+            readers = collections.defaultdict(list)
+            for cn, c in M["cells"].items():
+                t = c["type"]
+                dirs = ({q: v["direction"] for q, v in mods[t]["ports"].items()} if t in mods
+                        else c.get("port_directions", {}))
+                for pn, d in dirs.items():
+                    if d != "output":
+                        for x in c["connections"].get(pn, []):
+                            if isinstance(x, int):
+                                readers[x].append((cn, pn))
+
+            def through(cn):
+                """{input port: [output ports]} of combinational paths through cell cn."""
+                c = M["cells"][cn]
+                t = c["type"]
+                if t in mods:
+                    r = collections.defaultdict(list)
+                    for op, v in mods[t]["ports"].items():
+                        if v["direction"] == "output":
+                            for it in self._modsup(t, op):
+                                if it[0] == "in":
+                                    r[it[1]].append(op)
+                    return r
+                if t in self.EDGE:
+                    return {}
+                if t in self.ASYNC:
+                    return {a: ["Q"] for a in self.ASYNC[t]}
+                if t == "$mem_v2":
+                    return {"RD_ADDR": ["RD_DATA"]}
+                dirs = c.get("port_directions", {})
+                return {pn: [q for q, d in dirs.items() if d == "output"] for pn, d in dirs.items() if d == "input"}
+            thr = {}
+            # forward: bits combinationally reachable from boundary inputs
+            taint = {x for x, pn in inbit.items() if pn in bndport}
+            work = list(taint)
+            while work:
+                x = work.pop()
+                for cn, pn in readers.get(x, ()):
+                    if cn not in thr:
+                        thr[cn] = through(cn)
+                    for op in thr[cn].get(pn, ()):
+                        for y in M["cells"][cn]["connections"].get(op, []):
+                            if isinstance(y, int) and y not in taint:
+                                taint.add(y)
+                                work.append(y)
+            # backward from combinational outputs, through tainted bits only
+            seen = set()
+            work = [x for pn in outs for x in M["ports"][pn]["bits"] if isinstance(x, int) and x in taint]
+            while work:
+                x = work.pop()
+                if x in seen or x not in drv:
+                    continue
+                seen.add(x)
+                cn, opn = drv[x]
+                if cn not in thr:
+                    thr[cn] = through(cn)
+                hit = False
+                for ip, ops in thr[cn].items():
+                    if opn in ops:
+                        for y in M["cells"][cn]["connections"].get(ip, []):
+                            if isinstance(y, int) and y in taint:
+                                hit = True
+                                work.append(y)
+                if hit and M["cells"][cn]["type"] in mods and cn in self.unit_assign:
+                    found[cn] = self.unit_assign[cn]
+        return found
 
     # flops whose output changes only at a clock edge (other inputs are sampled)
     EDGE = {"$dff", "$dffe", "$sdff", "$sdffe", "$sdffce"}
@@ -1179,10 +1361,10 @@ class Split:
             '};',
             f'static Chan chan[{max(1, len(self.chans))}];',
             'static bool dump = false;',
-            '// HDLPDES_PROF=1: TSC cycles and counts of eval() per partition (0 edge, 1 comb phase, 2 inputs)',
+            '// HDLPDES_PROF=1: TSC cycles and counts of eval() per partition (0 rising edge, 1 comb phase, 2 inputs, 3 falling edge)',
             'static bool prof = false;',
             'struct Stepper { virtual bool step() = 0; virtual ~Stepper() {} bool done = false; std::string po;',
-            '  uint64_t evc[3] = {}, evn[3] = {}; };',
+            '  uint64_t evc[4] = {}, evn[4] = {}; };',
             '#define EV(k) do { if (prof) { uint64_t a_ = __rdtsc(); top.eval(); evc[k] += __rdtsc() - a_; evn[k]++; } \\',
             '                   else top.eval(); } while (0)']
         for ci, ch in enumerate(self.chans):
@@ -1259,9 +1441,10 @@ class Split:
         L += ["      fputc('\\n', f);", '    }', '    fclose(f);', '  }',
               '  if (prof) {',
               '    printf("{\\"prof\\": [");',
-              f'    for (int p = 0; p < {k}; p++) printf("%s[%llu, %llu, %llu, %llu, %llu, %llu]", p ? ", " : "",',
+              f'    for (int p = 0; p < {k}; p++) printf("%s[%llu, %llu, %llu, %llu, %llu, %llu, %llu, %llu]", p ? ", " : "",',
               '      (unsigned long long)P[p]->evc[0], (unsigned long long)P[p]->evn[0], (unsigned long long)P[p]->evc[1],',
-              '      (unsigned long long)P[p]->evn[1], (unsigned long long)P[p]->evc[2], (unsigned long long)P[p]->evn[2]);',
+              '      (unsigned long long)P[p]->evn[1], (unsigned long long)P[p]->evc[2], (unsigned long long)P[p]->evn[2],',
+              '      (unsigned long long)P[p]->evc[3], (unsigned long long)P[p]->evn[3]);',
               '    printf("]}\\n"); }',
               '  printf("{\\"cycles\\": %llu, \\"wall_sec\\": %.6f, \\"messages\\": %llu}\\n",',
               '         (unsigned long long)cycles, s, (unsigned long long)msgs);',
@@ -1325,7 +1508,7 @@ class Split:
             L += [f'    chan[{ci}].prod.store(++pr[{j}], std::memory_order_release);', '  }']
         # apply
         for i, (ci, ch) in enumerate(ins):
-            L += [f'  void apply{i}(const uint64_t* w) {{']
+            L += [f'  bool apply{i}(const uint64_t* w) {{', '    bool c = false; uint64_t v;']
             for r in self.pin[p]:
                 if r[0] != "bnd" or r[4][0] != ch["src"] or r[4][1] not in ch["layout"]:
                     continue
@@ -1333,7 +1516,9 @@ class Split:
                 off = ch["layout"][spn][0] + slo
                 for lo in range(0, r[3], 64):
                     n = min(64, r[3] - lo)
-                    L.append(f'    wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, get(w, {off + lo}, {n}));')
+                    L.append(f'    v = get(w, {off + lo}, {n}); if (rd(top.{pn_(r[1])}, {r[2] + lo}, {n}) != v) '
+                             f'{{ wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, v); c = true; }}')
+            L.append('    return c;')
             L.append('  }')
         L += ['  bool step() override {', '    bool prog = false;', '    while (t < T) {']
         for li, lv in enumerate(levels):
@@ -1348,7 +1533,7 @@ class Split:
                 L += [f'          {{ Chan& C = chan[{ci}]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
                       f'            while (cur[{i}] < pp) {{ const uint64_t* s = C.slot(cur[{i}]);',
                       f'              if ((int64_t)s[0] > t) break;',
-                      f'              apply{i}(s + 2); lh[{i}] = (int64_t)s[1]; cur[{i}]++; pend = true; }}',
+                      f'              pend |= apply{i}(s + 2); lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
                       f'            C.cons.store(cur[{i}], std::memory_order_release);',
                       f'            if (lh[{i}] <= t) return prog; }}']
             L.append('          if (pend) { EV(1); pend = false; }')
@@ -1365,7 +1550,7 @@ class Split:
             L += [f'      {{ Chan& C = chan[{ci}]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
                   f'        while (cur[{i}] < pp) {{ const uint64_t* s = C.slot(cur[{i}]);',
                   f'          if ((int64_t)s[0] >= t) break;',
-                  f'          apply{i}(s + 2); lh[{i}] = (int64_t)s[1]; cur[{i}]++; pend = true; }}',
+                  f'          pend |= apply{i}(s + 2); lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
                   f'        C.cons.store(cur[{i}], std::memory_order_release);',
                   f'        if (lh[{i}] < t) return prog; }}']
         for j, (ci, ch) in enumerate(outs):
@@ -1376,10 +1561,10 @@ class Split:
         # eval. Inputs that change without a local clock edge stay pending until the next
         # eval, unless outputs must be published now.
         L += ['      if (dump && t % r[0] == 0 && ((t / r[0]) & 1)) { if (pend) { EV(2); pend = false; } record(); }',
-              '      bool e = false, d = false;']
+              '      bool e = false, d = false, up = false;']
         for c, pn in clocks:
             cidx = self.clocks.index(c)
-            L.append(f'      if (t % r[{cidx}] == 0) {{ top.{pn_(pn)} = (t / r[{cidx}]) & 1; e = true; }}')
+            L.append(f'      if (t % r[{cidx}] == 0) {{ top.{pn_(pn)} = (t / r[{cidx}]) & 1; e = true; up |= (t / r[{cidx}]) & 1; }}')
         inp = []
         for rr in rst:
             inp += ['      if (t % r[0] == 0 && !((t / r[0]) & 1)) {',
@@ -1399,9 +1584,9 @@ class Split:
                     inp.append(f'        wr(top.{pn_(rr[1])}, {rr[2] + lo}, {n}, bits({b0 + lo}, {n}, cyc));')
             inp += ['        d = true;', '      }']
         if not self.negedge:
-            L += inp + ['      if (e) { EV(0); pend = d = false; }']
+            L += inp + ['      if (e) { if (up) EV(0); else EV(3); pend = d = false; }']
         else:
-            L += ['      if (e) { EV(0); pend = false; }'] + inp
+            L += ['      if (e) { if (up) EV(0); else EV(3); pend = false; }'] + inp
         L.append('      if (d) pend = true;')
         if plain:
             L.append('      if (pend && (' + " || ".join(f"chg{ci}(t)" for _, ci, _ in plain) +
@@ -1470,12 +1655,13 @@ def profile(sp, cycles, ratios, threads=1):
                          env=dict(os.environ, HDLPDES_PROF="1")).stdout.strip().splitlines()
     pr = next(json.loads(l)["prof"] for l in out if l.startswith('{"prof"'))
     res = json.loads(out[-1])
-    tot = sum(r[0] + r[2] + r[4] for r in pr)
+    tot = sum(r[0] + r[2] + r[4] + r[6] for r in pr)
     rows = []
     for p, r in enumerate(pr):
-        c = r[0] + r[2] + r[4]
+        c = r[0] + r[2] + r[4] + r[6]
         rows.append({"p": p, "tsc_per_cycle": c / cycles, "share": c / max(1, tot), "edge": r[0] / cycles,
-                     "comb": r[2] / cycles, "inputs": r[4] / cycles, "evals_per_cycle": (r[1] + r[3] + r[5]) / cycles})
+                     "fall": r[6] / cycles, "comb": r[2] / cycles, "inputs": r[4] / cycles,
+                     "evals_per_cycle": (r[1] + r[3] + r[5] + r[7]) / cycles})
     if getattr(sp, "unit_part", None):
         # feedback for tools/costs.py (provider fb): measured cost of each partition's units
         with open(os.path.join(BUILD, sp.design, "feedback.jsonl"), "a") as f:
@@ -1547,13 +1733,20 @@ def main():
     ap.add_argument("--clock-ratio", default="")
     ap.add_argument("--tag")
     ap.add_argument("--no-replicate", action="store_true", help="rtl flow: keep glue where the partition put it")
+    ap.add_argument("--expand-comb", action="store_true",
+                    help="instance flow: expand / duplicate unit instances with combinational paths between "
+                         "partitions instead of running those paths in combinational phases (on Rocket this "
+                         "costs more than the phases it removes; see docs/ROADMAP.md)")
+    ap.add_argument("--dup-max", type=float, default=2.0,
+                    help="with --expand-comb: duplicate an instance with combinational paths between partitions "
+                         "only if it costs at most this percentage of the design (static cost)")
     ap.add_argument("--flow", choices=["auto", "rtl", "netlist"], default="auto",
                     help="rtl: whole module instances compiled from source; netlist: flat word-level netlist; "
                          "auto (default): rtl unless the partition splits a leaf module")
     ap.add_argument("--no-mono", action="store_true", help="bench: skip the monolithic Verilator rows")
     ap.add_argument("--out")
     a = ap.parse_args()
-    sp = Split(a.design, a.partition, a.tag, a.flow, not a.no_replicate)
+    sp = Split(a.design, a.partition, a.tag, a.flow, not a.no_replicate, a.expand_comb, a.dup_max / 100)
     print(sp.describe(), flush=True)
     if sp.comb_through:
         sys.exit(2)
@@ -1568,7 +1761,7 @@ def main():
         print(f"{pth} thread(s), {res['cycles']} cycles, {res['cycles'] / res['wall_sec']:,.0f} cycles/s (instrumented)")
         for r in rows:
             print(f"  p{r['p']}: {r['tsc_per_cycle']:>10,.0f} TSC/cycle ({100 * r['share']:4.1f}%): edge {r['edge']:,.0f}, "
-                  f"comb phase {r['comb']:,.0f}, inputs {r['inputs']:,.0f}; {r['evals_per_cycle']:.2f} evals/cycle")
+                  f"fall {r['fall']:,.0f}, comb phase {r['comb']:,.0f}, inputs {r['inputs']:,.0f}; {r['evals_per_cycle']:.2f} evals/cycle")
         if a.out:
             with open(a.out, "a") as f:
                 f.write(json.dumps({"design": sp.design, "partition": os.path.basename(sp.dir), "kind": "profile",
