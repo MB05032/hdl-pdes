@@ -372,6 +372,18 @@ results compared at the transaction level.
     overfit a design; the code-footprint term is the one non-additive term that
     transfers. The runtime overhead term differs per design (3.6k vs 5.7k TSC base).
 
+* **Optimism headroom with several clocks (synthetic)** (2026-11-22). mdsoc_4x2
+  partitioned at its clock domains, 4 threads: with equal clocks the critical partition
+  idles ~1.5% of a cycle; with ratios 2:3:5:4 (link 1) it idles ~14% (1.45k of ~10.5k
+  TSC), and the runtime overhead is ~3.7k against ~5k of eval. Rough model of
+  optimism ("inputs unchanged", run ahead D cycles, checkpoint every N): it removes
+  idle time and most per-cycle message traffic, but each real input change costs
+  ~D/2 cycles of re-execution. On Rocket some input of a partition changes in ~6% of
+  cycles (1–2% per channel × ~5 channels), so at D = 4 re-execution (~12%) eats most of
+  the gain; optimism pays where changes per receiver are rarer than ~1/D, i.e. clock-
+  domain crossings and links with sparse traffic, not a busy interconnect. A real
+  clock-domain partitioned design is needed to settle this (and the cost model).
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with
