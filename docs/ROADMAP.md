@@ -209,6 +209,58 @@ results compared at the transaction level.
   - Lookahead is the next lever: the generic runtime syncs at every relevant edge
     (4–16 messages/cycle) where the hand-built link split (above) syncs once per link
     latency and reaches 5.6×.
+* **Scaling to a real SoC: instance-level partitioning** (2026-11-21). The cell-level
+  pipeline (hdlpdes netlist, flattening, partan) does not scale and the netlist
+  fallback distorts both speed and cost; it is frozen (kept, experimental, out of
+  headline results). The new path works on module instances only:
+  - *Design*: pre-generated multicore Rocket Chip (LiteX configs, 4 and 8 tiles, 8.7–9.9
+    MB of Verilog, `designs/third_party/rocket/fetch.sh`) with a synthesizable harness
+    (`tools/gen_rocket.py`: AXI memory with a per-hart workload, MMIO boot stub and
+    sink), so clock and reset are its only inputs. Monolithic Verilator: 39k (4 tiles)
+    and 18.7k (8 tiles) cycles/s on one thread, **2.03× / 2.47× with its own 4
+    threads** — on designs of this size Verilator's multithreading does scale.
+  - *`inst:` partitions in gsplit*: a partition names instances; other instances are
+    placed with their nearest neighbours, only ancestors are flattened. Feedthrough
+    outputs (clock and reset distribution through wrapper modules) are bypassed.
+  - *Combinational paths through partitions are now runnable* unless they form a cycle.
+    TileLink/AXI crossbars are combinational between ports (valid → arbitration →
+    ready), so any cut through an interconnect creates them. Channels are per (sender,
+    receiver, combinational depth); a partition publishes depth-d channels in phase d
+    of the time step, after its inputs of smaller depth arrived. Port-level
+    dependencies are exact; per-pair channels gave false cycles.
+  - *Cost providers are pluggable* (`tools/costs.py`): `static` (yosys cells), `vprof`
+    (Verilator `--prof-cfuncs` + gprof, per source line → module → instance) and `fb`
+    (profile-guided: base costs rescaled by measured partition costs from
+    `tools/gsplit.py profile`, which records per-partition eval TSC cycles).
+  - *`tools/ipart.py`*: frontier of instances (expand only heavy thin wrappers),
+    port-level graph with combinational port-to-port paths, comb-cycle clusters kept
+    together, cut weights that penalise bits on combinational paths, preclusters as
+    seeds, balance pass, weighted-cut refinement.
+  - **Findings.**
+    1. *Static cost is badly wrong on real designs*: the Rocket uncore is ~38% by cells,
+       ~52% by vprof, and measured ~2× vprof's estimate once partitioned (TLToAXI4 alone
+       is 12–19%).
+    2. *A partition's cost is (evals per cycle) × (eval cost)*, and Verilator's eval
+       after an input-only change costs nearly as much as a clock edge. Splitting
+       tiles internally gave 4–7 evals/cycle per partition and 3× the total work. Good
+       cuts are where neither side has a combinational path through the port (tile
+       boundaries: TileLink buffers).
+    3. *One-thread split runs are not a cost measure*: four models on one core evict
+       each other (tile 13.5k vs 8.9k TSC cycles/cycle alone; 256 KB L2 per core).
+    4. *Costs are not additive*: the same instance costs differently with different
+       partition-mates (they change the number of combinational phases). Profile-
+       guided repartitioning therefore oscillates (67k–87k cycles/s on successive
+       iterations) instead of converging; it works as a measured search, not a model.
+  - **Results** (4 threads, `results/scale/rocket.jsonl`, all exact vs monolithic):
+    4 tiles 83.7k cycles/s = 2.12× Verilator 1T vs Verilator 4T 2.03×; 8 tiles 44.7k =
+    2.39× vs 2.47×. Parity with Verilator's own threading, not yet a win. Per cycle, the
+    partitions' summed eval cost is ~1.1–1.2× monolithic, the critical partition is
+    ~25% above the mean, and combinational phases serialise part of each cycle.
+  - Lookahead is *not* the lever on this design: per-cycle compute (~7 µs) dwarfs the
+    sync cost, and the interconnect's channels have zero lookahead anyway. The levers
+    are eval multiplicity (replicate interconnect combinational logic into receivers
+    instead of phases; skip no-op falling-edge evals) and a cost model that is not
+    additive (eval count × eval cost per partition, learned from measurements).
 
 ## Phases
 

@@ -219,6 +219,31 @@ speedup over single-threaded monolithic Verilator (`results/split/gsplit.jsonl`)
   on the picorv32 designs and 24× on crc_bank, which is why splitting inside modules
   is expensive.
 
+## Results so far: real SoC, instance-level partitions (4-core machine)
+
+Pre-generated multicore Rocket Chip with a synthesizable harness (fetch with
+`designs/third_party/rocket/fetch.sh`, then `python3 tools/gen_rocket.py`), partitioned
+at module instances by `tools/ipart.py` and run by `tools/gsplit.py` (`inst:` specs).
+All runs match monolithic Verilator cycle by cycle (`results/scale/rocket.jsonl`):
+
+| design | Verilator 1T | Verilator 2T / 4T | split 2T / 4T (best partition) |
+|---|---|---|---|
+| rocket_s4 (4 tiles) | 39.4k cycles/s | 1.70× / 2.03× | 1.01× / 2.12× |
+| rocket_s8 (8 tiles) | 18.7k cycles/s | 1.62× / 2.47× | 1.30× / 2.39× |
+
+Parity with Verilator's own threading, which does scale at this size. See
+docs/ROADMAP.md (Progress) for what limits the split: partition cost is evals per
+cycle × eval cost, combinational paths through the interconnect, and costs that are
+not additive across partition-mates.
+
+```
+tools/costs.py rocket_s4 --cost vprof                 # instance costs (static | vprof | fb)
+tools/ipart.py rocket_s4 --k 4 --algo vprof+2 --out p.json
+tools/gsplit.py xcheck  rocket_s4 inst:p.json 30000 --threads 1,4
+tools/gsplit.py profile rocket_s4 inst:p.json 20000 --threads 4   # per-partition eval cost; feeds `fb`
+tools/gsplit.py bench   rocket_s4 inst:p.json --threads 1,2,4
+```
+
 ## Designs
 
 | design | origin | gates | flops | character |
@@ -232,6 +257,7 @@ speedup over single-threaded monolithic Verilator (`results/split/gsplit.jsonl`)
 | `picorv32_mc4` | `designs/rtl` + picorv32 | 56.8k | 8.3k | four `picorv32_rand` cores in a ring (each core's loads see its predecessor's last store) |
 | `mdsoc_DxC` | `tools/gen_mdsoc.py` + picorv32 | 60k (2×2) | 9.7k (2×2) | D dies × C cores, one clock per die, die-to-die links (async FIFOs, serializer, pipelined link) on their own clock |
 | `systolic8`, `systolic16` | `designs/rtl` | 35.6k (8×8) | 2.6k (8×8) | output-stationary systolic MAC arrays; nearest-neighbour traffic every cycle (16×16: RTL only) |
+| `rocket_s4`, `rocket_s8` | Rocket Chip (LiteX config, fetched) + `tools/gen_rocket.py` | – | – | 4 / 8 Rocket tiles, TileLink system bus, broadcast coherence, AXI memory; each hart loops over a private array, a shared atomic counter and MMIO stores (no hdlpdes netlist: too large for the interpreter) |
 
 Every Verilog design (all but ISCAS) also exists as a word-level RTL netlist,
 `designs/netlists/<d>_rtl.net`:
@@ -255,7 +281,8 @@ tools/          synth.sh / synth_word.sh, yosys2net.py / yosys2wnet.py, bench2ne
                 xcheck_iverilog.py, xcheck_rtl.py, verilator_ref.py, bench.py, report.py,
                 gen_mdsoc.py (multi-die SoC generator), partan.py (partition analysis),
                 split_run.py (hand-built die split), gsplit.py (any partition, compiled),
-                gsplit_suite.sh / gsplit_report.py
+                gsplit_suite.sh / gsplit_report.py, gen_rocket.py (Rocket harness),
+                costs.py (instance cost providers), ipart.py (instance-level partitioner)
 designs/        RTL, third-party sources, Makefile, generated netlists
 docs/           design notes and netlist format
 results/        benchmark outputs (not tracked)

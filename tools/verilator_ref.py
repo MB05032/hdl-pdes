@@ -32,9 +32,23 @@ SOURCES = {
     "systolic16": [f"{RTL}/systolic16.v", f"{RTL}/systolic_array.v"],
 }
 BUILD = os.path.join(ROOT, "build", "verilator")
+ROCKET = os.path.join(ROOT, "designs", "third_party", "rocket")
+ROCKET_CFG = {"rocket_s4": "small_4_1", "rocket_s8": "small_8_1"}   # tools/gen_rocket.py
+# Designs without an hdlpdes netlist (too large for the interpreter): ports come from the
+# top module's Verilog header, clocks and reset from here.
+META = {d: {"clocks": ["clock"], "reset": ("reset", 1)} for d in ROCKET_CFG}
+
+
+def defines(design):
+    """Preprocessor defines (Verilator and yosys): Rocket's sim-only code is dropped."""
+    return ["SYNTHESIS"] if design in ROCKET_CFG else []
 
 
 def sources(design):
+    if design in ROCKET_CFG:
+        c = ROCKET_CFG[design]
+        return [f"{RTL}/{design}.v", f"{RTL}/rocket_harness.v", f"{ROCKET}/LitexConfig_{c}.v",
+                f"{ROCKET}/LitexConfig_{c}.behav_srams.v", f"{ROCKET}/plusarg_reader.v"]
     if design.startswith("mdsoc_"):
         return [f"{RTL}/{design}.v", f"{RTL}/mdsoc_lib.v", f"{RTL}/picorv32_rand.v", PICO]
     return SOURCES.get(design, [f"{RTL}/{design}.v"])
@@ -44,8 +58,27 @@ def netlist(design):
     return os.path.join(NL, design + "_rtl.net")
 
 
+def has_netlist(design):
+    return os.path.exists(netlist(design))
+
+
+def _header_ports(design):
+    """Ports of a META design from its top module's ANSI header (all in domain 0)."""
+    import re
+    src = open(sources(design)[0]).read()
+    hdr = re.search(r"module\s+" + design + r"\s*\((.*?)\);", src, re.S).group(1)
+    ins, outs = [], []
+    for d, msb, lsb, nm in re.findall(r"(input|output)\s+(?:wire\s+|reg\s+)?(?:\[(\d+):(\d+)\]\s*)?(\w+)", hdr):
+        w = int(msb) - int(lsb) + 1 if msb else 1
+        (ins.append({"name": nm, "width": w, "domain": 0}) if d == "input" else outs.append([nm, w]))
+    m = META[design]
+    return ins, outs, list(m["clocks"]), m.get("reset")
+
+
 def ports(design):
     """Ports in order, with clock and domain information from `hdlpdes info`."""
+    if not has_netlist(design):
+        return _header_ports(design)
     path = netlist(design)
     info = json.loads(subprocess.run([BIN, "info", path, "--json", "-"], check=True,
                                      capture_output=True, text=True).stdout.strip().splitlines()[-1])
@@ -155,7 +188,7 @@ def build(design, threads, noinline=False):
     d = os.path.join(BUILD, f"{design}_t{threads}{'_ni' if noinline else ''}")
     exe = os.path.join(d, f"V{design}")
     srcs = sources(design)
-    deps = srcs + [os.path.abspath(__file__), netlist(design)]
+    deps = srcs + [os.path.abspath(__file__)] + ([netlist(design)] if has_netlist(design) else [])
     if os.path.exists(exe) and all(os.path.getmtime(exe) > os.path.getmtime(s) for s in deps):
         return exe
     os.makedirs(d, exist_ok=True)
@@ -168,7 +201,10 @@ def build(design, threads, noinline=False):
         cmd += ["--threads", str(threads)]
     if noinline:
         cmd += ["--inline-mult", "1"]
-    subprocess.run(cmd + srcs + [tb], check=True, capture_output=True)
+    cmd += [f"+define+{x}" for x in defines(design)]
+    r = subprocess.run(cmd + srcs + [tb], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"verilator build of {design} failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
     return exe
 
 

@@ -96,6 +96,34 @@ def partan_partition(design, algo, k):
     return os.path.join(out, safe + ".part")
 
 
+def elaborate(design):
+    """Yosys elaboration of the design hierarchy (proc'd, not flattened), cached per
+    design: (path of the JSON, its modules)."""
+    d = os.path.join(BUILD, design)
+    hj = os.path.join(d, "hier.json")
+    srcs = vr.sources(design)
+    os.makedirs(d, exist_ok=True)
+    ys = os.path.join(d, "hier.ys")
+    dfl = "".join(f" -D{x}" for x in vr.defines(design))
+    script = ("".join(f"read_verilog -sv{dfl} {f}\n" for f in srcs) +
+              f"hierarchy -top {design}\nproc\nopt_clean\nmemory_collect\nwrite_json {hj}.tmp\n")
+    if not (fresh(hj, srcs) and os.path.exists(ys) and open(ys).read() == script):
+        open(ys, "w").write(script)
+        sh(["yosys", "-q", "-s", ys])
+        os.replace(hj + ".tmp", hj)
+    return hj, json.load(open(hj))["modules"]
+
+
+def ipart_partition(design, algo, k):
+    """Run a tools/ipart.py instance-level partitioner and return its partition file."""
+    safe = re.sub(r"[^A-Za-z0-9_.+-]", "_", algo)
+    out = os.path.join(BUILD, design, "ipart", f"{safe}_{k}.json")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    sh([sys.executable, os.path.join(ROOT, "tools", "ipart.py"), design, "--k", str(k), "--algo", algo,
+        "--out", out])
+    return out
+
+
 def load_partition(design, spec, ncells):
     if spec == "one":
         return [0] * ncells
@@ -281,6 +309,72 @@ def replicate(F, top, assign, fixed):
     return sum(1 for (cn, p), nm in copies.items() if nm != cn)
 
 
+def feedthroughs(H, m, memo):
+    """Output bits of module m that are wires from one of its input bits, through any
+    depth of submodules: {(out port, idx): (in port, idx)}."""
+    if m in memo:
+        return memo[m]
+    memo[m] = {}
+    M = H[m]
+    parent = {}
+
+    def find(x):
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+    for c in M["cells"].values():
+        if c["type"] in H:
+            for (op, oi), (ip, ii) in feedthroughs(H, c["type"], memo).items():
+                o, i = c["connections"][op][oi], c["connections"][ip][ii]
+                if isinstance(o, int) and isinstance(i, int):
+                    parent[find(o)] = find(i)
+    inbit = {}
+    for pn, q in M["ports"].items():
+        if q["direction"] == "input":
+            for i, x in enumerate(q["bits"]):
+                if isinstance(x, int):
+                    inbit[find(x)] = (pn, i)
+    ft = {}
+    for pn, q in M["ports"].items():
+        if q["direction"] == "output":
+            for i, x in enumerate(q["bits"]):
+                if isinstance(x, int) and find(x) in inbit:
+                    ft[(pn, i)] = inbit[find(x)]
+    memo[m] = ft
+    return ft
+
+
+def bypass_feedthroughs(H, top, units):
+    """Readers of a unit's feedthrough output read the corresponding input's net instead,
+    so clocks and resets distributed through wrapper modules reach every partition as
+    the primary signals they are. Returns the number of bypassed bits."""
+    memo, sub = {}, {}
+    for cn in units:
+        c = top["cells"].get(cn)
+        if c is None or c["type"] not in H:
+            continue
+        for (op, oi), (ip, ii) in feedthroughs(H, c["type"], memo).items():
+            o, i = c["connections"][op][oi], c["connections"][ip][ii]
+            if isinstance(o, int) and o != i:
+                sub[o] = i
+
+    def res(x):
+        seen = 0
+        while x in sub and seen < 1000:
+            x, seen = sub[x], seen + 1
+        return x
+    if not sub:
+        return 0
+    for cn, c in top["cells"].items():
+        dirs = ({pn: q["direction"] for pn, q in H[c["type"]]["ports"].items()} if c["type"] in H
+                else c.get("port_directions", {}))
+        for pn, v in c["connections"].items():
+            if dirs.get(pn) != "output":
+                c["connections"][pn] = [res(x) if isinstance(x, int) else x for x in v]
+    return len(sub)   # (primary outputs keep the unit's output net, still driven)
+
+
 def cell_path(cname):
     """Instance path of a flattened cell name (as tools/yosys2wnet.py)."""
     if cname.startswith("$flatten\\"):
@@ -296,6 +390,10 @@ class Split:
 
     def __init__(self, design, spec, tag=None, mode="auto", replicate=True):
         self.design, self.mode, self.replicate = design, mode, replicate
+        self.notes = []
+        if spec.startswith(("inst:", "ipart:")):
+            self._init_inst(design, spec, tag)
+            return
         d = prepare(design)
         yj = json.load(open(os.path.join(d, "y.json")))
         mod = yj["modules"][design]
@@ -306,14 +404,30 @@ class Split:
                             os.path.basename(spec).replace(".part", ""))
         self.dir = os.path.join(d, f"{tag}_{mode}")
         os.makedirs(self.dir, exist_ok=True)
-        self.notes = []
-        pj = os.path.join(self.dir, "post.json")
         tj = self._tag_rtl(part) if mode in ("rtl", "auto") else None
         if tj is None:
             self.mode = mode = "netlist"
             tj = self._tag_netlist(yj, mod, part)
         else:
             self.mode = mode = "rtl"
+        self._finish(tj)
+
+    def _init_inst(self, design, spec, tag):
+        """inst:FILE (JSON {"units": {instance path: partition}}) or ipart:ALGO:K."""
+        if spec.startswith("ipart:"):
+            algo, _, k = spec[6:].rpartition(":")
+            spec = "inst:" + ipart_partition(design, algo, int(k))
+        f = spec[5:]
+        units = {P: int(q) for P, q in json.load(open(f))["units"].items()}
+        tag = tag or re.sub(r"[^A-Za-z0-9_]+", "_", os.path.basename(f).replace(".json", ""))
+        self.dir = os.path.join(BUILD, design, f"{tag}_inst")
+        os.makedirs(self.dir, exist_ok=True)
+        self.mode = "rtl"
+        self._finish(self._tag_inst(units))
+
+    def _finish(self, tj):
+        design = self.design
+        pj = os.path.join(self.dir, "post.json")
         script = f"read_json {tj}\nhierarchy -top {design}\nsubmod\nopt_clean\nwrite_json {pj}\n"
         ys = os.path.join(self.dir, "submod.ys")
         open(ys, "w").write(script)
@@ -343,18 +457,55 @@ class Split:
         json.dump(yj, open(tj, "w"))
         return tj
 
+    def _elaborate(self):
+        return elaborate(self.design)
+
+    def _tag_inst(self, spec):
+        """Instance flow: the partition names module instances (path -> partition).
+        Every other instance that is not an ancestor of a named one is a unit too, placed
+        with its neighbours; only the logic of ancestors is flattened (glue)."""
+        design = self.design
+        hj, H = self._elaborate()
+        anc = set()
+        for P in spec:
+            parts = P.split(".")
+            anc |= {".".join(parts[:i]) for i in range(1, len(parts))}
+        seen = set()
+        forced = set()
+        while True:
+            units, glue = {}, set()
+
+            def walk(m, prefix, inh):
+                for cn, c in H[m]["cells"].items():
+                    if c["type"] not in H:
+                        continue
+                    P = prefix + cn
+                    seen.add(P)
+                    q = spec.get(P, inh)
+                    if P in anc or c["type"] in forced:
+                        glue.add(c["type"])
+                        walk(c["type"], P + ".", q)
+                    else:
+                        units[P] = (c["type"], q)
+            walk(design, "", None)
+            bad = {t for t, _ in units.values()} & glue
+            if not bad:
+                break
+            forced |= bad
+        missing = [P for P in spec if P not in seen]
+        if missing:
+            sys.exit(f"partition names unknown instance(s): {', '.join(missing[:5])}")
+        if forced:
+            self.notes.append(f"module(s) {', '.join(sorted(forced)[:4])} are both expanded and units: "
+                              "flattened everywhere")
+        return self._place(hj, H, units, {}, None)
+
     def _tag_rtl(self, part):
         """RTL mode: snap the partition to module instances. The coarsest instances whose
         cells all lie in one partition become units, compiled from the original Verilog;
         only the logic above them (glue) is flattened into the partition modules."""
         design = self.design
-        hj = os.path.join(self.dir, "hier.json")
-        srcs = vr.sources(design)
-        ys = os.path.join(self.dir, "hier.ys")
-        open(ys, "w").write("".join(f"read_verilog -sv {f}\n" for f in srcs) +
-                            f"hierarchy -top {design}\nproc\nopt_clean\nmemory_collect\nwrite_json {hj}\n")
-        sh(["yosys", "-q", "-s", ys])
-        H = json.load(open(hj))["modules"]
+        hj, H = self._elaborate()
         # partition share of every hdlpdes cell path
         paths = {}
         for line in open(vr.netlist(design)):
@@ -420,30 +571,6 @@ class Split:
             tot = sum(sh_.values())
             if tot and sh_[maj] < tot:
                 self.notes.append(f"snapped {tot - sh_[maj]} of {tot} cells of {P} to its majority partition")
-        unit_types = {t for t, _ in units.values()}
-        # flatten everything but the units, then tag the top-level cells
-        fj = os.path.join(self.dir, "flat.json")
-        ys = os.path.join(self.dir, "flat.ys")
-        HJ = json.load(open(hj))
-        for t in unit_types:
-            HJ["modules"][t].setdefault("attributes", {})["keep_hierarchy"] = "1"
-        kj = os.path.join(self.dir, "keep.json")
-        json.dump(HJ, open(kj, "w"))
-        open(ys, "w").write(f"read_json {kj}\nhierarchy -top {design}\nflatten\nopt_clean\nwrite_json {fj}\n")
-        sh(["yosys", "-q", "-s", ys])
-        F = json.load(open(fj))
-        top = F["modules"][design]
-        used = sorted({maj for _, maj in units.values()} | set(part))
-        renum = {p: i for i, p in enumerate(used)}
-
-        def glue_part(cn):
-            pth = cell_path(cn)
-            P = pth
-            while True:
-                sh_ = share(P) if P else collections.Counter(part)
-                if sh_:
-                    return sh_.most_common(1)[0][0]
-                P = P.rsplit(".", 1)[0] if "." in P else ""
         # glue cells: the partition of the hdlpdes cell driving a net of the same public
         # name; cells without one vote with their neighbours; then the instance path
         name2part, netdrv, ci = {}, {}, 0
@@ -455,6 +582,35 @@ class Split:
                 _, n, nm = line.split(None, 2)
                 if int(n) in netdrv:
                     name2part[nm.strip()] = part[netdrv[int(n)]]
+
+        def glue_part(cn):
+            P = cell_path(cn)
+            while True:
+                sh_ = share(P) if P else collections.Counter(part)
+                if sh_:
+                    return sh_.most_common(1)[0][0]
+                P = P.rsplit(".", 1)[0] if "." in P else ""
+        return self._place(hj, H, units, name2part, glue_part)
+
+    def _place(self, hj, H, units, name2part, glue_part):
+        """Flatten everything but the units, place the glue cells, tag them for submod.
+        units: path -> (module, partition or None: placed with its neighbours)."""
+        design = self.design
+        unit_types = {t for t, _ in units.values()}
+        fj = os.path.join(self.dir, "flat.json")
+        ys = os.path.join(self.dir, "flat.ys")
+        HJ = json.load(open(hj))
+        for t in unit_types:
+            HJ["modules"][t].setdefault("attributes", {})["keep_hierarchy"] = "1"
+        kj = os.path.join(self.dir, "keep.json")
+        json.dump(HJ, open(kj, "w"))
+        open(ys, "w").write(f"read_json {kj}\nhierarchy -top {design}\nflatten\nopt_clean\nwrite_json {fj}\n")
+        sh(["yosys", "-q", "-s", ys])
+        F = json.load(open(fj))
+        top = F["modules"][design]
+        nbyp = bypass_feedthroughs(H, top, units)
+        if nbyp:
+            self.notes.append(f"bypassed {nbyp} feedthrough bit(s) of unit instances (clock/reset distribution)")
         bitname = {}
         for nm, v in sorted(top["netnames"].items(), key=lambda x: len(x[0])):
             if not v.get("hide_name"):
@@ -477,12 +633,33 @@ class Split:
             for x in ibits[cn]:
                 rd_of[x].append(cn)
             if cn in units:
-                assign[cn] = units[cn][1]
+                if units[cn][1] is not None:
+                    assign[cn] = units[cn][1]
                 continue
             votes = collections.Counter(name2part[bitname[x]] for x in obits[cn]
                                         if x in bitname and bitname[x] in name2part)
             if votes:
                 assign[cn] = votes.most_common(1)[0][0]
+        missing = [P for P in units if P not in top["cells"]]
+        if missing:
+            sys.exit(f"internal error: unit instance(s) lost in flattening: {', '.join(missing[:3])}")
+        if glue_part is None:
+            # instance flow: every unplaced cell joins its nearest placed neighbour
+            # (breadth first from the named units, through glue and unnamed units)
+            frontier = collections.deque(assign)
+            while frontier:
+                cn = frontier.popleft()
+                for x in obits[cn] + ibits[cn]:
+                    for nb in ([drv_of[x]] if x in drv_of else []) + rd_of.get(x, []):
+                        if nb not in assign:
+                            assign[nb] = assign[cn]
+                            frontier.append(nb)
+            if not assign:
+                sys.exit("partition names no instance")
+            first = collections.Counter(assign.values()).most_common(1)[0][0]
+            glue_part = lambda cn: first  # noqa: E731
+            for cn, (t, q) in units.items():
+                units[cn] = (t, assign.get(cn, first))
         for _ in range(50):
             changed = False
             for cn in top["cells"]:
@@ -516,6 +693,7 @@ class Split:
             nrep = replicate(F, design, assign, set(units))
             if nrep:
                 self.notes.append(f"replicated {nrep} combinational glue cell(s) so that cuts fall on registers")
+        renum = {p: i for i, p in enumerate(sorted(set(assign.values())))}
         counts = collections.Counter()
         for cn, c in top["cells"].items():
             p = assign.get(cn)
@@ -527,6 +705,7 @@ class Split:
         for c in top["cells"].values():
             c["attributes"]["submod"] = f"p{rr[int(c['attributes']['submod'][1:])]}"
         self.units = units
+        self.unit_part = {cn: rr[renum[assign[cn]]] for cn in units if cn in assign}
         self.H = H
         isolate(F, design)
         tj = os.path.join(self.dir, "tagged.json")
@@ -634,30 +813,88 @@ class Split:
             for pn in ports:
                 if (a, pn) not in self.support:
                     self.support[(a, pn)] = self._support(a, insts[a], pn)
-        bad = [(a, pn, s) for (a, pn), sup in self.support.items() for s in sup if s[0] == "bnd"]
-        self.comb_through = bad
-        # channels
+        self._channels()
+
+    def _channels(self):
+        """Channels: per (sender, receiver, combinational depth). A boundary output whose
+        values depend combinationally on boundary inputs (e.g. valid -> arbitration ->
+        ready in a crossbar) has depth 1 + the largest depth of those inputs; depth-0
+        outputs depend only on registers, clocks and primary inputs. A partition publishes
+        its depth-d channels in phase d of a time step, after its inputs of smaller depth
+        for that step have arrived, and such a channel can change whenever its inputs can.
+        Dependencies are tracked per port, so this is runnable unless the ports form a
+        combinational cycle (that would need iteration between partitions within a step)."""
+        dom = self.dom
+        pdeps = {}
+        for (a, b2), ports in self.reads.items():
+            for pn in ports:
+                if (a, pn) in pdeps:
+                    continue
+                ds = set()
+                for sitem in self.support[(a, pn)]:
+                    if sitem[0] == "bnd":
+                        for r in self.pin[a]:
+                            if r[0] == "bnd" and r[1] == sitem[1]:
+                                ds.add(r[4])
+                pdeps[(a, pn)] = ds
+        depth, state, cyc = {}, {}, []
+
+        def dfs(node, stack):
+            state[node] = 1
+            d = 0
+            for dep in pdeps.get(node, ()):
+                if state.get(dep) == 1:
+                    cyc.append(stack[stack.index(dep):] + [dep] if dep in stack else [dep, node])
+                    continue
+                if dep not in state:
+                    dfs(dep, stack + [dep])
+                d = max(d, depth.get(dep, 0) + 1)
+            depth[node] = d
+            state[node] = 2
+        for node in sorted(pdeps):
+            if node not in state:
+                dfs(node, [node])
+        self.comb_through = [(c[0][0], c[0][1], ("bnd", " -> ".join(f"p{x[0]}.{x[1]}" for x in c)))
+                             for c in cyc]
         self.chans = []
+        key = {}
         for (a, b2) in sorted(self.reads):
-            ports = sorted(self.reads[(a, b2)])
-            mports = post["modules"][self.mods[a]]["ports"]
-            off, lay = 0, {}
-            for pn in ports:
-                lay[pn] = (off, len(mports[pn]["bits"]))
-                off += len(mports[pn]["bits"])
-            spec = set()
-            for pn in ports:
-                for s in self.support[(a, pn)]:
-                    if s[0] == "clk":
-                        spec.add((self.clocks.index(s[1]), s[2]))
-                    elif s[0] == "pi":
-                        spec.add((dom[s[1]], 0))
-                    elif s[0] == "reset":
-                        spec.add((-1, 0))   # reset changes only at t = 0 and at its release
-                    elif s[0] == "clockdata":
-                        spec |= {(self.clocks.index(s[1]), 0), (self.clocks.index(s[1]), 1)}
-            self.chans.append({"src": a, "dst": b2, "ports": ports, "layout": lay, "bits": off,
-                               "spec": sorted(spec)})
+            bydepth = collections.defaultdict(list)
+            for pn in sorted(self.reads[(a, b2)]):
+                bydepth[depth[(a, pn)]].append(pn)
+            mports = self.post["modules"][self.mods[a]]["ports"]
+            for dd, ports in sorted(bydepth.items()):
+                off, lay = 0, {}
+                for pn in ports:
+                    lay[pn] = (off, len(mports[pn]["bits"]))
+                    off += len(mports[pn]["bits"])
+                spec = set()
+                for pn in ports:
+                    for sitem in self.support[(a, pn)]:
+                        if sitem[0] == "clk":
+                            spec.add((self.clocks.index(sitem[1]), sitem[2]))
+                        elif sitem[0] == "pi":
+                            spec.add((dom[sitem[1]], 0))
+                        elif sitem[0] == "reset":
+                            spec.add((-1, 0))   # reset changes only at t = 0 and at its release
+                        elif sitem[0] == "clockdata":
+                            spec |= {(self.clocks.index(sitem[1]), 0), (self.clocks.index(sitem[1]), 1)}
+                for pn in ports:
+                    key[(a, b2, pn)] = len(self.chans)
+                self.chans.append({"src": a, "dst": b2, "ports": ports, "layout": lay, "bits": off,
+                                   "spec": sorted(spec), "depth": dd})
+        for ch in self.chans:
+            ds = set()
+            for pn in ch["ports"]:
+                for (sp_, spn) in pdeps[(ch["src"], pn)]:
+                    ds.add(key[(sp_, ch["src"], spn)])
+            ch["deps"] = sorted(ds)
+        for ch in sorted(self.chans, key=lambda c: c["depth"]):     # dependencies first
+            sp = set(map(tuple, ch["spec"]))
+            for d in ch["deps"]:
+                sp |= set(map(tuple, self.chans[d]["spec"]))
+            ch["spec"] = sorted(sp)
+        self.ncomb = sum(1 for ch in self.chans if ch["deps"])
 
     # flops whose output changes only at a clock edge (other inputs are sampled)
     EDGE = {"$dff", "$dffe", "$sdff", "$sdffe", "$sdffce"}
@@ -873,11 +1110,11 @@ class Split:
             spec = ", ".join("reset" if c < 0 else f"{self.clocks[c]}{'↑' if e else '↓'}"
                              for c, e in ch["spec"]) or "constant"
             L.append(f"  p{ch['src']} -> p{ch['dst']}: {ch['bits']} bits in {len(ch['ports'])} port(s); "
-                     f"changes on {spec}")
+                     f"changes on {spec}" + (f"; combinational from p{', p'.join(str(self.chans[d]['src']) for d in ch['deps'])}"
+                                             if ch["deps"] else ""))
         if self.comb_through:
-            L.append(f"  COMBINATIONAL PATHS THROUGH PARTITIONS: {len(self.comb_through)} "
-                     f"(e.g. p{self.comb_through[0][0]}.{self.comb_through[0][1]} <- "
-                     f"{self.comb_through[0][2][1]}); not runnable conservatively")
+            L.append(f"  COMBINATIONAL CYCLE BETWEEN PARTITIONS: {len(self.comb_through)} "
+                     f"(e.g. {self.comb_through[0][2][1]}); not runnable conservatively")
         return "\n".join(L)
 
     # -----------------------------------------------------------------------------------
@@ -942,7 +1179,12 @@ class Split:
             '};',
             f'static Chan chan[{max(1, len(self.chans))}];',
             'static bool dump = false;',
-            'struct Stepper { virtual bool step() = 0; virtual ~Stepper() {} bool done = false; std::string po; };']
+            '// HDLPDES_PROF=1: TSC cycles and counts of eval() per partition (0 edge, 1 comb phase, 2 inputs)',
+            'static bool prof = false;',
+            'struct Stepper { virtual bool step() = 0; virtual ~Stepper() {} bool done = false; std::string po;',
+            '  uint64_t evc[3] = {}, evn[3] = {}; };',
+            '#define EV(k) do { if (prof) { uint64_t a_ = __rdtsc(); top.eval(); evc[k] += __rdtsc() - a_; evn[k]++; } \\',
+            '                   else top.eval(); } while (0)']
         for ci, ch in enumerate(self.chans):
             spec = ch["spec"]
             if spec:
@@ -961,7 +1203,7 @@ class Split:
         L += ['int main(int argc, char** argv) {',
               '  cycles = strtoull(argv[1], 0, 10); seed = strtoull(argv[2], 0, 10);',
               '  const char* pof = strcmp(argv[3], "-") ? argv[3] : nullptr; dump = pof != nullptr;',
-              '  int nthr = atoi(argv[4]);',
+              '  int nthr = atoi(argv[4]); prof = getenv("HDLPDES_PROF") != nullptr;',
               '  for (int c = 0; c < K; c++) r[c] = argc > 5 + c ? strtoll(argv[5 + c], 0, 10) : 1;',
               '  int64_t rmax = 1; for (int c = 0; c < K; c++) if (r[c] > rmax) rmax = r[c];',
               '  rst0 = 4 * ((rmax + r[0] - 1) / r[0]);',
@@ -1015,6 +1257,12 @@ class Split:
                 _, p, pn, i = item
                 L.append(f"      fputc(P[{p}]->po[c * w[{p}] + {recpos[(p, pn)] + i}], f);")
         L += ["      fputc('\\n', f);", '    }', '    fclose(f);', '  }',
+              '  if (prof) {',
+              '    printf("{\\"prof\\": [");',
+              f'    for (int p = 0; p < {k}; p++) printf("%s[%llu, %llu, %llu, %llu, %llu, %llu]", p ? ", " : "",',
+              '      (unsigned long long)P[p]->evc[0], (unsigned long long)P[p]->evn[0], (unsigned long long)P[p]->evc[1],',
+              '      (unsigned long long)P[p]->evn[1], (unsigned long long)P[p]->evc[2], (unsigned long long)P[p]->evn[2]);',
+              '    printf("]}\\n"); }',
               '  printf("{\\"cycles\\": %llu, \\"wall_sec\\": %.6f, \\"messages\\": %llu}\\n",',
               '         (unsigned long long)cycles, s, (unsigned long long)msgs);',
               '  return 0; }']
@@ -1043,10 +1291,13 @@ class Split:
         ev = {self.clocks.index(c) for c, _ in clocks} | {self.dom[r[4]] for r in pis}
         if rst:
             ev.add(0)
+        comb = [(j, ci, ch) for j, (ci, ch) in enumerate(outs) if ch["depth"]]
+        plain = [(j, ci, ch) for j, (ci, ch) in enumerate(outs) if not ch["depth"]]
+        levels = sorted({ch["depth"] for _, _, ch in comb})
         L = [f'struct S{p} final : Stepper {{',
              '  VerilatedContext ctx;',
              f'  V{self.cls[p]} top{{&ctx}};',
-             '  int64_t t = 0; bool pend = false; int rstv = -1;',
+             '  int64_t t = 0; bool pend = false; int rstv = -1; int ph = 0;',
              f'  uint64_t cur[{max(1, len(ins))}] = {{}}; int64_t lh[{max(1, len(ins))}];',
              f'  uint64_t pr[{max(1, len(outs))}] = {{}};']
         # init: constants, settle, publish c = -1
@@ -1076,7 +1327,7 @@ class Split:
         for i, (ci, ch) in enumerate(ins):
             L += [f'  void apply{i}(const uint64_t* w) {{']
             for r in self.pin[p]:
-                if r[0] != "bnd" or r[4][0] != ch["src"]:
+                if r[0] != "bnd" or r[4][0] != ch["src"] or r[4][1] not in ch["layout"]:
                     continue
                 spn, slo = r[4][1], r[5]
                 off = ch["layout"][spn][0] + slo
@@ -1085,7 +1336,30 @@ class Split:
                     L.append(f'    wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, get(w, {off + lo}, {n}));')
             L.append('  }')
         L += ['  bool step() override {', '    bool prog = false;', '    while (t < T) {']
-        cond = " || ".join(f"t % r[{c}] == 0" for c in sorted(ev)) or "false"
+        for li, lv in enumerate(levels):
+            # phase li+1: combinational outputs of depth lv, once this step's messages of
+            # the inputs they depend on have arrived
+            here = [(j, ci, ch) for j, ci, ch in comb if ch["depth"] == lv]
+            dep = sorted({i for i, (ci, _) in enumerate(ins) for _, _, och in here if ci in och["deps"]})
+            L.append(f'      if (ph == {li + 1}) {{')
+            L.append('        if (' + " || ".join(f"chg{ci}(t)" for _, ci, _ in here) + ') {')
+            for i in dep:
+                ci = ins[i][0]
+                L += [f'          {{ Chan& C = chan[{ci}]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
+                      f'            while (cur[{i}] < pp) {{ const uint64_t* s = C.slot(cur[{i}]);',
+                      f'              if ((int64_t)s[0] > t) break;',
+                      f'              apply{i}(s + 2); lh[{i}] = (int64_t)s[1]; cur[{i}]++; pend = true; }}',
+                      f'            C.cons.store(cur[{i}], std::memory_order_release);',
+                      f'            if (lh[{i}] <= t) return prog; }}']
+            L.append('          if (pend) { EV(1); pend = false; }')
+            for j, ci, ch in here:
+                L.append(f'          if (chg{ci}(t)) publish{j}(t);')
+            L.append('        }')
+            if li + 1 < len(levels):
+                L += [f'        ph = {li + 2}; prog = true; continue;', '      }']
+            else:
+                L += ['        ph = 0; t++; prog = true; continue;', '      }']
+        cond = " || ".join([f"t % r[{c}] == 0" for c in sorted(ev)] + [f"chg{ci}(t)" for _, ci, _ in comb]) or "false"
         L.append(f'      if (!({cond}) && !(dump && t % r[0] == 0)) {{ t++; continue; }}')
         for i, (ci, ch) in enumerate(ins):
             L += [f'      {{ Chan& C = chan[{ci}]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
@@ -1101,7 +1375,7 @@ class Split:
         # falling-edge sensitive, this time's primary-input changes share the clock-edge
         # eval. Inputs that change without a local clock edge stay pending until the next
         # eval, unless outputs must be published now.
-        L += ['      if (dump && t % r[0] == 0 && ((t / r[0]) & 1)) { if (pend) { top.eval(); pend = false; } record(); }',
+        L += ['      if (dump && t % r[0] == 0 && ((t / r[0]) & 1)) { if (pend) { EV(2); pend = false; } record(); }',
               '      bool e = false, d = false;']
         for c, pn in clocks:
             cidx = self.clocks.index(c)
@@ -1125,15 +1399,17 @@ class Split:
                     inp.append(f'        wr(top.{pn_(rr[1])}, {rr[2] + lo}, {n}, bits({b0 + lo}, {n}, cyc));')
             inp += ['        d = true;', '      }']
         if not self.negedge:
-            L += inp + ['      if (e) { top.eval(); pend = d = false; }']
+            L += inp + ['      if (e) { EV(0); pend = d = false; }']
         else:
-            L += ['      if (e) { top.eval(); pend = false; }'] + inp
+            L += ['      if (e) { EV(0); pend = false; }'] + inp
         L.append('      if (d) pend = true;')
-        if outs:
-            L.append('      if (pend && (' + " || ".join(f"chg{ci}(t)" for ci, _ in outs) +
-                     ')) { top.eval(); pend = false; }')
-        for j, (ci, ch) in enumerate(outs):
+        if plain:
+            L.append('      if (pend && (' + " || ".join(f"chg{ci}(t)" for _, ci, _ in plain) +
+                     ')) { EV(2); pend = false; }')
+        for j, ci, ch in plain:
             L.append(f'      if (chg{ci}(t)) publish{j}(t);')
+        if comb:
+            L.append('      if (' + " || ".join(f"chg{ci}(t)" for _, ci, _ in comb) + ') { ph = 1; prog = true; continue; }')
         L += ['      t++; prog = true;', '    }', '    done = true; return true;', '  }']
         # record
         L.append('  void record() {')
@@ -1159,7 +1435,7 @@ class Split:
             srcs = [vf] + (vr.sources(self.design) if self.mode == "rtl" else [])
             sh(["verilator", "--cc", "-O3", "--x-assign", "fast", "--x-initial", "fast", "--noassert",
                 "-Wno-fatal", "-Wno-lint", "-Wno-style", "--top-module", mn, "--Mdir", md,
-                "-CFLAGS", CFLAGS] + srcs)
+                "-CFLAGS", CFLAGS] + [f"+define+{x}" for x in vr.defines(self.design)] + srcs)
             sh(["make", "-s", "-C", md, "-f", f"V{mn}.mk", "-j", "4", f"V{mn}__ALL.a"])
             objs.append((md, os.path.join(md, f"V{mn}__ALL.a")))
         cpp = os.path.join(self.dir, "runtime.cpp")
@@ -1184,6 +1460,28 @@ class Split:
 def run(exe, cycles, seed=1, po=None, threads=1, ratios=()):
     out = sh([exe, str(cycles), str(seed), po or "-", str(threads)] + list(ratios))
     return json.loads(out.strip().splitlines()[-1])
+
+
+def profile(sp, cycles, ratios, threads=1):
+    """Per-partition eval() cost (TSC cycles per simulated cycle) from an instrumented run."""
+    exe = sp.build()
+    args = [exe, str(cycles), "1", "-", str(threads)] + list(vr.ratio_args(sp.design, ratios))
+    out = subprocess.run(args, capture_output=True, text=True, check=True,
+                         env=dict(os.environ, HDLPDES_PROF="1")).stdout.strip().splitlines()
+    pr = next(json.loads(l)["prof"] for l in out if l.startswith('{"prof"'))
+    res = json.loads(out[-1])
+    tot = sum(r[0] + r[2] + r[4] for r in pr)
+    rows = []
+    for p, r in enumerate(pr):
+        c = r[0] + r[2] + r[4]
+        rows.append({"p": p, "tsc_per_cycle": c / cycles, "share": c / max(1, tot), "edge": r[0] / cycles,
+                     "comb": r[2] / cycles, "inputs": r[4] / cycles, "evals_per_cycle": (r[1] + r[3] + r[5]) / cycles})
+    if getattr(sp, "unit_part", None):
+        # feedback for tools/costs.py (provider fb): measured cost of each partition's units
+        with open(os.path.join(BUILD, sp.design, "feedback.jsonl"), "a") as f:
+            f.write(json.dumps({"split": os.path.basename(sp.dir), "threads": threads, "cycles": cycles,
+                                "units": sp.unit_part, "tsc": [r["tsc_per_cycle"] for r in rows]}) + "\n")
+    return rows, res
 
 
 def xcheck(sp, cycles, seed, ratios, threads):
@@ -1238,7 +1536,7 @@ def bench(sp, threads, target, reps, ratios, mono=True):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["xcheck", "bench", "info"])
+    ap.add_argument("mode", choices=["xcheck", "bench", "info", "profile"])
     ap.add_argument("design")
     ap.add_argument("partition")
     ap.add_argument("cycles", nargs="?", type=int, default=2000)
@@ -1264,6 +1562,18 @@ def main():
         return
     if a.mode == "xcheck":
         sys.exit(0 if xcheck(sp, a.cycles, a.seed, a.clock_ratio, th) else 1)
+    if a.mode == "profile":
+        pth = min(th[-1], sp.k)
+        rows, res = profile(sp, a.cycles, a.clock_ratio, pth)
+        print(f"{pth} thread(s), {res['cycles']} cycles, {res['cycles'] / res['wall_sec']:,.0f} cycles/s (instrumented)")
+        for r in rows:
+            print(f"  p{r['p']}: {r['tsc_per_cycle']:>10,.0f} TSC/cycle ({100 * r['share']:4.1f}%): edge {r['edge']:,.0f}, "
+                  f"comb phase {r['comb']:,.0f}, inputs {r['inputs']:,.0f}; {r['evals_per_cycle']:.2f} evals/cycle")
+        if a.out:
+            with open(a.out, "a") as f:
+                f.write(json.dumps({"design": sp.design, "partition": os.path.basename(sp.dir), "kind": "profile",
+                                    "rows": rows}) + "\n")
+        return
     for r in bench(sp, th, a.target_sec, a.reps, a.clock_ratio, not a.no_mono):
         print(f"{r['design']} [{r['partition']}] {r['kind']:9s} threads={r['threads']}: "
               f"{r['cycles_per_sec']:>12,.0f} cycles/s ({r['speedup_vs_verilator1']:.2f}x)"
