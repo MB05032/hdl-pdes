@@ -291,6 +291,42 @@ results compared at the transaction level.
     boundary *values* change, not on the static presence of combinational paths, so
     activity belongs in the cost model.
 
+* **Optimism feasibility and a first measured cost model** (2026-11-22, provisional:
+  the cost model is not to be settled before a real clock-domain partitioning run).
+  `gsplit profile` now also reports per partition: idle time, model state size and the
+  cost of copying it (a checkpoint), and per input channel the fraction of messages
+  that change a value. `tools/costdata.py` profiles many partitions into
+  `results/cost/<design>.jsonl`; `tools/costmodel.py` fits and judges models on them.
+  - *Optimism on Rocket* (best split, 4 threads): boundary inputs change in 0.6–2% of
+    messages, so "inputs unchanged" speculation would almost always be right; model
+    state is 12–66 KiB and a full copy costs 0.7–8k TSC cycles against 17–23k of eval
+    per cycle. But the critical partition is idle only ~5% of each cycle: the run is
+    bound by its compute, not by synchronisation, so optimism could gain at most ~5%
+    here. It needs lookahead-poor settings (clock-domain crossings, links between
+    machines) to pay off. Every partition also spends ~5k + 0.6k per kbit of input TSC
+    cycles per cycle in the runtime (publish / apply / stepping): 13–15%, a target of
+    its own (e.g. payload-free messages when nothing changed).
+  - *Data*: 27 partitions of rocket_s4 (14 earlier ones, 14 random perturbations of
+    the best) and 4 of rocket_s8. Measured spread on rocket_s4: 63k–114k cycles/s;
+    a random perturbation (`pert1_2`, 113.8k instrumented) beat the profile-guided best.
+  - *Models* (per-partition eval time; time per cycle = max over partitions of eval +
+    overhead), leave-one-run-out on rocket_s4 / trained on rocket_s4, tested on rocket_s8:
+
+    | model | busy error | rank ρ of runs | busy error s4→s8 |
+    |---|---|---|---|
+    | vprof (additive) | 22% | 0.43 | 12% |
+    | + measured eval count | 23% | 0.43 | 12% |
+    | + code beyond L2 | 15% | 0.77 | 28% |
+    | per-module-type learned | 17% | 0.70 | 25% |
+
+    Code footprint explains much of rocket_s4's non-additivity but does not transfer:
+    in rocket_s8 two tiles share one copy of the code and cost per vprof unit does not
+    grow with code size. Eval count adds nothing once phases are change-driven (≈2
+    evals per cycle everywhere). Ranking within a design is only moderately good
+    (ρ ≈ 0.8 at best) and the s8 test set (4 runs) is too small to rank. Open: price
+    instances by measurement in isolation, separate code sharing from code size, and
+    activity as an input once eval counts vary (multi-clock).
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with

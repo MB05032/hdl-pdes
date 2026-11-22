@@ -1309,6 +1309,7 @@ class Split:
              '#include <vector>', '#include <immintrin.h>', '#include "verilated.h"']
         for mn in self.vfiles:
             L.append(f'#include "V{mn}.h"')
+            L.append(f'#include "V{mn}___024root.h"')
         L += [
             'static inline uint64_t mix64(uint64_t x) {',
             '  x += 0x9e3779b97f4a7c15ull; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;',
@@ -1364,7 +1365,9 @@ class Split:
             '// HDLPDES_PROF=1: TSC cycles and counts of eval() per partition (0 rising edge, 1 comb phase, 2 inputs, 3 falling edge)',
             'static bool prof = false;',
             'struct Stepper { virtual bool step() = 0; virtual ~Stepper() {} bool done = false; std::string po;',
-            '  uint64_t evc[4] = {}, evn[4] = {}; };',
+            '  uint64_t evc[4] = {}, evn[4] = {}; uint64_t idle = 0;',
+            '  std::vector<uint64_t> imsg, ichg, ich;   // per input channel: messages, messages changing a value',
+            '  virtual void ckpt(uint64_t& bytes, double& save, double& restore) { bytes = 0; save = restore = 0; } };',
             '#define EV(k) do { if (prof) { uint64_t a_ = __rdtsc(); top.eval(); evc[k] += __rdtsc() - a_; evn[k]++; } \\',
             '                   else top.eval(); } while (0)']
         for ci, ch in enumerate(self.chans):
@@ -1405,10 +1408,10 @@ class Split:
               f'    for (int p = i; p < {k}; p += nthr) mk(p);',
               '    ready.fetch_add(1); while (ready.load() < nthr) spin();',
               '    for (;;) {',
-              '      bool any = false, all = true;',
+              '      bool any = false, all = true; const uint64_t a_ = prof ? __rdtsc() : 0;',
               f'      for (int p = i; p < {k}; p += nthr) if (!P[p]->done) {{ any |= P[p]->step(); all = false; }}',
               '      if (all) break;',
-              '      if (!any) spin();',
+              '      if (!any) { spin(); if (prof) P[i]->idle += __rdtsc() - a_; }',
               '    } };',
               '  std::vector<std::thread> th;',
               '  for (int i = 1; i < nthr; i++) th.emplace_back(work, i);',
@@ -1417,10 +1420,10 @@ class Split:
               '    ready.fetch_add(1); while (ready.load() < nthr) spin();',
               '    t0 = std::chrono::steady_clock::now();',
               '    for (;;) {',
-              '      bool any = false, all = true;',
+              '      bool any = false, all = true; const uint64_t a_ = prof ? __rdtsc() : 0;',
               f'      for (int p = 0; p < {k}; p += nthr) if (!P[p]->done) {{ any |= P[p]->step(); all = false; }}',
               '      if (all) break;',
-              '      if (!any) spin();',
+              '      if (!any) { spin(); if (prof) P[0]->idle += __rdtsc() - a_; }',
               '    } }',
               '  for (auto& x : th) x.join();',
               '  double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();',
@@ -1445,6 +1448,15 @@ class Split:
               '      (unsigned long long)P[p]->evc[0], (unsigned long long)P[p]->evn[0], (unsigned long long)P[p]->evc[1],',
               '      (unsigned long long)P[p]->evn[1], (unsigned long long)P[p]->evc[2], (unsigned long long)P[p]->evn[2],',
               '      (unsigned long long)P[p]->evc[3], (unsigned long long)P[p]->evn[3]);',
+              '    printf("]}\\n");',
+              '    printf("{\\"prof2\\": [");',
+              f'    for (int p = 0; p < {k}; p++) {{',
+              '      uint64_t by; double sv, rs; P[p]->ckpt(by, sv, rs);',
+              '      printf("%s{\\"idle\\": %llu, \\"state_bytes\\": %llu, \\"save_tsc\\": %.0f, \\"restore_tsc\\": %.0f, \\"in\\": [",',
+              '             p ? ", " : "", (unsigned long long)P[p]->idle, (unsigned long long)by, sv, rs);',
+              '      for (size_t i = 0; i < P[p]->ich.size(); i++) printf("%s[%llu, %llu, %llu]", i ? ", " : "",',
+              '        (unsigned long long)P[p]->ich[i], (unsigned long long)P[p]->imsg[i], (unsigned long long)P[p]->ichg[i]);',
+              '      printf("]}"); }',
               '    printf("]}\\n"); }',
               '  printf("{\\"cycles\\": %llu, \\"wall_sec\\": %.6f, \\"messages\\": %llu}\\n",',
               '         (unsigned long long)cycles, s, (unsigned long long)msgs);',
@@ -1485,6 +1497,7 @@ class Split:
              f'  uint64_t pr[{max(1, len(outs))}] = {{}};']
         # init: constants, settle, publish c = -1
         L.append(f'  S{p}() {{')
+        L.append(f'    imsg.assign({len(ins)}, 0); ichg.assign({len(ins)}, 0); ich = {{{", ".join(str(ci) for ci, _ in ins)}}};')
         for i, _ in enumerate(ins):
             L.append(f'    lh[{i}] = -2;')
         for r in consts:
@@ -1520,6 +1533,14 @@ class Split:
                              f'{{ wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, v); c = true; }}')
             L.append('    return c;')
             L.append('  }')
+        # checkpoint cost probe (optimism feasibility): copy the model's whole state out
+        # and back (the same bytes, so the model is unchanged)
+        L += ['  void ckpt(uint64_t& bytes, double& save, double& restore) override {',
+              '    auto* r = top.rootp; bytes = sizeof(*r); std::vector<char> b(bytes); const int N = 200;',
+              '    uint64_t a = __rdtsc(); for (int i = 0; i < N; i++) { memcpy(b.data(), (void*)r, bytes); __asm__ volatile("" ::: "memory"); }',
+              '    save = double(__rdtsc() - a) / N; a = __rdtsc();',
+              '    for (int i = 0; i < N; i++) { memcpy((void*)r, b.data(), bytes); __asm__ volatile("" ::: "memory"); }',
+              '    restore = double(__rdtsc() - a) / N; }']
         L += ['  bool step() override {', '    bool prog = false;', '    while (t < T) {']
         for li, lv in enumerate(levels):
             # phase li+1: combinational outputs of depth lv, once this step's messages of
@@ -1533,7 +1554,7 @@ class Split:
                 L += [f'          {{ Chan& C = chan[{ci}]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
                       f'            while (cur[{i}] < pp) {{ const uint64_t* s = C.slot(cur[{i}]);',
                       f'              if ((int64_t)s[0] > t) break;',
-                      f'              pend |= apply{i}(s + 2); lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
+                      f'              {{ const bool c_ = apply{i}(s + 2); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
                       f'            C.cons.store(cur[{i}], std::memory_order_release);',
                       f'            if (lh[{i}] <= t) return prog; }}']
             L.append('          if (pend) { EV(1); pend = false; }')
@@ -1550,7 +1571,7 @@ class Split:
             L += [f'      {{ Chan& C = chan[{ci}]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
                   f'        while (cur[{i}] < pp) {{ const uint64_t* s = C.slot(cur[{i}]);',
                   f'          if ((int64_t)s[0] >= t) break;',
-                  f'          pend |= apply{i}(s + 2); lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
+                  f'          {{ const bool c_ = apply{i}(s + 2); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
                   f'        C.cons.store(cur[{i}], std::memory_order_release);',
                   f'        if (lh[{i}] < t) return prog; }}']
         for j, (ci, ch) in enumerate(outs):
@@ -1654,6 +1675,7 @@ def profile(sp, cycles, ratios, threads=1):
     out = subprocess.run(args, capture_output=True, text=True, check=True,
                          env=dict(os.environ, HDLPDES_PROF="1")).stdout.strip().splitlines()
     pr = next(json.loads(l)["prof"] for l in out if l.startswith('{"prof"'))
+    p2 = next(json.loads(l)["prof2"] for l in out if l.startswith('{"prof2"'))
     res = json.loads(out[-1])
     tot = sum(r[0] + r[2] + r[4] + r[6] for r in pr)
     rows = []
@@ -1661,7 +1683,12 @@ def profile(sp, cycles, ratios, threads=1):
         c = r[0] + r[2] + r[4] + r[6]
         rows.append({"p": p, "tsc_per_cycle": c / cycles, "share": c / max(1, tot), "edge": r[0] / cycles,
                      "fall": r[6] / cycles, "comb": r[2] / cycles, "inputs": r[4] / cycles,
-                     "evals_per_cycle": (r[1] + r[3] + r[5] + r[7]) / cycles})
+                     "evals_per_cycle": (r[1] + r[3] + r[5] + r[7]) / cycles,
+                     "idle": p2[p]["idle"] / cycles if threads >= sp.k else None,
+                     "state_bytes": p2[p]["state_bytes"], "save_tsc": p2[p]["save_tsc"],
+                     "restore_tsc": p2[p]["restore_tsc"],
+                     # per input channel: [channel, messages, messages that changed a value]
+                     "inputs_activity": p2[p]["in"]})
     if getattr(sp, "unit_part", None):
         # feedback for tools/costs.py (provider fb): measured cost of each partition's units
         with open(os.path.join(BUILD, sp.design, "feedback.jsonl"), "a") as f:
@@ -1761,7 +1788,14 @@ def main():
         print(f"{pth} thread(s), {res['cycles']} cycles, {res['cycles'] / res['wall_sec']:,.0f} cycles/s (instrumented)")
         for r in rows:
             print(f"  p{r['p']}: {r['tsc_per_cycle']:>10,.0f} TSC/cycle ({100 * r['share']:4.1f}%): edge {r['edge']:,.0f}, "
-                  f"fall {r['fall']:,.0f}, comb phase {r['comb']:,.0f}, inputs {r['inputs']:,.0f}; {r['evals_per_cycle']:.2f} evals/cycle")
+                  f"fall {r['fall']:,.0f}, comb phase {r['comb']:,.0f}, inputs {r['inputs']:,.0f}; {r['evals_per_cycle']:.2f} evals/cycle"
+                  + (f"; idle {r['idle']:,.0f}" if r["idle"] is not None else ""))
+            act = [(ci, m, c) for ci, m, c in r["inputs_activity"] if m]
+            chg = sum(c for _, _, c in act) / max(1, sum(m for _, m, _ in act))
+            print(f"      state {r['state_bytes'] / 1024:,.0f} KiB, checkpoint save {r['save_tsc']:,.0f} / restore "
+                  f"{r['restore_tsc']:,.0f} TSC; inputs: {len(act)} channels, {100 * chg:.1f}% of messages change a value"
+                  + "".join(f"\n        ch{ci} p{sp.chans[ci]['src']} d{sp.chans[ci]['depth']} {sp.chans[ci]['bits']}b: "
+                            f"{100 * c / m:.1f}%" for ci, m, c in act))
         if a.out:
             with open(a.out, "a") as f:
                 f.write(json.dumps({"design": sp.design, "partition": os.path.basename(sp.dir), "kind": "profile",
