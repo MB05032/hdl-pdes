@@ -327,6 +327,24 @@ results compared at the transaction level.
     instances by measurement in isolation, separate code sharing from code size, and
     activity as an input once eval counts vary (multi-clock).
 
+* **Runtime overhead: Verilator's input region, skipped falling edges** (2026-11-22).
+  Verilator runs a model's whole input-combinational region (`ico`) on every
+  `eval()` (it triggers on the first iteration, not on which inputs changed), so a
+  falling-edge eval that changes nothing still cost 3.5–4.8k TSC cycles in partitions
+  whose interconnect logic reads boundary inputs. A partition now skips the falling-edge
+  eval when no input changed, nothing in it is falling-edge sensitive, no output
+  changes at a falling edge, and every edge trigger in the generated model is a clock
+  port or a partition net that does not depend combinationally on a clock (checked
+  against Verilator's header and a clock-taint pass over the partition netlist); it
+  only updates the clocks' previous values (`__Vtrigprevexpr`). Also: messages flag
+  "unchanged" so receivers skip applying them; consumers poll a channel only when the
+  lookahead does not already cover the step and store their position only when it
+  moves; producers cache the consumer position. All exact (Rocket, the multi-clock
+  mdsoc splits, the regression suite).
+  - rocket_s4 (best partition, `pert1_2`): **125.4k cycles/s at 4 threads, 1.57×
+    Verilator 4T** (80.1k); rocket_s8 (`ip_fb1`): 62.3k, 1.32× (47.1k). rocket_s8 is
+    now limited by balance (partitions 30k–42k TSC per cycle).
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with

@@ -228,11 +228,11 @@ All runs match monolithic Verilator cycle by cycle (`results/scale/rocket.jsonl`
 
 | design | Verilator 1T | Verilator 2T / 4T | split 2T / 4T (best partition) |
 |---|---|---|---|
-| rocket_s4 (4 tiles) | 37.8k cycles/s | 1.73× / 2.10× | 1.19× / **2.89×** |
-| rocket_s8 (8 tiles) | 19.1k cycles/s | 1.60× / 2.43× | 1.49× / **3.14×** |
+| rocket_s4 (4 tiles) | 38.5k cycles/s | 1.63× / 2.08× | 1.22× / **3.26×** |
+| rocket_s8 (8 tiles) | 18.9k cycles/s | 1.62× / 2.49× | 1.65× / **3.29×** |
 
-At 4 threads the split is 1.38× (4 tiles) and 1.29× (8 tiles) faster than Verilator's
-own multithreading, which does scale at this size (`results/scale/rocket_dup.jsonl`).
+At 4 threads the split is 1.57× (4 tiles) and 1.32× (8 tiles) faster than Verilator's
+own multithreading, which does scale at this size (`results/scale/rocket_best.jsonl`).
 Combinational paths through the interconnect run in per-step phases that evaluate only
 when a boundary value actually changes; duplicating the interconnect logic into its
 readers instead (`--expand-comb`) costs more than it saves on Rocket. See

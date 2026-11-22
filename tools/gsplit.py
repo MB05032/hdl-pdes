@@ -1078,6 +1078,84 @@ class Split:
                     found[cn] = self.unit_assign[cn]
         return found
 
+    def _clock_comb(self, p):
+        "Bits of partition p's module that depend combinationally on a clock input."
+        mn = self.mods[p]
+        M, drv, inbit = self._modinfo(mn)
+        mods = self.post["modules"]
+        ckports = {r[1] for r in self.pin[p] if r[0] == "clock"}
+        readers = collections.defaultdict(list)
+        for cn, c in M["cells"].items():
+            t = c["type"]
+            dirs = ({q: v["direction"] for q, v in mods[t]["ports"].items()} if t in mods
+                    else c.get("port_directions", {}))
+            for pn, d in dirs.items():
+                if d != "output":
+                    for x in c["connections"].get(pn, []):
+                        if isinstance(x, int):
+                            readers[x].append((cn, pn))
+        thr = {}
+
+        def through(cn):
+            c = M["cells"][cn]
+            t = c["type"]
+            if t in mods:
+                r = collections.defaultdict(list)
+                for op, v in mods[t]["ports"].items():
+                    if v["direction"] == "output":
+                        for it in self._modsup(t, op):
+                            if it[0] == "in":
+                                r[it[1]].append(op)
+                return r
+            if t in self.EDGE:
+                return {}
+            if t in self.ASYNC:
+                return {a: ["Q"] for a in self.ASYNC[t]}
+            if t == "$mem_v2":
+                return {"RD_ADDR": ["RD_DATA"]}
+            dirs = c.get("port_directions", {})
+            return {pn: [q for q, d in dirs.items() if d == "output"] for pn, d in dirs.items() if d == "input"}
+        taint = {x for x, pn in inbit.items() if pn in ckports}
+        work = list(taint)
+        while work:
+            x = work.pop()
+            for cn, pn in readers.get(x, ()):
+                if cn not in thr:
+                    thr[cn] = through(cn)
+                for op in thr[cn].get(pn, ()):
+                    for y in M["cells"][cn]["connections"].get(op, []):
+                        if isinstance(y, int) and y not in taint:
+                            taint.add(y)
+                            work.append(y)
+        return taint
+
+    def _skip_fall(self, p, header):
+        '''Can partition p skip its falling-edge eval when nothing else changed? Verilator
+        runs all input-combinational logic on every eval() (the ico region triggers on
+        its first iteration), so a falling-edge eval costs that even when it changes
+        nothing. It changes nothing if no logic is falling-edge sensitive, no output
+        changes at a falling edge, and every edge trigger of the model is a clock port or
+        a partition net that does not depend combinationally on a clock (an async reset
+        from registers, say): then only the clocks' previous values must be updated.
+        Returns the trigger variables of the clock ports, or None if it cannot skip.'''
+        if self.negedge or any(ch["src"] == p and any(c >= 0 and not e for c, e in ch["spec"]) for ch in self.chans):
+            return None
+        mn = self.cls[p]
+        ck = {self.pname[(p, r[1])] for r in self.pin[p] if r[0] == "clock"}
+        names = re.findall(r"__Vtrigprevexpr___TOP__(\w+?)__0;", header)
+        taint = None
+        for nm in names:
+            if nm in ck:
+                continue
+            m = re.fullmatch(re.escape(mn) + r"__DOT__(n\d+)", nm)
+            if not m:
+                return None          # a trigger inside a unit: could be a derived clock
+            if taint is None:
+                taint = self._clock_comb(p)
+            if any(isinstance(x, int) and x in taint for x in self.netbits[p].get(m.group(1), [])):
+                return None
+        return sorted(ck)
+
     # flops whose output changes only at a clock edge (other inputs are sampled)
     EDGE = {"$dff", "$dffe", "$sdff", "$sdffe", "$sdffce"}
     # flops with asynchronous inputs: clock edge, plus combinational in those inputs
@@ -1228,7 +1306,7 @@ class Split:
         self.nunits = units
         # canonical names (ports bp<i>, wires n<i>, cells c<i>) so that structurally
         # identical partitions produce identical Verilog and share one compiled model
-        self.pname = {}
+        self.pname, self.netbits = {}, {}
         for p, mn in self.mods.items():
             m = post["modules"][mn]
             order = list(m["ports"])
@@ -1238,6 +1316,7 @@ class Split:
             nn = {}
             for i, (nm, v) in enumerate(m["netnames"].items()):
                 nn[pren.get(nm, f"n{i}")] = {"bits": v["bits"], "hide_name": 0, "attributes": {}}
+            self.netbits[p] = {k: v["bits"] for k, v in nn.items()}
             m["netnames"] = nn
             m["ports"] = {pren[pn]: m["ports"][pn] for pn in order}
             m["cells"] = {f"c{i}": c for i, c in enumerate(m["cells"].values())}
@@ -1357,8 +1436,8 @@ class Split:
             'struct alignas(64) Chan {',
             '  alignas(64) std::atomic<uint64_t> prod{0};',
             '  alignas(64) std::atomic<uint64_t> cons{0};',
-            '  int nw = 1; uint64_t* buf = nullptr;   // NR slots of {c, h, words[nw]}',
-            '  uint64_t* slot(uint64_t i) { return buf + (i % NR) * (2 + nw); }',
+            '  int nw = 1; uint64_t* buf = nullptr;   // NR slots of {c, h, changed, words[nw]}',
+            '  uint64_t* slot(uint64_t i) { return buf + (i % NR) * (3 + nw); }',
             '};',
             f'static Chan chan[{max(1, len(self.chans))}];',
             'static bool dump = false;',
@@ -1395,7 +1474,7 @@ class Split:
               '  T = (int64_t)cycles * 2 * r[0];']
         for ci, ch in enumerate(self.chans):
             nw = max(1, (ch["bits"] + 63) // 64)
-            L.append(f'  chan[{ci}].nw = {nw}; chan[{ci}].buf = new uint64_t[NR * (2 + {nw})]();')
+            L.append(f'  chan[{ci}].nw = {nw}; chan[{ci}].buf = new uint64_t[NR * (3 + {nw})]();')
         L += [f'  std::vector<Stepper*> P({k}, nullptr);',
               '  auto mk = [&](int p) {', '    switch (p) {']
         for p in range(k):
@@ -1494,7 +1573,7 @@ class Split:
              f'  V{self.cls[p]} top{{&ctx}};',
              '  int64_t t = 0; bool pend = false; int rstv = -1; int ph = 0;',
              f'  uint64_t cur[{max(1, len(ins))}] = {{}}; int64_t lh[{max(1, len(ins))}];',
-             f'  uint64_t pr[{max(1, len(outs))}] = {{}};']
+             f'  uint64_t pr[{max(1, len(outs))}] = {{}}, cc[{max(1, len(outs))}] = {{}};']
         # init: constants, settle, publish c = -1
         L.append(f'  S{p}() {{')
         L.append(f'    imsg.assign({len(ins)}, 0); ichg.assign({len(ins)}, 0); ich = {{{", ".join(str(ci) for ci, _ in ins)}}};')
@@ -1512,13 +1591,19 @@ class Split:
         for j, (ci, ch) in enumerate(outs):
             L += [f'  void publish{j}(int64_t c) {{',
                   f'    uint64_t* s = chan[{ci}].slot(pr[{j}]);',
-                  f'    s[0] = (uint64_t)c; s[1] = (uint64_t)nxt{ci}(c); uint64_t* w = s + 2;']
+                  f'    s[0] = (uint64_t)c; s[1] = (uint64_t)nxt{ci}(c); uint64_t* w = s + 3;']
             for pn in ch["ports"]:
                 off, wdt = ch["layout"][pn]
                 for lo in range(0, wdt, 64):
                     n = min(64, wdt - lo)
                     L.append(f'    put(w, {off + lo}, {n}, rd(top.{pn_(pn)}, {lo}, {n}));')
-            L += [f'    chan[{ci}].prod.store(++pr[{j}], std::memory_order_release);', '  }']
+            # a message whose values equal the previous one's says so, and its receiver
+            # skips applying it (most boundary values do not change from cycle to cycle)
+            nw = max(1, (ch["bits"] + 63) // 64)
+            L += [f'    const bool d = c < 0 || memcmp(w, last{j}, {8 * nw}) != 0;',
+                  f'    s[2] = d; if (d) memcpy(last{j}, w, {8 * nw});',
+                  f'    chan[{ci}].prod.store(++pr[{j}], std::memory_order_release);', '  }',
+                  f'  uint64_t last{j}[{nw}] = {{}};']
         # apply
         for i, (ci, ch) in enumerate(ins):
             L += [f'  bool apply{i}(const uint64_t* w) {{', '    bool c = false; uint64_t v;']
@@ -1551,11 +1636,12 @@ class Split:
             L.append('        if (' + " || ".join(f"chg{ci}(t)" for _, ci, _ in here) + ') {')
             for i in dep:
                 ci = ins[i][0]
-                L += [f'          {{ Chan& C = chan[{ci}]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
+                L += [f'          if (lh[{i}] <= t) {{ Chan& C = chan[{ci}]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
+                      f'            const uint64_t c0 = cur[{i}];',
                       f'            while (cur[{i}] < pp) {{ const uint64_t* s = C.slot(cur[{i}]);',
                       f'              if ((int64_t)s[0] > t) break;',
-                      f'              {{ const bool c_ = apply{i}(s + 2); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
-                      f'            C.cons.store(cur[{i}], std::memory_order_release);',
+                      f'              {{ const bool c_ = s[2] && apply{i}(s + 3); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
+                      f'            if (cur[{i}] != c0) C.cons.store(cur[{i}], std::memory_order_release);',
                       f'            if (lh[{i}] <= t) return prog; }}']
             L.append('          if (pend) { EV(1); pend = false; }')
             for j, ci, ch in here:
@@ -1568,14 +1654,18 @@ class Split:
         cond = " || ".join([f"t % r[{c}] == 0" for c in sorted(ev)] + [f"chg{ci}(t)" for _, ci, _ in comb]) or "false"
         L.append(f'      if (!({cond}) && !(dump && t % r[0] == 0)) {{ t++; continue; }}')
         for i, (ci, ch) in enumerate(ins):
-            L += [f'      {{ Chan& C = chan[{ci}]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
+            # (messages arrive in time order and the last one received says the channel
+            # cannot change before lh: with lh >= t, nothing with c < t is outstanding)
+            L += [f'      if (lh[{i}] < t) {{ Chan& C = chan[{ci}]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
+                  f'        const uint64_t c0 = cur[{i}];',
                   f'        while (cur[{i}] < pp) {{ const uint64_t* s = C.slot(cur[{i}]);',
                   f'          if ((int64_t)s[0] >= t) break;',
-                  f'          {{ const bool c_ = apply{i}(s + 2); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
-                  f'        C.cons.store(cur[{i}], std::memory_order_release);',
+                  f'          {{ const bool c_ = s[2] && apply{i}(s + 3); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
+                  f'        if (cur[{i}] != c0) C.cons.store(cur[{i}], std::memory_order_release);',
                   f'        if (lh[{i}] < t) return prog; }}']
         for j, (ci, ch) in enumerate(outs):
-            L.append(f'      if (chg{ci}(t) && pr[{j}] - chan[{ci}].cons.load(std::memory_order_acquire) >= NR) return prog;')
+            # the consumer's position is re-read only when the ring looks full
+            L.append(f'      if (chg{ci}(t) && pr[{j}] - cc[{j}] >= NR && pr[{j}] - (cc[{j}] = chan[{ci}].cons.load(std::memory_order_acquire)) >= NR) return prog;')
         # Evals: Verilator settles input changes before it processes a clock edge in the
         # same eval(), so boundary values (published before t) and, when nothing is
         # falling-edge sensitive, this time's primary-input changes share the clock-edge
@@ -1604,7 +1694,14 @@ class Split:
                     n = min(64, rr[3] - lo)
                     inp.append(f'        wr(top.{pn_(rr[1])}, {rr[2] + lo}, {n}, bits({b0 + lo}, {n}, cyc));')
             inp += ['        d = true;', '      }']
-        if not self.negedge:
+        skip = getattr(self, "skipfall", {}).get(p)
+        if skip:
+            # nothing changed but the clocks falling: update the clocks' previous values
+            # instead of running eval() (see _skip_fall)
+            L += inp + ['      if (e && !up && !pend && !d) {'] + \
+                [f'        top.rootp->__Vtrigprevexpr___TOP__{c}__0 = top.{c};' for c in skip] + \
+                ['        if (prof) evn[3]++;', '      } else if (e) { if (up) EV(0); else EV(3); pend = d = false; }']
+        elif not self.negedge:
             L += inp + ['      if (e) { if (up) EV(0); else EV(3); pend = d = false; }']
         else:
             L += ['      if (e) { if (up) EV(0); else EV(3); pend = false; }'] + inp
@@ -1644,6 +1741,11 @@ class Split:
                 "-CFLAGS", CFLAGS] + [f"+define+{x}" for x in vr.defines(self.design)] + srcs)
             sh(["make", "-s", "-C", md, "-f", f"V{mn}.mk", "-j", "4", f"V{mn}__ALL.a"])
             objs.append((md, os.path.join(md, f"V{mn}__ALL.a")))
+        self.skipfall = {}
+        if os.environ.get("HDLPDES_NO_SKIPFALL") is None:
+            for p, mn in self.cls.items():
+                hdr = open(os.path.join(self.dir, f"obj_{mn}", f"V{mn}___024root.h")).read()
+                self.skipfall[p] = self._skip_fall(p, hdr)
         cpp = os.path.join(self.dir, "runtime.cpp")
         open(cpp, "w").write(self.runtime())
         rt = os.path.join(self.dir, "vlrt")
