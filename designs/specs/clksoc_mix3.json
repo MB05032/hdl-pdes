@@ -1,0 +1,5 @@
+{"units": {"u_ctl": 1, "u_clkmgr": 2,
+           "die0": 0, "u_xp0": 1, "link3to0": 2,
+           "die1": 1, "u_xp1": 2, "link0to1": 0,
+           "die2": 2, "u_xp2": 0, "link1to2": 1,
+           "die3": 2, "u_xp3": 2, "link2to3": 2, "u_mux": 2, "u_rmux": 2, "u_aon": 0}}

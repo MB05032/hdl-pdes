@@ -37,6 +37,9 @@ ROCKET_CFG = {"rocket_s4": "small_4_1", "rocket_s8": "small_8_1"}   # tools/gen_
 # Designs without an hdlpdes netlist (too large for the interpreter): ports come from the
 # top module's Verilog header, clocks and reset from here.
 META = {d: {"clocks": ["clock"], "reset": ("reset", 1)} for d in ROCKET_CFG}
+# derived-clock SoC (rtl/clksoc.v): clocks made inside the design from clk and clk_aon
+for _d in ("clksoc", "clksoc_c4", "clksoc_c8"):
+    META[_d] = {"clocks": ["clk", "clk_aon"], "reset": ("rst_n", 0)}
 
 
 def defines(design):
@@ -49,6 +52,8 @@ def sources(design):
         c = ROCKET_CFG[design]
         return [f"{RTL}/{design}.v", f"{RTL}/rocket_harness.v", f"{ROCKET}/LitexConfig_{c}.v",
                 f"{ROCKET}/LitexConfig_{c}.behav_srams.v", f"{ROCKET}/plusarg_reader.v"]
+    if design.startswith("clksoc"):
+        return [f"{RTL}/{design}.v", f"{RTL}/clk_lib.v", f"{RTL}/mdsoc_lib.v", f"{RTL}/picorv32_rand.v", PICO]
     if design.startswith("mdsoc_"):
         return [f"{RTL}/{design}.v", f"{RTL}/mdsoc_lib.v", f"{RTL}/picorv32_rand.v", PICO]
     return SOURCES.get(design, [f"{RTL}/{design}.v"])

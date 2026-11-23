@@ -53,6 +53,10 @@ GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threa
     ("mdsoc_4u", "hier:4", 800, "1,4", ""),             # units with non-default parameters
     ("mdsoc_4x2_l16", "hier:4", 800, "4", ""),
     ("systolic16", r"partan:band:row\[(\d+)\]:4", 800, "4", ""),              # netlist flow
+    # clocks made inside the design (dividers, gates, DFS, a clock mux) crossing partitions
+    ("clksoc", "inst:designs/specs/clksoc_dom4.json", 3000, "1,4", "clk=1,clk_aon=7"),
+    ("clksoc", "inst:designs/specs/clksoc_mix3.json", 3000, "4", "clk=3,clk_aon=2"),
+    ("clksoc", "inst:designs/specs/clksoc_gen5.json", 3000, "4", "clk=2,clk_aon=3"),
 ]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),

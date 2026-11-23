@@ -384,6 +384,55 @@ results compared at the transaction level.
   domain crossings and links with sparse traffic, not a busy interconnect. A real
   clock-domain partitioned design is needed to settle this (and the cost model).
 
+* **Clocks made inside the design** (2026-11-23). Partitions may now be clocked by
+  derived clocks: dividers (also cascaded), latch-based clock gates, a DFS divider whose
+  divisor changes at run time, and a clock mux whose select changes at run time. These
+  clocks may cross partition boundaries, and so may the reset synchronizers on them. Test
+  design: `clksoc` (tools/gen_clksoc.py), 4 picorv32 dies on gated main, gated ÷2, DFS
+  and muxed (÷2 / always-on) clocks, with async links and unsynchronized same-root
+  crossings.
+  - *Semantics.* Within a time step Verilator orders events by iteration: flops on a
+    divided clock update one iteration after the flops that make it and see their new
+    values. A latch-based gate keeps its clock's iteration; a glitchy gate or mux can fire
+    in either. (All checked on small designs.) So every boundary value gets a phase
+    (level, combinational depth): level −1 for gated copies of a primary clock, 0 for
+    flops on primary clocks, L+1 for flops on a clock that changes at level L. A
+    partition runs a step's phases in order. Before evaluating flops clocked by an input
+    of level L, at phase (L+1, 0), it applies that step's messages of every lower phase.
+    This is still conservative CMB, with phases as sub-timestamps.
+  - *Clock analysis.* Clock nets are traced through buffers, inverters, instance ports
+    and latch gates (a gated clock follows its clock's edges) to the primary clocks, with
+    the number of iterations behind them.
+  - *Three transformations keep a partition's Verilator model from running logic of
+    different levels in one eval():*
+    - *Loopback:* a clock a partition makes for its own logic is cut at the nearest
+      net that changes at a single level and fed back through a channel to the
+      partition itself.
+    - *Expansion:* a clock manager that clocks its own registers with its divided
+      clocks is expanded so the cut can be made.
+    - *Duplication:* a flop-free clock mux whose output changes at several levels is
+      duplicated into the partitions that use it.
+  - *Bugs found on the way:*
+    - primary-input changes merged into an eval in which another clock's rising edge
+      fires flops (inputs must change after the edge);
+    - a gated clock applied in the eval that settles outputs before recording.
+  - *Exact:* every check matches monolithic Verilator cycle for cycle:
+    - 3 fixed partitions × clock ratios (clk:aon 1:7, 3:2, 2:3);
+    - 54 random instance partitions (2–5 parts);
+    - the regression list (mdsoc, picorv32_mc4, systolic16) and rocket_s4.
+    - Rocket's speed is unchanged (125.6k cycles/s).
+  - *Speed* (clksoc_c8, 8 cores per die, split at the clock domains, 4 threads): 134k
+    cycles/s against Verilator 97.6k (1 thread), 104k (2 threads), 83k (4 threads), so
+    1.29× over Verilator's best. Busy time per partition: die0 (gated main clock) 9.8k,
+    the others 3.5–7.4k TSC per cycle, with ~22k TSC per cycle wall time. Partitions with
+    derived clock inputs cannot skip falling-edge evals and evaluate 2.8–3.5 times per
+    cycle.
+  - *Not handled:* asynchronous clocks that are not derived from the primary ones (all
+    clocks here change only at primary edges), and a flop-based clock mux crossing a
+    boundary (only flop-free ones are duplicated). Nothing checks statically that
+    local logic on a clock derived inside a unit (one too small to expand) does not
+    sample a lower-level input; xcheck catches it.
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with
