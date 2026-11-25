@@ -494,6 +494,39 @@ results compared at the transaction level.
     and every eval pays Verilator's input-change logic over thousands of boundary bits.
     Even a perfectly balanced 4-way split at this overhead would only tie Verilator.
     The cost model stays provisional: this is the data it was waiting for.
+  - *Follow-up: local clock gates and balanced partitions* (same day). All exact for
+    150,000 cycles. Numbers are medians of 3 runs of 100k cycles, under an exclusive
+    `computeq` lease on a quiet machine:
+
+    | | cycles/s |
+    |---|---|
+    | Verilator, 1 / 2 / 4 threads | 2,205 / 3,382 / 4,785 |
+    | Clock-domain 4-way, gates local | 2,777 (was 2,279) |
+    | Cost-balanced 4-way (`ot_eg_bal4b`) | 2,706 |
+    | Crypto / rest, 2 Verilator threads each | **3,960** (0.83× Verilator's best) |
+
+    - *Local gates:* a gated copy of a primary clock crossing a boundary now has its
+      gates, buffers and clock muxes duplicated into each user (only the enables cross,
+      as data). Partitions then evaluate on their own clock edges, not on clock
+      messages.
+    - *Monolithic per-module profile* (`tools/costs.py --cost vprof`): OTBN 19%, KMAC
+      11%, entropy_src 11% (KMAC's and entropy_src's masked Keccak cores alone 16%),
+      Ibex 10%, AES 6%, flash 4.5%, alert handler 3.6%. Crypto, about half, runs every
+      cycle whether used or not.
+    - *Balancing by that profile fails for structural reasons.* A TL-UL device's
+      `a_ready` is combinational in its request (`~(outstanding | a_valid & busy)`).
+      Any device in a different partition from its crossbar makes its partition
+      re-evaluate in a combinational phase, and every such eval pays the whole
+      partition's input logic. In `bal4b` the peripheral partition spent 480k of 850k
+      TSC per cycle in combinational phases. With `xbar_peri` beside its devices
+      instead, the `xbar_peri`–`xbar_main` path is combinational too.
+    - *Boundary support is per port, so one combinational bit makes the whole bus
+      combinational* (bit 0 of a 66-bit response).
+    - *`--expand-comb`* expanded 67 instances and copied 74; the analysis then ran for
+      over an hour on the inflated design and was stopped.
+    - *What works best is a coarse cut plus Verilator's own threads*
+      (`HDLPDES_VTHREADS=2`): crypto, whose TL ports are cheap to re-evaluate, against
+      everything else.
 
 ## Phases
 

@@ -71,6 +71,9 @@ def fresh(target, deps):
 
 
 VERBOSE = bool(os.environ.get("HDLPDES_VERBOSE"))
+# Verilator threads per partition model (HDLPDES_VTHREADS): partitions and Verilator's own
+# multithreading combined, e.g. 2 partitions x 2 threads on 4 cores
+VTHREADS = int(os.environ.get("HDLPDES_VTHREADS", "1"))
 _T0 = __import__("time").time()
 
 
@@ -2175,6 +2178,7 @@ class Split:
             '// HDLPDES_CKPT_TEST=N: every N cycles each partition saves its model state, runs three',
             '// real clock cycles on it, and restores it (a rollback; outputs must not change)',
             'static int ckt = 0;',
+            'static VerilatedContext* vthreads(VerilatedContext* c, unsigned n) { if (n > 1) c->threads(n); return c; }',
             'struct Stepper { virtual bool step() = 0; virtual ~Stepper() {} bool done = false; std::string po;',
             '  uint64_t evc[4] = {}, evn[4] = {}; uint64_t idle = 0;',
             '  std::vector<uint64_t> imsg, ichg, ich;   // per input channel: messages, messages changing a value',
@@ -2322,7 +2326,7 @@ class Split:
         levels = sorted(extra)
         L = [f'struct S{p} final : Stepper {{',
              '  VerilatedContext ctx;',
-             f'  V{self.cls[p]} top{{&ctx}};',
+             f'  V{self.cls[p]} top{{vthreads(&ctx, {VTHREADS})}};',
              '  int64_t t = 0, rect = -1; bool pend = false; int rstv = -1; int ph = 0;',
              f'  uint64_t cur[{max(1, len(ins))}] = {{}}; int64_t lh[{max(1, len(ins))}];',
              f'  uint64_t pr[{max(1, len(outs))}] = {{}}, cc[{max(1, len(outs))}] = {{}};']
@@ -2535,7 +2539,8 @@ class Split:
             srcs = [vf] + (vr.sources(self.design) if self.mode == "rtl" else [])
             cmd = ["verilator", "--cc", "-O3", "--x-assign", "fast", "--x-initial", "fast", "--noassert",
                    "-Wno-fatal", "-Wno-lint", "-Wno-style", "--top-module", mn, "--Mdir", md,
-                   "-CFLAGS", CFLAGS] + [f"+define+{x}" for x in vr.defines(self.design)] + srcs
+                   "-CFLAGS", CFLAGS] + (["--threads", str(VTHREADS)] if VTHREADS > 1 else []) + \
+                [f"+define+{x}" for x in vr.defines(self.design)] + srcs
             lib, stamp = os.path.join(md, f"V{mn}__ALL.a"), os.path.join(md, "cmd.txt")
             key = " ".join(cmd) + "\n" + open(vf).read()
             if os.path.exists(lib) and fresh(lib, srcs[1:]) and os.path.exists(stamp) and open(stamp).read() == key:
