@@ -8,3 +8,5 @@
 | `rocket/LitexConfig_*.v`, `rocket/plusarg_reader.v` (not tracked; `rocket/fetch.sh` downloads them) | Pre-generated Rocket Chip Verilog from https://github.com/litex-hub/pythondata-cpu-rocket (pinned commit) | Apache-2.0 / BSD-3 (Rocket Chip; `rocket/LICENSE` after fetching) |
 
 These files are unmodified copies.
+
+| `opentitan/` (not tracked; `tools/gen_ot.py` clones it, sets up a venv with fusesoc and downloads sv2v) | OpenTitan Earl Grey RTL from https://github.com/lowRISC/opentitan at tag `Earlgrey-PROD-M6`; the benchmark top, boot images and plain-Verilog conversion are generated under `build/ot/` | Apache-2.0 |

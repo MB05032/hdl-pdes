@@ -433,6 +433,68 @@ results compared at the transaction level.
     local logic on a clock derived inside a unit (one too small to expand) does not
     sample a lower-level input; xcheck catches it.
 
+* **OpenTitan Earl Grey** (2026-11-25). The first real multi-clock SoC: Earl Grey at
+  release `Earlgrey-PROD-M6`, from OpenTitan's own Verilator chip top (clock and AST
+  models bypassed to one input clock; clkmgr makes main, io, io÷2, io÷4, usb and aon,
+  with root and per-block clock gates). `tools/gen_ot.py` fetches it (fusesoc for the
+  file list, sv2v for yosys) and builds the boot images.
+  - *Workload.* Our own ROM program (`designs/ot/sw`, not OpenTitan's ROM): an
+    insertion-sort kernel in main SRAM, SHA-256 on HMAC, rv_timer, a GPIO counter and
+    UART output. OTP in life-cycle RMA, so the ROM digest check is skipped and the CPU
+    runs. It boots and prints in ~110k cycles.
+  - *Memory, measured on the 16 GB machine:*
+    - monolithic Verilator build: 1.9 GB peak, 9.5 min;
+    - yosys elaboration: 2 GB;
+    - gsplit: 6.5 GB (several copies of a 500 MB JSON);
+    - partition builds: ~2 GB each.
+
+    The earlier 3–9 GB projection for Verilator was pessimistic.
+  - *Benchmark configuration* (applied to the RTL both sides simulate):
+    - every `prim_clock_mux2` passes its functional input;
+    - the AST's sim-only io ÷2 path is removed.
+
+    These muxes (scan, external-clock bypass, divider step-down) have flop selects.
+    Every clock below them could change at two Verilator iteration levels depending on
+    the select's value at run time. A conservative schedule can't place that, and
+    neither copying nor a dynamic phase can fix it: one eval() settles all levels. The
+    workload never uses those modes. The original-SV and sv2v builds give the same
+    output.
+  - *Splitter changes:*
+    - support through an instance is traced per bit when it matters (a clock taken
+      from a struct of clocks), and clock traces name input-port bits (`port#i`);
+    - clock bits get their own boundary ports;
+    - a clock's level ignores asynchronous resets;
+    - data reached only through an asynchronous reset is reset-class: it crosses
+      partitions but sets no phase, like the primary reset. A reset assertion after
+      power-on would reach readers one cycle late; none happens here.
+    - Before this, every flop with a reset from rstmgr made its outputs phase (2,1),
+      and level-1 readers (io÷2/÷4 logic) sampled stale values (3,648 mismatching
+      cycles from cycle 53,590).
+    - A gated copy of a clock input may be published, and that clock's flops run,
+      before the clock's own phase when no other input arrives in between.
+    - Partition builds are cached per command and source, and retried with
+      `-fno-gate` after a Verilator 5.032 internal error (V3Gate) on one partition.
+    - The expansion/duplication rounds are cached (`rounds.json`); each round
+      re-elaborates the whole design (~3.5 min).
+  - *Exact:* the 4-way clock-domain split (`designs/specs/ot_eg_dom4.json`: CPU and
+    memories / crypto / peripherals / clock-reset-power-AON) matches monolithic
+    Verilator for all 150,000 cycles at 1 and 4 threads. The regression list and
+    rocket_s4 still match.
+  - *Speed:* the split loses (cycles/s):
+
+    | | 1 thread | 2 threads | 4 threads |
+    |---|---|---|---|
+    | Verilator | 2,229 | 3,451 | 4,888 |
+    | Split | 1,408 | 2,293 | 2,279 |
+
+    Unlike Rocket and clksoc, Verilator's own threads scale here (2.19×). The split does
+    1.7× the monolithic work in total (busy TSC per cycle: p1 crypto 972k, p2
+    peripherals 718k, p0 CPU 427k, p3 clocks/AON 117k; monolithic ~1.3M). Each
+    partition gets its gated clocks as channel inputs and evaluates ~3 times per cycle,
+    and every eval pays Verilator's input-change logic over thousands of boundary bits.
+    Even a perfectly balanced 4-way split at this overhead would only tie Verilator.
+    The cost model stays provisional: this is the data it was waiting for.
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with

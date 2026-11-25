@@ -40,6 +40,9 @@ META = {d: {"clocks": ["clock"], "reset": ("reset", 1)} for d in ROCKET_CFG}
 # derived-clock SoC (rtl/clksoc.v): clocks made inside the design from clk and clk_aon
 for _d in ("clksoc", "clksoc_c4", "clksoc_c8"):
     META[_d] = {"clocks": ["clk", "clk_aon"], "reset": ("rst_n", 0)}
+# OpenTitan Earl Grey (tools/gen_ot.py): one input clock; clkmgr and AST derive the rest
+OT = os.path.join(ROOT, "build", "ot")
+META["ot_eg"] = {"clocks": ["clk_i"], "reset": ("rst_ni", 0)}
 
 
 def defines(design):
@@ -52,6 +55,8 @@ def sources(design):
         c = ROCKET_CFG[design]
         return [f"{RTL}/{design}.v", f"{RTL}/rocket_harness.v", f"{ROCKET}/LitexConfig_{c}.v",
                 f"{ROCKET}/LitexConfig_{c}.behav_srams.v", f"{ROCKET}/plusarg_reader.v"]
+    if design == "ot_eg":
+        return [f"{OT}/ot_eg.v", f"{OT}/ot_core.v"]
     if design.startswith("clksoc"):
         return [f"{RTL}/{design}.v", f"{RTL}/clk_lib.v", f"{RTL}/mdsoc_lib.v", f"{RTL}/picorv32_rand.v", PICO]
     if design.startswith("mdsoc_"):
