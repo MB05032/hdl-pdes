@@ -1011,7 +1011,7 @@ class Split:
         partitions; ones with child instances, to expand so that the clock logic inside
         them, a gate, a mux or a divider flop, becomes a unit of its own)."""
         dup, exp = set(), {}
-        for a, pn, b in getattr(self, "mixedck", []):
+        for a, pn, b in getattr(self, "mixedck", []) + getattr(self, "localck", []):
             M, drv, inbit = self._modinfo(self.mods[a])
             for x in M["ports"][pn]["bits"]:
                 if isinstance(x, int) and x in drv:
@@ -1448,7 +1448,7 @@ class Split:
         for ci, ch in enumerate(self.chans):
             for pn in ch["ports"]:
                 bykey[(ch["src"], ch["dst"], pn)] = ci
-        self.ckin, self.latchin, self.ckcascade, self.mixedck = {}, {}, {}, []
+        self.ckin, self.latchin, self.ckcascade, self.mixedck, self.localck = {}, {}, {}, [], []
         for p, mn in self.mods.items():
             ckp = self._ckports(mn)
             lat = self._latchports(mn)
@@ -1464,8 +1464,14 @@ class Split:
                 if lo_hi:
                     lo, hi = ck.get(ci, lo_hi)
                     ck[ci] = (min(lo, lo_hi[0]), max(hi, lo_hi[1]))
-                    if len(self._cklevels(*r[4])) > 1:
+                    lv = self._cklevels(*r[4])
+                    if len(lv) > 1:
                         self.mixedck.append((r[4][0], r[4][1], p))
+                    elif lv == {-1} and r[4][0] != p and not os.environ.get("HDLPDES_NO_LOCAL_GATES"):
+                        # a gated copy of a primary clock from another partition: the
+                        # partition would evaluate on its messages; its clock gates and
+                        # buffers are duplicated here instead (only the enables cross)
+                        self.localck.append((r[4][0], r[4][1], p))
                 if r[1] in lat:
                     li.add(ci)
             self.ckin[p], self.latchin[p], self.ckcascade[p] = ck, li, casc
