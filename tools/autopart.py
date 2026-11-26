@@ -1,49 +1,37 @@
 #!/usr/bin/env python3
-"""Model-driven instance partitioning with Verilator threads per partition.
+"""Partitioning from structure: rule-based unit groups, a schedule-aware cost model,
+and Verilator threads per partition. PROVISIONAL: calibrated on OpenTitan Earl Grey.
 
-The model (fitted on OpenTitan Earl Grey, tools/gsplit.py profile; PROVISIONAL):
+Inputs, computed once per design (cached under build/gsplit/<design>/):
+  work      monolithic Verilator profile per unit (tools/costs.py vprof), additive
+  samplers  units whose flops on a derived clock sample other units' flops updated
+            earlier in the same time step, and each unit's clock levels (tools/cdcmap.py)
+  links     combinational unit-to-unit paths (an output with fan-in from inputs)
+  activity  per unit port, the fraction of cycles it changes (tools/activity.py)
 
-  busy_p = W_p / s(t_p)  +  E_p * O(t_p)          time per simulated cycle of partition p
-  wall   = max(load of each runtime thread, chain) + sync
-  chain  = slowest edge eval + the receivers' eval that waits for it + a falling-edge
-           eval: a partition with same-step samplers of other partitions' flops
-           evaluates them after those partitions' edge evals, every derived-clock edge
-           (Earl Grey: this chain, not the busiest partition, sets the cycle)
+Rules (--rules): a sampler joins its sources (cheapest merge first) unless the group
+would exceed --cap of the work, else it is a receiver; links active in more than --act
+of the cycles join under the same cap; the groups, with the receivers as one more,
+are packed by local search on the model for every thread configuration.
 
-Validation on seven measured Earl Grey splits: max busy alone underestimates the wall
-time by 9-20%; the chain term fixes the gross cases, but candidates within ~10% of each
-other are not reliably ordered. Use it to reject structurally bad splits and rank a
-shortlist to build and measure. Missing input: per-port activity (which combinational
-crossbar<->device paths actually toggle); without it the unconstrained search still
-proposes splits like ot_eg_bal4b that measure badly.
+Model, per partition p with t_p Verilator threads:
+  edge_p  = A1 * main-clock work / s(t_p)          (edge evals cost 0.8-1.05 x the
+                                                    profile share at 1 thread, s(2)~1.6)
+  dev_p   = O(t_p) + A1 * derived-clock work / s(t_p), about once per cycle, when p has
+            derived-clock logic or samplers of other partitions (loopbacks kept)
+  busy_p  = edge_p + dev_p + O(t_p) * (P(a crossing active link changes) + 1 fall)
+  wall    = max(load of each runtime thread (p on p % R),
+                max_p (slowest edge eval p's derived eval waits for + dev_p + fall)) + sync
+With need sets (tools/gsplit.py), a derived eval waits only for the partitions whose
+flops its logic samples, so only real same-step dependencies form chains.
 
-  W_p   work: the monolithic Verilator profile (tools/costs.py vprof) of p's units, as a
-        fraction of a monolithic 1-thread cycle (M TSC). Additive: Earl Grey edge evals
-        cost 0.8-1.05 x W at 1 thread, 0.57-0.61 x W at 2 (s(2) ~ 1.6).
-  E_p   evals per cycle beyond the edge eval: the falling edge (1, always: local gated
-        clocks) plus one per edge of a derived clock whose same-step samplers in p read
-        another partition's flops (tools/cdcmap.py). Such a partition re-evaluates after
-        the other partitions' edge messages; Verilator then reruns its whole input and
-        trigger logic, and every derived clock of p that interacts with that logic
-        moves to the later eval as well.
-  O(t)  cost of one extra eval: its fixed part (input-combinational and trigger logic,
-        thread dispatch) is the cost the edge-work model does not see. Fitted: ~50k TSC
-        at 1 thread, ~85k at 2 threads; a partition holding the clock and reset managers
-        and most derived-clock logic re-evaluating every cycle costs far more (bal4b
-        peripherals: ~170k per eval).
+Validation: ranks the measured need-set splits correctly (cry3c ahead of cry4r); older
+fits underestimated wall time by 9-20% with max busy alone. Use it to generate and rank
+a shortlist, then build and measure.
 
-Combinational paths between partitions (a TL-UL device's a_ready to its crossbar) cost
-evals only when their values change; idle devices are free (Earl Grey crypto TL ports
-stay at 0% change). They are not modelled here beyond forbidding combinational cycles,
-which tools/gsplit.py rejects anyway.
-
-Search: units are the top-level instances (or a spec's). For each split of the cores
-into partitions' thread counts, a local search moves single units between partitions
-to lower the predicted wall time (several random starts plus a start from each given
-spec). The result is a gsplit inst: spec plus the HDLPDES_VTHREADS setting.
-
-usage: tools/autopart.py <design> --units SPEC --cores 4 [--seed-spec FILE ...] [--out FILE]
+usage: tools/autopart.py <design> --units SPEC --rules [--cap 0.52] [--act 0.02] [--out FILE]
        tools/autopart.py <design> --units SPEC --predict SPEC:VT[/R] ...   (e.g. cry4r.json:1,1,2,1/3)
+       tools/autopart.py <design> --units SPEC --cores 4 [--seed-spec FILE ...]   (unit-level search)
 """
 import argparse
 import itertools
@@ -80,14 +68,21 @@ class Model:
             open(wc, "w").write(json.dumps(Wall))
         self.W = {u: Wall.get(u, 0.0) for u in units}
         cache = os.path.join("build", "gsplit", design, "cdcmap.json")
-        if os.path.exists(cache) and json.load(open(cache)).get("units") == sorted(units):
-            rec = json.load(open(cache))["rec"]
+        cj = json.load(open(cache)) if os.path.exists(cache) else {}
+        if cj.get("units") == sorted(units) and "levels" in cj:
+            rec, levels = cj["rec"], cj["levels"]
         else:
             g = cdcmap.UnitGraph(design, sorted(units))
             rec = [[it, q, L, src] for it, q, L, src in g.receivers()]
+            levels = g.clock_levels()
             os.makedirs(os.path.dirname(cache), exist_ok=True)
-            open(cache, "w").write(json.dumps({"units": sorted(units), "rec": rec}))
+            open(cache, "w").write(json.dumps({"units": sorted(units), "rec": rec, "levels": levels}))
         self.rec = rec
+        # share of a unit's work on derived clocks (evaluated after the edge eval)
+        self.der = {}
+        for u in units:
+            lv = list(levels.get(u, {}).values())
+            self.der[u] = (sum(1 for L in lv if L >= 0) / len(lv)) if lv else 0.0
         cl = os.path.join("build", "gsplit", design, "comblinks.json")
         cj = json.load(open(cl)) if os.path.exists(cl) else {}
         if cj.get("units") == sorted(units) and cj.get("v") == 2:
@@ -125,42 +120,54 @@ class Model:
             if pu is None or pv is None or pu == pv or (u, pn, pv) in seen:
                 continue
             seen.add((u, pn, pv))
-            a = self.act.get(u, {}).get(pn, ACT0) if self.act else ACT0
+            a = self.act.get(u, {}).get(pn, 0.0) if self.act else ACT0
             quiet[pv] *= 1.0 - min(1.0, a)
         cx = [1.0 - q for q in quiet]
         return W, lv, Wr, cx
 
     def parts(self, assign, vt):
-        """Per partition (edge eval, one extra eval's fixed cost, extra evals per cycle,
-        busy): the edge eval runs the partition's work (minus its receivers' share, which
-        runs in the receiving eval); every eval also pays a fixed cost."""
+        """Per partition: edge eval (its main-clock work), derived eval (its work on
+        derived clocks plus a fixed cost, about once per cycle; with loopbacks kept and
+        need sets it waits only for the partitions whose flops its derived-clock logic
+        samples), combinational-link evals (activity), and the falling-edge eval."""
         k = len(vt)
         W, lv, Wr, cx = self.evals(assign, k)
         self.last_cx, self.last_lv = cx, lv
+        Wm, Wd = [0.0] * k, [0.0] * k
+        for u, p in assign.items():
+            Wm[p] += (1 - self.der[u]) * self.W[u]
+            Wd[p] += self.der[u] * self.W[u]
+        src = [set() for _ in range(k)]
+        for it, q, L, ss in self.rec:
+            p = assign.get(it)
+            if p is not None:
+                src[p] |= {assign[s] for s in ss if assign.get(s) is not None and assign[s] != p}
         out = []
         for p in range(k):
             t = vt[p]
-            E = sum(RATE.get(L, 0.25) for L in lv[p]) + ALPHA * cx[p]
-            edge = A1 * (W[p] - Wr[p]) * self.M / S2[t]
-            rcv = A1 * Wr[p] * self.M / S2[t] + (O[t] if lv[p] else 0.0)
-            out.append({"edge": edge, "O": O[t], "rcv": rcv, "E": E,
-                        "busy": edge + O[t] + E * O[t] + A1 * Wr[p] * self.M / S2[t]})
+            s2 = S2[t]
+            edge = A1 * Wm[p] * self.M / s2
+            dev = (O[t] + A1 * Wd[p] * self.M / s2) if (Wd[p] > 0 or src[p]) else 0.0
+            comb = ALPHA * cx[p] * O[t]
+            out.append({"edge": edge, "dev": dev, "src": src[p], "O": O[t],
+                        "busy": edge + dev + comb + O[t]})
         return out
 
     def busy(self, assign, vt):
         return [q["busy"] for q in self.parts(assign, vt)]
 
     def wall(self, assign, vt, R=None):
-        """max of (a) each runtime thread's load (partition p on thread p % R) and (b) the
-        cycle's dependency chain: the slowest edge eval, then the receivers' eval that
-        waits for it, then the falling-edge evals."""
+        """max of (a) each runtime thread's load (partition p on thread p % R) and (b)
+        each derived eval's chain: the slowest edge eval it waits for, then itself, then
+        the falling-edge eval."""
         q = self.parts(assign, vt)
         k = len(vt)
         R = R or k
         load = [0.0] * R
         for p in range(k):
             load[p % R] += q[p]["busy"]
-        chain = max(x["edge"] for x in q) + max([x["rcv"] for x in q] + [0.0]) + max(x["O"] for x in q)
+        chain = max([max([q[s]["edge"] for s in x["src"]] + [x["edge"]]) + x["dev"] + x["O"]
+                     for x in q] + [0.0])
         self.last_chain, self.last_load = chain, load
         return max(max(load), chain) + SYNC
 
@@ -266,6 +273,106 @@ def parse_cfg(text):
     return vt, int(R) if R else len(vt)
 
 
+def rule_groups(m, cap=0.52, act_thr=0.02):
+    """Atomic unit groups from the structural rules, and the receivers.
+
+    1. A same-step sampler joins its sources (cheapest merges first), unless that would
+       make a group heavier than cap (fraction of all work): then it is a receiver,
+       placed in a small partition of its own that re-evaluates after the others'
+       edge evals (alert_handler, which samples every IP's alert sender).
+    2. Units joined by a combinational link that changes in more than act_thr of the
+       cycles (port activity) join too, under the same cap; idle links may cross.
+    Returns (groups: list of unit lists, receivers: unit list)."""
+    units = sorted(m.units)
+    parent = {u: u for u in units}
+    wt = {u: m.W[u] for u in units}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(xs):
+        r = find(xs[0])
+        for x in xs[1:]:
+            y = find(x)
+            if y != r:
+                parent[y] = r
+                wt[r] += wt[y]
+    receivers = set()
+    pending = [(it, [s for s in src if s in parent]) for it, q, L, src in m.rec if it in parent]
+    while pending:
+        def cost(e):
+            return sum(wt[r] for r in {find(e[0])} | {find(s) for s in e[1]})
+        pending.sort(key=cost)
+        it, src = pending.pop(0)
+        if it in receivers:
+            continue
+        if cost((it, src)) > cap:
+            receivers.add(it)
+        else:
+            union([it] + src)
+    links = sorted(((m.act.get(u, {}).get(pn, 0.0 if m.act else ACT0), u, v) for u, v, pn in m.links
+                    if u not in receivers and v not in receivers), reverse=True)
+    for a, u, v in links:
+        if a < act_thr:
+            break
+        if find(u) != find(v) and wt[find(u)] + wt[find(v)] <= cap:
+            union([u, v])
+    groups = {}
+    for u in units:
+        if u not in receivers:
+            groups.setdefault(find(u), []).append(u)
+    return sorted(groups.values(), key=lambda g: -sum(m.W[u] for u in g)), sorted(receivers)
+
+
+def rule_candidates(m, cores, cap=0.52, act_thr=0.02, starts=40, seed=1):
+    """Pack the rule groups (the receivers as one more group) into partitions for each
+    thread configuration: local search moving whole groups, from random starts, on the
+    model's wall time. Partitions left empty are dropped."""
+    groups, rcv = rule_groups(m, cap, act_thr)
+    G = groups + ([rcv] if rcv else [])
+    rng = random.Random(seed)
+    out = []
+    for vt, R in configs(cores, 5):
+        k = len(vt)
+        if k > len(G):
+            continue
+        best = None
+        for _ in range(starts):
+            gp = [rng.randrange(k) for _ in G]
+
+            def asg_of(gp):
+                return {u: gp[i] for i, g in enumerate(G) for u in g}
+
+            def score(gp):
+                if len(set(gp)) < k:
+                    return float("inf")          # an empty partition wastes its thread
+                return m.wall(asg_of(gp), vt, R)
+            cur = score(gp)
+            improved = True
+            while improved:
+                improved = False
+                for i in range(len(G)):
+                    for q in range(k):
+                        if q == gp[i]:
+                            continue
+                        old = gp[i]
+                        gp[i] = q
+                        w = score(gp)
+                        if w < cur - 1:
+                            cur, improved = w, True
+                        else:
+                            gp[i] = old
+            if best is None or cur < best[0]:
+                best = (cur, list(gp))
+        if best and best[0] < float("inf"):
+            out.append((best[0], (vt, R), {u: best[1][i] for i, g in enumerate(G) for u in g}))
+    out.sort(key=lambda r: r[0])
+    return groups, rcv, out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("design")
@@ -276,6 +383,9 @@ def main():
     ap.add_argument("--seed-spec", nargs="*", default=[])
     ap.add_argument("--starts", type=int, default=12)
     ap.add_argument("--kmax", type=int, default=5)
+    ap.add_argument("--rules", action="store_true", help="candidates from the structural rules (rule_groups)")
+    ap.add_argument("--cap", type=float, default=0.52)
+    ap.add_argument("--act", type=float, default=0.02)
     ap.add_argument("--out")
     a = ap.parse_args()
     units = sorted(json.load(open(a.units))["units"])
@@ -290,6 +400,22 @@ def main():
               f"thread loads {', '.join(f'{x / 1e3:,.0f}k' for x in m.last_load)}); per partition "
               + ", ".join(f"p{p} edge {x['edge'] / 1e3:,.0f}k busy {x['busy'] / 1e3:,.0f}k" for p, x in enumerate(q)))
     if a.predict:
+        return
+    if a.rules:
+        groups, rcv, cands = rule_candidates(m, a.cores, a.cap, a.act)
+        short = lambda P: P.split(".")[-1]  # noqa: E731
+        print(f"{len(groups)} atomic groups (cap {a.cap:.0%} of the work); receivers: {', '.join(map(short, rcv)) or '-'}")
+        for g in groups[:8]:
+            print(f"  {100 * sum(m.W[u] for u in g):5.1f}%  " + ", ".join(map(short, sorted(g, key=lambda u: -m.W[u])[:12]))
+                  + (" ..." if len(g) > 12 else ""))
+        for w, (vt, R), asg in cands[:5]:
+            print(f"VT {','.join(map(str, vt))} on {R} runtime threads: predicted {w / 1e3:,.0f}k TSC/cycle")
+            for p in range(len(vt)):
+                print(f"    p{p} [{vt[p]}T]: " + ", ".join(short(u) for u in sorted(asg, key=lambda u: -m.W[u]) if asg[u] == p))
+        if a.out:
+            w, (vt, R), asg = cands[0]
+            open(a.out, "w").write(json.dumps({"units": asg, "vthreads": list(vt), "threads": R,
+                                               "predicted_wall_tsc": w}, indent=1))
         return
     rng = random.Random(1)
     seeds = [{u: int(p) for u, p in json.load(open(f))["units"].items() if u in m.W} for f in a.seed_spec]

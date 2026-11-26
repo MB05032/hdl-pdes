@@ -658,6 +658,77 @@ results compared at the transaction level.
       it still proposes bal4b-like splits, because it can't tell an active
       crossbar↔device path from an idle one. The next input it needs is per-port
       activity from one monolithic run (toggle counts at unit ports).
+  - *Follow-up: need sets, parity passed, rules-based candidates* (2026-11-26, later).
+    Exclusive lease, quiet machine (1% unmanaged CPU), 7 interleaved run pairs of 100k
+    cycles, medians:
+
+    | | cycles/s | vs Verilator 4T |
+    |---|---|---|
+    | Verilator 4T | 4,789 | |
+    | **`ot_eg_cry3c`, loopbacks kept, need sets** (1+1+2 threads) | **5,042** | **1.05×** |
+
+    In an earlier quiet session (5 runs each), `ot_eg_cry4r` (loopbacks kept) went from
+    4,775 to 4,994 cycles/s with need sets: 0.99× to 1.03× against Verilator's 4,832.
+    Both are exact for 150,000 cycles, and the regression list passes. With need sets,
+    loopbacks dropped is still slower (cry4r 0.98× in the same session where kept gives
+    1.04×).
+    - *Need sets.* An eval at a clock-input or loopback phase used to wait for every input
+      below its phase, so the rest partition's derived-clock eval waited for the crypto
+      partitions' whole edge evals even though nothing on its derived clocks samples
+      them. Now it waits only for: the input channels in the combinational fan-in of
+      what its clocked logic samples (per-unit sampled ports, `_ckdata`); its clock
+      channels; and the fan-in of the outputs and latches of that phase. The rest are
+      applied before the next eval that needs them (`HDLPDES_FULL_NEED=1` restores the
+      old rule). This decoupling is what put the split ahead. Partitions now wait only
+      on real same-step dependencies, so the chain model only needs those.
+    - *Loopbacks are kept by default*; pruning is opt-in (`HDLPDES_PRUNE_LOOPBACKS=1`).
+      Dropping moves derived-clock work into the edge eval that other partitions wait
+      for, and every Earl Grey comparison ran faster with them kept. The regression
+      list no longer exercises pruning.
+    - *Port activity* (`tools/activity.py`): a monolithic build traced to unit depth,
+      its VCD streamed through a FIFO during three 3k-cycle windows. 1,197 unit ports.
+      The 100k-cycle benchmark is mostly boot: CPU↔crossbar↔ROM fetches (67% of
+      cycles), SRAM (13–20%), ROM→KMAC digest (41%), so KMAC's `app_o` changes in
+      17% of cycles. Every peripheral and crypto TL port is idle. This is why crypto
+      cuts with combinational TL paths were cheap, and why a different workload could
+      reorder the candidates.
+    - *Rules-based candidates* (`tools/autopart.py --rules`):
+      1. Each same-step sampler joins its sources, cheapest merge first, unless the
+         group would exceed 52% of the work; then it becomes a receiver.
+      2. Links active in more than 2% of cycles join, under the same cap.
+      3. The groups, with the receivers as one more group, are packed by local search
+         on the model for each thread configuration.
+
+      On Earl Grey this produces 9 groups and the receivers alert_handler and lc_ctrl:
+      a 50.6% group (CPU, crossbars, clock/reset/power managers, peripherals,
+      entropy_src, EDN0, otp_ctrl), OTBN, KMAC+keymgr (an active link), AES and small
+      groups. The top candidate is essentially `cry3c` (OTBN with the receivers; KMAC,
+      AES, keymgr, HMAC; the rest on 2 threads), found without guessing
+      (`ot_eg_auto1`). It is exact, but runs at 0.91× in the same session where cry3c
+      gives 1.00×. The groups are the same; the small units are placed differently
+      (otp_ctrl in the big partition; CSRNG and EDN1 with OTBN; HMAC with KMAC). Its
+      2-thread partition costs 625k TSC per cycle against cry3c's 507k (edge 400k vs
+      339k), far more than otp_ctrl's 2.5% profile share predicts. The model scored the
+      two equal (651k vs 646k).
+    - *Model.* Busy per partition is the edge eval (main-clock work), plus one derived
+      eval per cycle (derived-clock work plus a fixed cost), plus active-link evals,
+      plus the falling edge. Wall time is the max of the runtime-thread loads and, for
+      each derived eval, the slowest edge eval it actually waits for plus itself. A
+      unit's derived-clock share is estimated from its clock ports (crude: OTBN's EDN/OTP
+      clock port counts it as partly derived). It ranks cry3c ahead of cry4r, as
+      measured. Still provisional: it is calibrated on one design.
+    - *Session drift.* cry3c against Verilator 4T measured 1.05× in one quiet session
+      and 1.00× in the next, each with tight spreads over 7 runs, so between sessions
+      the ratio moves by ~4%. Parity holds; "5% faster" does not hold in every session.
+    - *Where this leaves the approach.* The rules get the structure right from the design
+      alone: which units must be together, which receivers to separate, the 2-thread
+      big group, OTBN with the receivers. Placing the last few small units is within
+      the model's error (the monolithic profile misweights some units by several times),
+      and that placement was worth 9% here. So the pipeline is: rules → a shortlist of
+      packings → build (15–40 min seeded) and profile the top few → refit per-unit
+      costs from the measured partition costs (tools/costs.py `fb`, tools/costmodel.py
+      `types`) → rerank. A model that ranks cold, without measurement, would need
+      per-unit costs measured in context rather than taken from the monolithic profile.
 
 ## Phases
 

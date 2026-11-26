@@ -746,11 +746,14 @@ class Split:
                 log(f"bit split: {len(sp)} driver port(s)")
                 self.notes = []
                 self._finish(self._tag_inst(units, expand, dup))
-        # loopback cuts that change nothing are dropped (each costs an eval() per edge)
+        # loopback cuts that change nothing can be dropped (each costs an eval() per edge)
         # (decided on the analysis with every loopback in place: which ones may go
-        # depends on what the others clock)
+        # depends on what the others clock). Opt-in (HDLPDES_PRUNE_LOOPBACKS=1): dropping
+        # moves the derived-clock work into the edge eval, which other partitions' evals
+        # wait for; on Earl Grey every split ran faster with the loopbacks kept
         self.noloop = set()
-        if not os.environ.get("HDLPDES_ALL_LOOPBACKS") and not os.environ.get("HDLPDES_NO_LOOPBACK"):
+        if os.environ.get("HDLPDES_PRUNE_LOOPBACKS") and not os.environ.get("HDLPDES_ALL_LOOPBACKS") \
+                and not os.environ.get("HDLPDES_NO_LOOPBACK"):
             nl = self._loops_unneeded()
             if nl:
                 self.noloop = nl

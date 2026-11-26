@@ -152,6 +152,24 @@ class UnitGraph:
         self._src[n] = frozenset(out)
         return self._src[n]
 
+    def clock_levels(self):
+        """{unit: {clock port: level}}: the level of each clock port's net (-1: a
+        primary clock or a gated copy; >= 0: derived from flops)."""
+        out = {}
+        for it in self.items:
+            if it not in self.ports:
+                continue
+            t = self.tree.mod[it]
+            lv = {}
+            for q in self.ana._ckports(t):
+                n = self.ports[it].get(q, [])
+                if n and n[0] is not None:
+                    L = self.level(n[0])
+                    if L is not None:
+                        lv[q] = L
+            out[it] = lv
+        return out
+
     def receivers(self):
         """[(receiver item, clock port, clock level, {source item: level})]: flops of the
         receiver on a derived clock (level >= 0) that sample new values of other units'
