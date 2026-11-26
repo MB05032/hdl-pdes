@@ -853,6 +853,9 @@ multiple clock domains and well-defined inter-die or inter-cluster interfaces:
 OpenTitan Earl Grey (several clock domains), multi-core Rocket / OpenPiton
 configurations, CVA6, and a synthetic two-die SoC with a die-to-die link. A 16–64-core
 machine, and later two machines on a LAN.
+*Status:* done for Earl Grey, Rocket (4 and 8 tiles), the multi-die SoCs (pin-level
+and transaction-level links) and clksoc. Not done: CVA6, OpenPiton, and the larger
+machine or LAN (only a 4-core machine is available).
 
 **1. Partition analysis without a simulator.** Yosys word-level graph with hierarchy
 and clock domains preserved, annotated with cut type, profiled activity and estimated
@@ -861,20 +864,53 @@ over partitions of compute + communication + lookahead penalty). Compare
 design-based, hypergraph, replication, loop-latency-aware and hierarchical
 partitioners on the model; validate the model against measurements later. This is
 fast to iterate and is where partitioning research happens.
+*Status:* done, in these tools:
+- `partan`: hierarchy, clock-domain, METIS, activity-weighted partitioners, loop latency;
+- `costs` / `costmodel`: cost providers and fitted models;
+- `ipart`: instance-level partitioning;
+- `cdcmap`: same-step samplers;
+- `activity`: port activity from one monolithic run;
+- `autopart`: rules, model, search and per-unit refit;
+- `gsplit predict`: replay of the runtime's own schedule.
+
+Open: costs good enough to rank candidates within ~10% without measuring (the
+replay's structure is exact; its cost inputs are ±40%), and loop-latency-aware
+refinement.
 
 **2. Split and compile.** Yosys `submod` (or hierarchy-based extraction) to emit one
 Verilog module per partition with boundary ports; verilate each. The oracle carries
 over: outputs compared cycle by cycle against monolithic Verilator and the
 interpreted kernels.
+*Status:* done (`tools/gsplit.py`: any partition, units compiled from source, exact
+against monolithic Verilator on the whole regression list, Rocket and Earl Grey).
 
 **3. Single-machine runtime.** LP = compiled partition; virtual time per clock domain
 in picoseconds; messages = changed boundary ports. Conservative first (a RepCut-like
 baseline), then optimistic with periodic checkpoints and coast-forward, lazy
 cancellation and absorption. Compare with Verilator 1 thread and N threads.
+*Status:* done.
+- *Conservative:* phases, need sets, loopbacks. It beats Verilator's best: Rocket
+  1.57×, Earl Grey 1.00–1.05×, the synthetic designs 1.3–5×.
+- *Optimistic* (`HDLPDES_OPT`): checkpoints, rollback and re-execution,
+  value prediction for periodic channels, causal release. It is exact. It is a net
+  gain only on wait-bound partitions, which none of the measured designs has once
+  need sets are in place.
 
 **4. Distributed.** TCP or MPI transport, frames batched to the lookahead and
 compressed, transaction-level boundaries, conservative between machines and
 optimistic within, topology-aware mapping.
+*Status:* done except lookahead batching.
+- *Done:* TCP transport across processes (`HDLPDES_PROCS`; loopback, exact on mdsoc and
+  Earl Grey), changed-only encoding, transaction-level die links (cycle-identical to
+  pin level), topology-aware mapping (`procmap`). Optimism never sends speculative
+  values, so "conservative between, optimistic within" holds by construction.
+- *Open:* frames batched to the lookahead. It needs multi-cycle lookahead from link
+  pipelines: either sender-side, by publishing the pipeline stages' future values
+  ahead, or receiver-side, by moving a pure register chain into the runtime as a
+  delay. Without it, per-cycle round trips make loopback TCP 3.6× (Earl Grey) to
+  ~100× (mdsoc) slower than threads.
 
 **5. Inside Verilator.** Only if phases 3–4 show a win: an alternative multithreading
 mode emitting partitioned models plus this runtime, aimed at upstream.
+*Status:* not started. It would need a Verilator fork and upstream review, which is
+outside what can be done here; the win it is gated on now exists (phase 3).
