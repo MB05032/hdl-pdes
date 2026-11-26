@@ -571,6 +571,93 @@ results compared at the transaction level.
       (`1,1,2`). In cry3 the remaining bottleneck is the 2-thread rest partition (569k
       TSC per cycle, against 364k and 453k for the crypto ones). Moving `flash_ctrl`
       to the lightest partition made it slower.
+  - *Follow-up: same-step samplers and the per-cycle chain* (2026-11-26). All exact for
+    150,000 cycles. Exclusive `computeq` lease, one session, medians of 5 runs of 100k
+    cycles:
+
+    | | cycles/s | vs Verilator 4T |
+    |---|---|---|
+    | Verilator 4T | 4,878 | |
+    | `ot_eg_cry3` (1+1+2 threads) | 4,504 | 0.92× |
+    | `ot_eg_cry3c`, loopbacks dropped | 4,425 | 0.91× |
+    | `ot_eg_cry3c`, loopbacks kept | 4,606 | 0.94× |
+    | `ot_eg_cry4r`, loopbacks dropped | 4,229 | 0.87× |
+    | **`ot_eg_cry4r`, loopbacks kept** (1+1+2+1 threads on 3 runtime threads) | **4,745** | **0.97×** |
+
+    `cry3c`: OTBN, HMAC, alert_handler, lc_ctrl, otp_ctrl / KMAC, AES, CSRNG, EDN1,
+    keymgr / the rest with EDN0 and entropy_src. `cry4r`: the same, with alert_handler,
+    lc_ctrl and otp_ctrl in a fourth partition that shares OTBN's runtime thread.
+    The cry3c and cry4r rows ran with deferred inputs on (below). Earlier sessions measured cry3c at 0.99× once; between sessions Verilator 4T varies
+    by ~4%, so only same-session numbers are compared.
+    - *Same-step samplers.* A flop on a derived clock of level L samples the new values
+      of flops of levels ≤ L in the same time step (Verilator's iteration order). When
+      such a source is in another partition, the sampler's partition must evaluate
+      again after the source's edge messages. If the partition also derives that clock,
+      every interacting derived clock moves into the later eval (loopbacks). On Earl Grey
+      the rest partition's extra evals came from four units: alert_handler (alert
+      receivers of every IP), lc_ctrl (OTBN's RMA ack), otp_ctrl (EDN0) and AST
+      (entropy_src). The other 43 such samplers (peripherals reading their crossbar,
+      pwrmgr/pinmux/rstmgr reading the CPU, flash, ROM, SPI, USB) are local to the rest
+      partition and constrain the cut. `tools/cdcmap.py` lists them from unit summaries
+      alone (5 minutes, no partition); the full analysis found them one blocker at a time
+      (15–35 minutes each).
+    - *Loopback check.* Per unit, only the inputs sampled on the clock ports a looped-back
+      clock reaches (`_ckdata`: flop data, enables and asynchronous pins, memory write
+      and clocked read ports, through submodules). Reads of another looped-back signal
+      are resolved by fixpoint: the JTAG TAP's TCK, TMS and TDI share a looped-back
+      select, and each loop kept the other. Logic on derived clocks from other
+      partitions counts as kept in the conflict check: it too updates in a later eval
+      (clksoc mix3 caught both omissions).
+    - *Clock-carrying ports get their own channels.* Data at the same phase as a clock
+      bit (io÷4 TL-UL beside lc_ctrl's TCK) made a combinational output appear to depend
+      on a clock input. The runtime rejected `cry3c` until the channels were separated.
+    - *Deferred inputs (opt-in).* An input that changes only at rising edges and reaches no latch,
+      no clock and no output that changes at a falling edge is applied just before the
+      next rising edge's eval, so falling-edge evals no longer wait for it. This is exact,
+      since Verilator settles input changes before the edge in the same eval. On Earl
+      Grey it is neutral: the wait moves to the next rising edge, because the main-clock
+      flops sample the receivers' outputs there. On rocket_s4 it is ~1% slower
+      (127.5k vs 129.2k cycles/s, medians of 5), so it is opt-in (`HDLPDES_DEFER=1`).
+    - *The cycle is a chain, not the busiest partition.* With loopbacks dropped,
+      `cry3c`'s rest partition took 2.00 evals per cycle (from 3.16) and 508k TSC busy
+      (from 552k), yet ran slower. Its edge eval grew to 449k with the derived-clock work
+      in it, and the receivers' io÷4 eval (177k) waits for that edge eval; the cycle is
+      then ≥ 449k + 177k ≈ 626k (measured 634k). Kept loopbacks run that work in a later
+      eval, in parallel with the receivers. Splitting the receivers into a small partition
+      (`cry4r`) shortened their eval, which only pays off with loopbacks kept.
+      `HDLPDES_ALL_LOOPBACKS=1` keeps them. Pruning should be decided by the schedule,
+      not applied unconditionally.
+    - *What this means for the cost model.* Work is additive and predictable: an edge
+      eval costs 0.8–1.05 × the monolithic profile share at 1 thread and 0.57–0.61 at 2
+      (Verilator's own threads give 1.6×). The rest depends on structure:
+      - Each extra eval costs a fixed 40–180k TSC (input and trigger logic, more in
+        partitions holding OTBN or the clock managers), plus the derived-clock work it
+        carries.
+      - The number of evals is structural: same-step samplers that cross partitions,
+        derived clocks from other partitions, and combinational paths that are
+        actually active.
+      - Wall time is the critical path through the cycle's eval graph. Max busy per
+        partition underestimates it by 9–20% on all seven measured splits. A replay of
+        the graph with measured per-eval costs is within ±10%, but still misorders
+        candidates that are within 10% of each other.
+      So a model can reject structurally bad splits (bal4b), but choosing among good
+      ones needs a build and a measurement. With seeded expansion rounds
+      (`HDLPDES_SEED_FROM`) a build takes ~15–40 minutes instead of ~70.
+    - *What it means for partitioning.* Guess-and-check found the candidates, but the
+      rules are general:
+      1. compute unit summaries once per design: work (monolithic profile),
+         combinational links, same-step samplers (`cdcmap`);
+      2. place every same-step sampler with its sources, or gather the crossing ones
+         in a small partition that pays the re-eval;
+      3. keep clock/reset managers with the units they sample;
+      4. balance the remaining work with Verilator threads per partition;
+      5. rank candidates by their eval chain;
+      6. build and measure the best few.
+
+      `tools/autopart.py` implements steps 1–5 with the busy + chain model. Unconstrained,
+      it still proposes bal4b-like splits, because it can't tell an active
+      crossbar↔device path from an idle one. The next input it needs is per-port
+      activity from one monolithic run (toggle counts at unit ports).
 
 ## Phases
 

@@ -645,6 +645,24 @@ class Split:
         # still exact, and the loop below adds whatever is still missing
         seedf = os.path.join(self.dir, "rounds.json")
         seedkey = [units, self.expand_comb, self.dup_max, [os.path.getmtime(x) for x in vr.sources(design)]]
+        # HDLPDES_SEED_FROM=<build dir of another spec of the same design>: start from its
+        # sets (a related spec: the same clock managers expand the same way), with each
+        # expanded instance in the partition of its nearest unit ancestor in this spec
+        alt = os.environ.get("HDLPDES_SEED_FROM")
+        if not os.path.exists(seedf) and alt and os.path.exists(os.path.join(alt, "rounds.json")):
+            sd = json.load(open(os.path.join(alt, "rounds.json")))
+            if sd.get("key", [None] * 4)[1:] == seedkey[1:]:
+                def part_of(P, old):
+                    while P:
+                        if P in units:
+                            return units[P]
+                        P = P.rpartition(".")[0]
+                    return old
+                expand = {P: part_of(P, q) for P, q in dict(sd["expand"]).items()}
+                dup, keep = set(sd["dup"]), set(sd["keep"])
+                self.clock_dup = set(sd["clock_dup"])
+                self.cascade_expanded = set(sd["cascade_expanded"])
+                log(f"seeded from {alt}/rounds.json (another spec): {len(expand)} expanded, {len(dup)} duplicated")
         if os.path.exists(seedf) and not os.environ.get("HDLPDES_NO_SEED"):
             sd = json.load(open(seedf))
             if sd.get("key") == seedkey:
@@ -776,6 +794,7 @@ class Split:
         self.k = sum(1 for c in self.post["modules"][design]["cells"].values() if c["type"] != "$pos")
         self.ins, self.outs, self.clocks, self.reset = vr.ports(design)
         self._memo, self._minfo, self._amemo, self._nmemo, self._ckmemo, self._lmemo = {}, {}, {}, {}, {}, {}
+        self._cdmemo = {}
         self._cklmemo = {}
         if os.environ.get("HDLPDES_NO_LOOPBACK") is None:
             self._loopback()
@@ -1344,6 +1363,7 @@ class Split:
         if total:
             self.notes.append(f"looped back {total} clock(s) derived inside their partition")
             self._minfo, self._memo, self._amemo, self._nmemo, self._ckmemo, self._lmemo = {}, {}, {}, {}, {}, {}
+            self._cdmemo = {}
 
     def _loops_unneeded(self):
         """Loopback cuts (keys, see _loopback) that change nothing: the logic clocked by
@@ -1353,6 +1373,7 @@ class Split:
         make its clock with the same values, and the partition saves an eval() per edge
         of the derived clock."""
         out, why, cand = set(), {}, {}
+        lpird = collections.defaultdict(set)     # key -> keys whose looped-back signals its logic reads
         for p, mn in self.mods.items():
             M, drv, inbit = self._modinfo(mn)
             rd = collections.defaultdict(list)        # net -> (cell, input port)
@@ -1365,6 +1386,38 @@ class Split:
                         for x in c["connections"].get(pn, []):
                             if isinstance(x, int):
                                 rd[x].append((cn, pn))
+            def fwd(bits):
+                """Forward along a clock path to what it clocks: (cells and units it
+                clocks, per unit the clock ports reached, nets on the path)."""
+                clocked, seen, stk = [], set(), [x for x in bits if isinstance(x, int)]
+                ckin = collections.defaultdict(set)
+                while stk:
+                    x = stk.pop()
+                    if x in seen:
+                        continue
+                    seen.add(x)
+                    for cn, pn in rd.get(x, []):
+                        c = M["cells"][cn]
+                        t = c["type"]
+                        if t in self.post["modules"]:
+                            # a unit: clocked if the port clocks something in it; and the
+                            # clock passes on through its outputs that follow the port (a
+                            # clock mux, a clock gate)
+                            if pn in self._ckports(t):
+                                clocked.append(cn)
+                                ckin[cn].add(pn)
+                            for op, v in self.post["modules"][t]["ports"].items():
+                                if v["direction"] == "output" and any(
+                                        it[0] in ("in", "clk") and pname(it[1]) == pn for it in self._modsup(t, op)):
+                                    stk += [y for y in c["connections"].get(op, []) if isinstance(y, int)]
+                        elif t in self.EDGE or t in self.ASYNC or t == "$mem_v2":
+                            clocked.append(cn)
+                        elif t in SEQ_TYPES:
+                            clocked.append(cn)
+                        else:
+                            stk += [y for op, d in c.get("port_directions", {}).items() if d == "output"
+                                    for y in c["connections"][op] if isinstance(y, int)]
+                return clocked, ckin, seen
             for lpi, q in M["ports"].items():
                 key = self.loopkey.get((mn, lpi))
                 if key is None:
@@ -1380,40 +1433,22 @@ class Split:
                 quiet = lambda c: all(it[0] == "clk" and it[2] == 1 and self.clocks.index(it[1]) == c  # noqa: E731
                                       for it in ce) and bool(ce)
                 # forward along the clock path to what it clocks
-                clocked, seen, stk = [], set(), [x for x in q["bits"] if isinstance(x, int)]
-                while stk:
-                    x = stk.pop()
-                    if x in seen:
-                        continue
-                    seen.add(x)
-                    for cn, pn in rd.get(x, []):
-                        c = M["cells"][cn]
-                        t = c["type"]
-                        if t in self.post["modules"]:
-                            # a unit: clocked if the port clocks something in it; and the
-                            # clock passes on through its outputs that follow the port (a
-                            # clock mux, a clock gate)
-                            if pn in self._ckports(t):
-                                clocked.append(cn)
-                            for op, v in self.post["modules"][t]["ports"].items():
-                                if v["direction"] == "output" and any(
-                                        it[0] in ("in", "clk") and pname(it[1]) == pn for it in self._modsup(t, op)):
-                                    stk += [y for y in c["connections"].get(op, []) if isinstance(y, int)]
-                        elif t in self.EDGE or t in self.ASYNC or t == "$mem_v2":
-                            clocked.append(cn)
-                        elif t in SEQ_TYPES:
-                            clocked.append(cn)
-                        else:
-                            stk += [y for op, d in c.get("port_directions", {}).items() if d == "output"
-                                    for y in c["connections"][op] if isinstance(y, int)]
+                clocked, ckin, seen = fwd(q["bits"])
                 ok = True
                 for cn in dict.fromkeys(clocked):
                     c = M["cells"][cn]
                     t, con = c["type"], c["connections"]
                     if t in self.post["modules"]:
-                        ck = self._ckports(t)
-                        dpins = [pn for pn, v in self.post["modules"][t]["ports"].items()
-                                 if v["direction"] == "input" and pn not in ck]
+                        # only the ports sampled on the clock ports the looped-back clock
+                        # reaches (a unit with several clocks: alert_handler's EDN side)
+                        ck, cd = self._ckports(t), self._ckdata(t)
+                        dpins = set()
+                        for pn in ckin.get(cn, ()):
+                            w = len(self.post["modules"][t]["ports"][pn]["bits"])
+                            for i, y in enumerate(con.get(pn, [])):
+                                if y in seen:
+                                    dpins |= cd.get(pn if w == 1 else f"{pn}#{i}", set())
+                        dpins = [pn for pn in dpins if pn not in ck]
                     else:
                         skipp = {"CLK", "WR_CLK", "RD_CLK", "EN" if t in ("$dlatch", "$adlatch") else ""} | \
                             set(self.ASYNC.get(t, []))
@@ -1431,6 +1466,11 @@ class Split:
                                 # primary inputs and the reset change at falling edges, after
                                 # that time's eval(); with one primary clock and nothing on its
                                 # falling edge, never at a time the derived clock changes
+                                if P.startswith("lpi") and (mn, P) in self.loopkey:
+                                    # another looped-back clock's signal: fine if that loop
+                                    # is dropped too (decided below, all together)
+                                    lpird[key].add(self.loopkey[(mn, P)])
+                                    continue
                                 if P.startswith("lpi") or ("reset" in kinds and not quiet(0)) or \
                                         any(not quiet(self.dom[r[4]]) for r in self.pin[p]
                                             if r[1] == P and r[0] == "pi"):
@@ -1454,6 +1494,27 @@ class Split:
             # looped-back one updates in a later eval(). Exact only if neither samples the
             # other against the monolithic order (flops on a clock of level L see the new
             # values of flops on clocks of lower levels and the old values of the rest)
+            # logic on derived clocks from other partitions also updates in a later eval
+            # (at its clock's phase): always "kept" for the conflict check below
+            ckp = self._ckports(mn)
+            for P, q in M["ports"].items():
+                if q["direction"] != "input" or P.startswith("lpi") or P not in ckp:
+                    continue
+                if not any(r[0] == "bnd" and r[1] == P for r in self.pin[p]):
+                    continue
+                lv = max((self.port_phase.get(sq, (0, 0))[0] for sq in self._insrc(p, P)), default=-1)
+                if lv < 0:
+                    continue
+                cand[f"{mn}|ckin:{P}"] = (lv, set(fwd(q["bits"])[0]))
+            changed = True
+            while changed:          # a read of a kept loop's signal keeps the reader's loop
+                changed = False
+                for d in sorted(out):
+                    kept = sorted(k for k in lpird[d] if k != d and k not in out)
+                    if kept:
+                        out.discard(d)
+                        why[d] = f"its logic reads the looped-back signal of kept {kept[0]}"
+                        changed = True
             pc = {k: v for k, v in cand.items() if k.startswith(mn + "|")}
             src = {k: self._seqsrc(mn, cl) for k, (lv, cl) in pc.items()}
             changed = True
@@ -1465,14 +1526,19 @@ class Split:
                         if k in out:
                             continue
                         lk, ck_ = pc[k]
-                        if cd & ck_ or (src[k] & cd and ld >= lk) or (src[d] & ck_ and lk < ld):
+                        r1, r2, r3 = cd & ck_, src[k] & cd if ld >= lk else set(), src[d] & ck_ if lk < ld else set()
+                        if r1 or r2 or r3:
                             out.discard(d)
-                            why[d] = f"logic on it and on looped-back {k} sample each other"
+                            ex = (f"both clock {sorted(r1)[:2]}" if r1 else f"{k} (level {lk}) samples {sorted(r2)[:2]}"
+                                  if r2 else f"it (level {ld}) samples {sorted(r3)[:2]} of {k}")
+                            why[d] = f"logic on it and on looped-back {k} sample each other: {ex}"
                             changed = True
                             break
         if VERBOSE:
             for k, w in sorted(why.items())[:40]:
                 log(f"  loopback kept: {k}: {w}")
+            for k in sorted(out)[:40]:
+                log(f"  loopback dropped: {k}: clocks {sorted(cand[k][1])[:6]}; reads loops {sorted(lpird[k])[:3]}")
         return out
 
     def _seqsrc(self, mn, cells):
@@ -1709,12 +1775,21 @@ class Split:
         self.port_phase, self.port_lmin = phase, lmin
         self.chans = []
         key = {}
+        # ports that clock something in their receiver get channels of their own: a
+        # channel's clock phase applies to all its ports, and data of the same phase (a
+        # bus beside the clock) may feed a combinational output before it
+        clockish = set()
+        for b2, mn in self.mods.items():
+            ckp = self._ckports(mn)
+            for r in self.pin[b2]:
+                if r[0] == "bnd" and r[1] in ckp:
+                    clockish.add((r[4][0], r[4][1], b2))
         for (a, b2) in sorted(self.reads):
             byph = collections.defaultdict(list)
             for pn in sorted(self.reads[(a, b2)]):
-                byph[phase[(a, pn)]].append(pn)
+                byph[(phase[(a, pn)], (a, pn, b2) in clockish)].append(pn)
             mports = self.post["modules"][self.mods[a]]["ports"]
-            for ph, ports in sorted(byph.items()):
+            for (ph, _), ports in sorted(byph.items()):
                 off, lay = 0, {}
                 for pn in ports:
                     lay[pn] = (off, len(mports[pn]["bits"]))
@@ -2311,6 +2386,67 @@ class Split:
         self._ckmemo[m] = res
         return res
 
+    def _ckdata(self, m):
+        """Input ports of module m sampled at the edges of each of its clock inputs:
+        {clock (a 1-bit port, or "port#i" of a bus): {data input port}}. A flop's data
+        and enable pins, a memory's write pins and clocked read address, and through
+        submodule instances. The clock of a flop on a derived clock is the input port(s)
+        it derives from. A flop's asynchronous pins count too: whether it updates at an
+        edge depends on them (a reset synchronizer releasing on a reset from elsewhere)."""
+        if m in self._cdmemo:
+            return self._cdmemo[m]
+        self._cdmemo[m] = {}
+        M = self.post["modules"][m]
+        res = collections.defaultdict(set)
+
+        def ins(bits):
+            return {pname(it[1]) for y in bits if isinstance(y, int)
+                    for it in self._netsup(m, y, 0) if it[0] == "in"}
+
+        def add(ckitems, bits):
+            d = ins(bits)
+            for it in ckitems:
+                res[it[1]] |= d
+        for cn, c in M["cells"].items():
+            t, con = c["type"], c["connections"]
+            if t in self.EDGE or t in self.ASYNC:
+                sk = {"CLK"}
+                add(self._clockitems(m, con["CLK"][0], None),
+                    [y for pn, d in c.get("port_directions", {}).items() if d == "input" and pn not in sk
+                     for y in con[pn]])
+            elif t in ("$dlatch", "$adlatch"):
+                add(self._clockitems(m, con["EN"][0], None), con["D"])
+            elif t == "$mem_v2":
+                par = c["parameters"]
+                nw, nr = int(par["WR_PORTS"], 2), int(par["RD_PORTS"], 2)
+                ab, wd = int(par["ABITS"], 2), int(par["WIDTH"], 2)
+                for w in range(nw):
+                    add(self._clockitems(m, con["WR_CLK"][w], None),
+                        con["WR_ADDR"][w * ab:(w + 1) * ab] + con["WR_DATA"][w * wd:(w + 1) * wd] +
+                        con["WR_EN"][w * wd:(w + 1) * wd])
+                for r in range(nr):
+                    if (int(par["RD_CLK_ENABLE"], 2) >> r) & 1:
+                        add(self._clockitems(m, con["RD_CLK"][r], None),
+                            con["RD_ADDR"][r * ab:(r + 1) * ab] + con.get("RD_EN", [])[r:r + 1] +
+                            con.get("RD_SRST", [])[r:r + 1])
+            elif t in self.post["modules"]:
+                sp = self.post["modules"][t]["ports"]
+                for q, ds in self._ckdata(t).items():
+                    qn = pname(q)
+                    cb = con.get(qn) or []
+                    i = int(q.split("#")[1]) if "#" in q else 0
+                    b = cb[i] if i < len(cb) else None
+                    lo, hi = self._ckports(t).get(qn, (1, 1))
+                    add(self._clockitems(m, b, None, lo) | self._clockitems(m, b, None, hi),
+                        [y for dp in ds if dp in sp for y in con.get(dp, [])])
+            elif t in SEQ_TYPES:
+                # anything else sequential: every input is sampled by every clock-like pin
+                add(set().union(*[self._clockitems(m, y, None) for pn, v in con.items()
+                                  for y in v[:1]]) if con else set(),
+                    [y for v in con.values() for y in v])
+        self._cdmemo[m] = dict(res)
+        return self._cdmemo[m]
+
     def _latchports(self, m):
         """Input ports of module m that reach a latch (its data or enable) combinationally."""
         if m in self._lmemo:
@@ -2710,6 +2846,18 @@ class Split:
                 extra[P]["latch"].append(ci)
         plain = [(j, ci, ch) for j, (ci, ch) in enumerate(outs) if ch["phase"] <= Z]
         levels = sorted(extra)
+        # inputs a falling-edge eval need not wait for: they change only at rising edges,
+        # reach no latch, clock nothing here, and no output that changes at a falling edge
+        # depends on them combinationally. Verilator settles input changes before the
+        # clock edge of the same eval(), so applying them just before the next rising
+        # edge's eval is exact; the falling-edge eval no longer waits for the sender's
+        # later phases (a receiver of same-step values that re-evaluates after the edge).
+        # Opt-in (HDLPDES_DEFER=1): neutral on Earl Grey, ~1% slower on rocket_s4
+        falldeps = {d for _, ch in outs if any(e == 0 for _, e in ch["spec"]) for d in ch["deps"] + ch["ckdeps"]}
+        defer = set() if self.negedge or not os.environ.get("HDLPDES_DEFER") else {
+            ci for ci, ch in ins if ch["phase"] >= Z and ch["spec"] and all(c >= 0 and e == 1 for c, e in ch["spec"])
+            and ci not in latchin and ci not in ckin and ci not in falldeps}
+        rising = " || ".join(f"(t % r[{c}] == 0 && ((t / r[{c}]) & 1))" for c in range(len(self.clocks))) or "true"
         L = [f'struct S{p} final : Stepper {{',
              '  VerilatedContext ctx;',
              f'  V{self.cls[p]} top{{vthreads(&ctx, {vthreads(p)})}};',
@@ -2831,7 +2979,11 @@ class Split:
         for i, (ci, ch) in enumerate(ins):
             # (messages arrive in time order and the last one received says the channel
             # cannot change before lh: with lh >= t, nothing with c < t is outstanding)
-            if ch["phase"] >= Z:
+            if ch["phase"] >= Z and ci in defer:
+                L.append(f'      if ({rising}) {{')
+                L += poll(i, False, '        ')
+                L.append('      }')
+            elif ch["phase"] >= Z:
                 L += poll(i, False, '      ')
         for j, (ci, ch) in enumerate(outs):
             # the consumer's position is re-read only when the ring looks full
