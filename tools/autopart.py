@@ -373,6 +373,61 @@ def rule_candidates(m, cores, cap=0.52, act_thr=0.02, starts=40, seed=1):
     return groups, rcv, out
 
 
+def parse_profile(path):
+    """Per partition from a tools/gsplit.py profile log: busy TSC per cycle, evals."""
+    import re
+    out = {}
+    for ln in open(path):
+        mm = re.match(r"\s+p(\d+):\s+([\d,]+) TSC/cycle .*?([\d.]+) evals/cycle", ln)
+        if mm:
+            out[int(mm[1])] = (float(mm[2].replace(",", "")), float(mm[3]))
+    return out
+
+
+def refit(m, runs, ridge=0.3):
+    """Per-unit cost factors from measured partitions: busy_p = sum_u c_u W_u M / s(t_p)
+    + o_t (evals_p - 1), c_u pulled towards A1 (ridge, relative to each unit's share).
+    runs: [(units {path: partition}, vthreads, {p: (busy, evals)})]. Returns {unit: c_u},
+    {threads: o_t}."""
+    import numpy as np
+    units = sorted(m.units)
+    ix = {u: i for i, u in enumerate(units)}
+    ts = sorted({t for _, vt, _ in runs for t in vt})
+    rows, y = [], []
+    for asg, vt, meas in runs:
+        for p, (busy, ev) in meas.items():
+            r = [0.0] * (len(units) + len(ts))
+            for u, q in asg.items():
+                if q == p and u in ix:
+                    r[ix[u]] = m.W[u] * m.M / S2[vt[p]]
+            r[len(units) + ts.index(vt[p])] = ev - 1.0
+            rows.append(r)
+            y.append(busy)
+    A, y = np.array(rows), np.array(y)
+    # ridge towards c_u = A1, o_t = O[t]: augment with weighted prior rows
+    prior_rows, prior_y = [], []
+    for i, u in enumerate(units):
+        w = ridge * max(m.W[u] * m.M, 1e3)
+        r = [0.0] * A.shape[1]
+        r[i] = w
+        prior_rows.append(r)
+        prior_y.append(w * A1)
+    for j, t in enumerate(ts):
+        w = ridge * 1.0
+        r = [0.0] * A.shape[1]
+        r[len(units) + j] = w
+        prior_rows.append(r)
+        prior_y.append(w * O[t])
+    A2 = np.vstack([A, np.array(prior_rows)])
+    y2 = np.concatenate([y, np.array(prior_y)])
+    x = np.clip(np.linalg.lstsq(A2, y2, rcond=None)[0], 0, None)
+    c = {u: float(x[ix[u]]) for u in units}
+    o = {t: float(x[len(units) + j]) for j, t in enumerate(ts)}
+    pred = A @ x
+    err = np.abs(pred - y) / y
+    return c, o, float(np.mean(err)), float(np.mean(np.abs(A @ np.array([A1] * len(units) + [O[t] for t in ts]) - y) / y))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("design")
@@ -386,10 +441,18 @@ def main():
     ap.add_argument("--rules", action="store_true", help="candidates from the structural rules (rule_groups)")
     ap.add_argument("--cap", type=float, default=0.52)
     ap.add_argument("--act", type=float, default=0.02)
+    ap.add_argument("--refit", nargs="*", default=[], help="SPEC:VT:PROFILE_LOG ...: fit per-unit cost factors")
+    ap.add_argument("--fb", action="store_true", help="use the refit factors")
     ap.add_argument("--out")
     a = ap.parse_args()
     units = sorted(json.load(open(a.units))["units"])
     m = Model(a.design, units, a.mono)
+    if a.fb:
+        fb = json.load(open(os.path.join("build", "gsplit", a.design, "unitwork_fb.json")))
+        for u in m.W:
+            m.W[u] *= fb["factor"].get(u, 1.0)
+        for t, v in fb["O"].items():
+            O[int(t)] = v
     for pr in a.predict:
         f, _, c = pr.rpartition(":")
         vt, R = parse_cfg(c)
@@ -400,6 +463,21 @@ def main():
               f"thread loads {', '.join(f'{x / 1e3:,.0f}k' for x in m.last_load)}); per partition "
               + ", ".join(f"p{p} edge {x['edge'] / 1e3:,.0f}k busy {x['busy'] / 1e3:,.0f}k" for p, x in enumerate(q)))
     if a.predict:
+        return
+    if a.refit:
+        runs = []
+        for r in a.refit:
+            f, vt, log = r.split(":")
+            asg = {u: int(p) for u, p in json.load(open(f))["units"].items() if u in m.W}
+            runs.append((asg, tuple(int(x) for x in vt.split(",")), parse_profile(log)))
+        c, o, e1, e0 = refit(m, runs)
+        print(f"refit on {len(runs)} runs: busy error {100 * e0:.1f}% -> {100 * e1:.1f}%; per-eval cost "
+              + ", ".join(f"{t}T {v / 1e3:,.0f}k" for t, v in sorted(o.items())))
+        for u in sorted(c, key=lambda u: -abs(c[u] - A1) * m.W[u])[:10]:
+            print(f"  {u.split('.')[-1]:22s} profile share {100 * m.W[u]:5.2f}%  factor {c[u] / A1:5.2f}")
+        fb = os.path.join("build", "gsplit", a.design, "unitwork_fb.json")
+        open(fb, "w").write(json.dumps({"factor": {u: c[u] / A1 for u in c}, "O": o}))
+        print(f"-> {fb} (used with --fb)")
         return
     if a.rules:
         groups, rcv, cands = rule_candidates(m, a.cores, a.cap, a.act)

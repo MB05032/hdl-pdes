@@ -729,6 +729,18 @@ results compared at the transaction level.
       costs from the measured partition costs (tools/costs.py `fb`, tools/costmodel.py
       `types`) → rerank. A model that ranks cold, without measurement, would need
       per-unit costs measured in context rather than taken from the monolithic profile.
+    - *Profile-guided refit* (`autopart --refit SPEC:VT:LOG ...`, then `--fb`): per-unit
+      cost factors and per-eval costs fitted by ridge regression to 7 measured splits.
+      Busy-time error drops from 12.6% to 7.1%. Factors: lc_ctrl ×3.1, otp_ctrl ×1.9,
+      keymgr ×1.9, KMAC ×1.3; PLIC ×0.4, xbar_main ×0.65, AES ×0.8. Even fitted on
+      these same runs, it still ranks auto1 (684k) ahead of cry3c (692k), which measures
+      9% faster. So per-unit weights are not what is missing; the model's account of how
+      evals and waits combine is. With the corrected weights the rules are also unstable
+      at the 52% cap: they turn pwrmgr, rstmgr and AST (a clock source) into
+      receivers. Next: rank shortlists by replaying the eval graph from the gsplit
+      analysis (phases and need sets are exact there, ~10 min per candidate seeded)
+      instead of the unit-level approximation; and add an affinity rule for clock
+      sources (AST, clkmgr) with their clock consumers.
 
 ## Phases
 
