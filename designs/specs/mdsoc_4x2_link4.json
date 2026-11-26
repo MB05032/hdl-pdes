@@ -1,0 +1,16 @@
+{
+ "units": {
+  "die0": 0,
+  "link0to1.tx": 0,
+  "link0to1.rx": 1,
+  "die1": 1,
+  "link1to2.tx": 1,
+  "link1to2.rx": 2,
+  "die2": 2,
+  "link2to3.tx": 2,
+  "link2to3.rx": 3,
+  "die3": 3,
+  "link3to0.tx": 3,
+  "link3to0.rx": 0
+ }
+}

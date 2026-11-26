@@ -22,6 +22,8 @@ def main():
     ap.add_argument("--lat", type=int, default=4)
     ap.add_argument("--mbox-bits", type=int, default=4,
                     help="stores with these many top address bits set go off-die (0 = all)")
+    ap.add_argument("--txn", action="store_true",
+                    help="transaction-level die-to-die links (d2d_channel_txn: words, same timing)")
     ap.add_argument("--name", help="module name (default mdsoc_<D>x<C>)")
     ap.add_argument("--out")
     a = ap.parse_args()
@@ -56,7 +58,7 @@ def main():
                  f".sig(sig{d}), .valid(valid{d}), .trap(trap{d}));")
     for d in range(D):
         n = (d + 1) % D
-        L.append(f"  d2d_channel #(.LANE({a.lane}), .LAT({a.lat})) link{d}to{n} (.src_clk({clk[d]}), "
+        L.append(f"  d2d_channel{'_txn' if a.txn else ''} #(.LANE({a.lane}), .LAT({a.lat})) link{d}to{n} (.src_clk({clk[d]}), "
                  f".dst_clk({clk[n]}), .link_clk(clk_link), .rstn(resetn), .in_valid(tx_v{d}), "
                  f".in_data(tx_d{d}), .in_ready(tx_r{d}), .out_valid(rx_v{n}), .out_data(rx_d{n}), "
                  f".out_ready(rx_r{n}));")

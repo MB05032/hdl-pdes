@@ -60,7 +60,8 @@ def sources(design):
     if design.startswith("clksoc"):
         return [f"{RTL}/{design}.v", f"{RTL}/clk_lib.v", f"{RTL}/mdsoc_lib.v", f"{RTL}/picorv32_rand.v", PICO]
     if design.startswith("mdsoc_"):
-        return [f"{RTL}/{design}.v", f"{RTL}/mdsoc_lib.v", f"{RTL}/picorv32_rand.v", PICO]
+        txn = [f"{RTL}/d2d_txn.v"] if design.endswith("_txn") else []
+        return [f"{RTL}/{design}.v", f"{RTL}/mdsoc_lib.v"] + txn + [f"{RTL}/picorv32_rand.v", PICO]
     return SOURCES.get(design, [f"{RTL}/{design}.v"])
 
 
@@ -86,7 +87,10 @@ def _header_ports(design):
 
 
 def ports(design):
-    """Ports in order, with clock and domain information from `hdlpdes info`."""
+    """Ports in order, with clock and domain information from `hdlpdes info`. A
+    transaction-level variant (<base>_txn, same top ports) uses its base design's."""
+    if design.endswith("_txn") and not has_netlist(design) and has_netlist(design[:-4]):
+        design = design[:-4]
     if not has_netlist(design):
         return _header_ports(design)
     path = netlist(design)

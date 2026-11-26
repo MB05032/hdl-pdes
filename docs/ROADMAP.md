@@ -741,6 +741,110 @@ results compared at the transaction level.
       analysis (phases and need sets are exact there, ~10 min per candidate seeded)
       instead of the unit-level approximation; and add an affinity rule for clock
       sources (AST, clkmgr) with their clock consumers.
+* **Phases 3 and 4 completed as far as one machine allows** (2026-11-26). Every item
+  below is exact against monolithic Verilator; the regression list passes with each
+  feature on.
+  - *Optimistic execution* (phase 3; `HDLPDES_OPT=1` at generation and at run time,
+    `HDLPDES_OPT_D` = window in half-cycles, `HDLPDES_OPT_MAXSTATE`).
+    - *When it speculates.* A step blocked on an input channel speculates if the
+      partition's model is single-threaded and its state is small. The channel must
+      either rarely change, or be predictable. "Predictable" means a narrow channel
+      whose last 16 messages have constant spacing, a constant horizon offset, and
+      values repeating with a period of 1–6 messages (a divided clock).
+    - *While speculating.* It saves a checkpoint (Verilator `rootp` memcpy plus the
+      stepper's state, message history and output dedup buffers). It applies "no
+      change" or the predicted messages and keeps going. It buffers its outputs and
+      holds its input slots.
+    - *Release is causal.* Every buffered output records how many speculative
+      assumptions (channel, bound) had been made when it was produced. It is
+      published as soon as those, and only those, are confirmed by actual messages
+      (actual horizons, tracked apart from predicted ones). A first time-based release
+      rule deadlocked with combinational and derived-clock phases between partitions.
+      A partner partition waited for an output held back by an assumption it did not
+      depend on.
+    - *Mispredict.* A message that changes a value it assumed, or differs from a
+      prediction, restores the checkpoint, re-reads the held slots and backs off on that
+      channel. Outputs already published are suppressed on re-execution (identical,
+      since the inputs were confirmed); their dedup state is still updated.
+    - *Exactness.* Receivers never see a speculative value, so there are no
+      anti-messages and no cascading rollback. That also makes it safe across
+      processes, so "conservative between machines, optimistic within" needs nothing
+      more.
+    - *Results.* clksoc dom4 (divided clocks crossing partitions), 200k cycles: about
+      490k speculations and 610k predicted messages; about 1–2% rolled back. Exclusive
+      timing: 0.851 s with optimism vs 0.829 s without, so 2.6% slower. The
+      partitions are rarely blocked, and checkpoints plus rollbacks cost more than the
+      waiting they remove. mdsoc_4x2: neutral.
+    - *Earl Grey cry3c* (exact for 150k cycles): the receivers' partition speculates on
+      the io÷4 clock (predicted) and its rarely-changing inputs. That gives about 130k
+      speculations and 175k predicted messages per 100k cycles, with ~90 rollbacks.
+      Speculation window 4 half-cycles: 9% slower. When the confirming messages arrive,
+      the partition is busy running ahead, so the outputs others wait for are released
+      late. Window 2: 4% slower. Window 1 (now the default): neutral (20.3–20.7 s vs
+      20.4–20.6 s). With need sets, cry3c is bound by its 2-thread rest partition's
+      own busy time (~507k of a ~541k cycle), not by waiting, so there is no latency
+      left for optimism to hide. Optimism needs lookahead-poor, wait-bound
+      partitions, which none of the measured designs has after need sets.
+    - *Generation condition*: single-threaded partitions; designs with negative-edge
+      flops are allowed (the checkpoint covers all model state).
+  - *Several processes over TCP* (phase 4; `HDLPDES_PROCS=a,b,...` maps partitions to
+    processes, `HDLPDES_THREADS_PER_PROC`, `HDLPDES_TX_STATS=1`).
+    - *How it works.* Each process builds and steps only its partitions. Every channel
+      between processes is a TCP connection, set up on loopback before `fork()`; across
+      machines only that setup needs a rendezvous. The producing partition's thread
+      drains the ring after each step and sends frames. Each message carries its time,
+      horizon and changed flag, plus the values only when they changed. A polling
+      thread per process writes incoming messages into the local rings, so steppers are
+      unchanged. Children's recorded outputs are merged by the parent.
+    - *Exact:* mdsoc_4x2 split on its die links across 4 processes, pin-level and
+      transaction-level; Earl Grey `cry3c` across 3 processes.
+    - *Cost* (exclusive, loopback):
+
+      | | threads | processes |
+      |---|---|---|
+      | mdsoc_4x2, 200k cycles | 0.29 s | 26–33 s |
+      | Earl Grey cry3c, 30k cycles | 5.8 s | 20.9 s |
+
+      Each link channel needs a message every link cycle (≈ 30 bytes; the 24-byte
+      header dominates). Each wait between partitions within a cycle adds a network
+      round trip. With one-cycle lookahead nothing amortizes that. Batching frames to
+      the lookahead needs multi-cycle lookahead: a receiver-side pure register chain
+      (a link pipeline) moved into the runtime as a delay, so messages can be stamped
+      LAT cycles later. That is the open phase-4 item.
+  - *Transaction-level boundaries* (`tools/gen_mdsoc.py --txn`, `designs/rtl/d2d_txn.v`).
+    The die-to-die link carries whole words through the same LAT pipeline. It keeps
+    the serializer's busy/beat counter, so flow control and arrival cycle are
+    unchanged. `mdsoc_4x2` and `mdsoc_4x2_txn` agree at every die port on all 20,000
+    cycles. So "compared at the transaction level" is checked exactly here, which
+    holds because the link latency is modelled cycle-true. Split on the link
+    (`designs/specs/mdsoc_4x2_link4.json`), both are exact. The boundary is 33 bits
+    changing once per word, instead of 10 bits changing every beat. On the wire the
+    two are about equal (2.98 vs 3.07 MB per 50k cycles), because per-cycle headers
+    dominate until lookahead batching exists.
+  - *Topology-aware mapping* (`tools/procmap.py PROFILE --procs M`). From a profile, it
+    chooses which partitions share a process. It keeps combinational channels inside
+    a process (each crossing adds a round trip per cycle), minimizes header and value
+    traffic, and balances busy time. On Earl Grey, every 2-process mapping of
+    cry4r/bal4b crosses at least two combinational channels. At partition granularity
+    Earl Grey has no network-friendly cut. Machine boundaries belong at die or link
+    interfaces, as the plan says.
+  - *Schedule replay* (phase 1; `tools/gsplit.py predict`, `replay_schedule`).
+    - *What it does.* `_schedule` now builds each partition's phase list and per-phase
+      wait sets, shared by the runtime generator, so the prediction replays the
+      runtime's actual schedule. It covers edge evals, the phases with the channels
+      they wait for, and falling-edge evals. Senders' falling-edge evals are not waited
+      for, because rising-only channels' horizons cover them. Thread sharing follows
+      `p % R`. The structure is saved to `schedule.json`, so costs can be changed
+      without the ~10-min analysis.
+    - *Status.* Structure exact, costs not. It predicts cry3c at 760k and cry4r at
+      760k TSC per cycle against ~541k and ~619k measured. The rest partition comes
+      out at 680k busy against 507k measured: the per-unit derived-clock share (from
+      clock ports) and the per-eval costs are the weak inputs. The phase-4 open items
+      above, and this calibration, are where the work continues.
+  - *Not feasible here:* phase 0's CVA6/OpenPiton and the 16–64-core machine or second
+    machine; phase 5 (an upstream Verilator mode) is gated on these phases showing a
+    general win, which so far holds on Earl Grey (1.00–1.05×), Rocket (1.57×) and the
+    synthetic multi-die/multi-clock designs.
 
 ## Phases
 
