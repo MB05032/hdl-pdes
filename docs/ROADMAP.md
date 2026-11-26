@@ -527,6 +527,50 @@ results compared at the transaction level.
     - *What works best is a coarse cut plus Verilator's own threads*
       (`HDLPDES_VTHREADS=2`): crypto, whose TL ports are cheap to re-evaluate, against
       everything else.
+  - *Follow-up: per-bit boundary support, coarse cuts with Verilator threads* (same
+    day). All exact for 150,000 cycles; rocket_s4 and the regression list still match
+    (rocket_s4 `pert1_2` went from 123.8k to 131.0k cycles/s at 4 threads, from the narrower channels).
+    Exclusive `computeq` lease, medians of 3 runs of 100k cycles; the two blocks are
+    separate sessions (Verilator 4T varied 4,770–4,960 between them):
+
+    | | cycles/s | vs Verilator 4T |
+    |---|---|---|
+    | Verilator 4T | 4,771 | |
+    | Clock-domain 4-way | 2,690 | 0.56× |
+    | Cost-balanced 4-way (`ot_eg_bal4b`) | 2,816 | 0.59× |
+    | Crypto / rest, 2 Verilator threads each (`ot_eg_cry2`) | 4,292 | 0.90× |
+    | Verilator 4T | 4,960 | |
+    | `ot_eg_cry2` | 4,248 | 0.86× |
+    | OTBN+AES+HMAC / KMAC+entropy+CSRNG+EDN+keymgr / rest, 1+1+2 threads (`ot_eg_cry3`) | **4,608** | **0.93×** |
+
+    - *Per-bit boundary support.* A port's support is now the union of its bits'
+      supports, traced per bit through unit instances. A memoized per-net trace makes
+      this cheap: Tarjan components over (net, reset class), so latch loops share one
+      set. Ports whose bits would get different phases are split into separate boundary
+      ports (`isolate(split=…)`, cached in `rounds.json`). In `bal4b` the peripheral →
+      crossbar combinational channel shrank from 2,941 to 375 bits, and peripheral →
+      CPU from 194 to 1. The whole analysis now takes 3 min instead of ~30 min per
+      round; JSON writes use `json.dumps`, which runs the C encoder.
+    - *What stays combinational is real.* KMAC's 2,313-bit `app_o` follows the
+      requesters (ready) and lc_ctrl's escalation (digest) in the same cycle, across
+      keymgr ↔ KMAC ↔ lc_ctrl. It changes rarely, so receivers seldom re-evaluate.
+    - *Second evals within a cycle.* Profiling bal4b after the split: the peripheral
+      partition's extra evals are now mostly its io÷2/÷4/aon loopback clocks, not
+      TL-UL paths (4.2 evals per cycle; Verilator runs the whole input-dependent region
+      on every eval). A loopback can be dropped when nothing on its clock samples a
+      value that changes earlier in the time step (`_loops_unneeded`). Clocks of one
+      partition that sample each other must stay together: a dropped clock's logic
+      updates in the edge eval, before a kept one's. On Earl Grey every loopback is
+      needed (alert_handler on io÷4 samples EDN, lc_ctrl samples KMAC, xbar_main's
+      async FIFOs sample HMAC). On clksoc mix3, an incomplete check (it stopped at clock
+      muxes) dropped two and the regression caught it.
+    - *Falling-edge evals* cost ~10% per partition. They can't be skipped: the gated
+      clocks copied into each partition need the falling edge to detect the next rising
+      one.
+    - *Coarse cuts with threads.* `HDLPDES_VTHREADS` takes a per-partition list
+      (`1,1,2`). In cry3 the remaining bottleneck is the 2-thread rest partition (569k
+      TSC per cycle, against 364k and 453k for the crypto ones). Moving `flash_ctrl`
+      to the lightest partition made it slower.
 
 ## Phases
 
