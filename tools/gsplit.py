@@ -1541,6 +1541,81 @@ class Split:
                 log(f"  loopback dropped: {k}: clocks {sorted(cand[k][1])[:6]}; reads loops {sorted(lpird[k])[:3]}")
         return out
 
+    def _ck_need(self, p, cks):
+        """Input channels of partition p that the logic clocked by input channels cks
+        (clock inputs and loopbacks evaluated at one phase) can sample: those in the
+        combinational fan-in of its flops' data, enable and asynchronous pins (per unit,
+        the ports sampled on the clock ports the clocks reach, see _ckdata), plus the
+        clock channels themselves. An eval at that phase needs only these applied; the
+        others are applied before the next eval that needs them."""
+        mn = self.mods[p]
+        M, drv, inbit = self._modinfo(mn)
+        d2c, c2d = {}, collections.defaultdict(list)
+        key = {}
+        for ci, ch in enumerate(self.chans):
+            if ch["dst"] == p:
+                for pn in ch["ports"]:
+                    key[(ch["src"], pn)] = ci
+        for r in self.pin[p]:
+            if r[0] == "bnd" and r[4] in key:
+                d2c[r[1]] = key[r[4]]
+                c2d[key[r[4]]].append(r[1])
+        rd = collections.defaultdict(list)
+        for cn, c in M["cells"].items():
+            t = c["type"]
+            dirs = ({q: v["direction"] for q, v in self.post["modules"][t]["ports"].items()}
+                    if t in self.post["modules"] else c.get("port_directions", {}))
+            for pn, d in dirs.items():
+                if d != "output":
+                    for x in c["connections"].get(pn, []):
+                        if isinstance(x, int):
+                            rd[x].append((cn, pn))
+        need = set(cks)
+        stk = [x for ci in cks for P in c2d[ci] for x in M["ports"][P]["bits"] if isinstance(x, int)]
+        seen, ckin, clocked = set(), collections.defaultdict(set), []
+        while stk:                                   # forward along the clock paths
+            x = stk.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            for cn, pn in rd.get(x, []):
+                c = M["cells"][cn]
+                t = c["type"]
+                if t in self.post["modules"]:
+                    if pn in self._ckports(t):
+                        clocked.append(cn)
+                        ckin[cn].add(pn)
+                    for op, v in self.post["modules"][t]["ports"].items():
+                        if v["direction"] == "output" and any(
+                                it[0] in ("in", "clk") and pname(it[1]) == pn for it in self._modsup(t, op)):
+                            stk += [y for y in c["connections"].get(op, []) if isinstance(y, int)]
+                elif t in SEQ_TYPES:
+                    clocked.append(cn)
+                else:
+                    stk += [y for op, d in c.get("port_directions", {}).items() if d == "output"
+                            for y in c["connections"][op] if isinstance(y, int)]
+        for cn in dict.fromkeys(clocked):
+            c = M["cells"][cn]
+            t, con = c["type"], c["connections"]
+            if t in self.post["modules"]:
+                cd, w = self._ckdata(t), self.post["modules"][t]["ports"]
+                dp = set()
+                for pn in ckin[cn]:
+                    for i, y in enumerate(con.get(pn, [])):
+                        if y in seen:
+                            dp |= cd.get(pn if len(w[pn]["bits"]) == 1 else f"{pn}#{i}", set())
+                bits = [y for q in dp for y in con.get(q, [])]
+            else:
+                sk = {"CLK", "WR_CLK", "RD_CLK"} | ({"EN"} if t in ("$dlatch", "$adlatch") else set())
+                bits = [y for pn, d in c.get("port_directions", {}).items() if d == "input" and pn not in sk
+                        for y in con.get(pn, [])]
+            for y in bits:
+                if isinstance(y, int):
+                    for it in self._netsup(mn, y, 0):
+                        if it[0] in ("in", "rst") and pname(it[1]) in d2c:
+                            need.add(d2c[pname(it[1])])
+        return need
+
     def _seqsrc(self, mn, cells):
         """Sequential cells and unit instances of module mn whose outputs reach the data
         inputs of `cells` (flops, memories, unit instances) through combinational logic."""
@@ -2941,6 +3016,12 @@ class Split:
                 # flops clocked by a clock input update now: every input below this phase
                 # (but no clock input whose own phase comes later) must be applied
                 need = [i for i, (ci, ch) in enumerate(ins) if ch["phase"] < P and eck.get(ci, Z) <= P]
+                if not os.environ.get("HDLPDES_FULL_NEED"):
+                    # only what the clocked logic can sample, the clocks, and the fan-in
+                    # of this phase's outputs and latches
+                    sel = self._ck_need(p, x["ck"]) | set(x["latch"]) | \
+                        {d for _, _, ch in x["outs"] for d in ch["deps"] + ch["ckdeps"]}
+                    need = [i for i in need if ins[i][0] in sel]
             else:
                 need = sorted({iidx[d] for _, _, ch in x["outs"] for d in ch["deps"] + ch["ckdeps"]} |
                               {iidx[ci] for ci in x["latch"]})

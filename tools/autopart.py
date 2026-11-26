@@ -61,7 +61,8 @@ A1 = 0.95                                 # edge work at 1 thread, x W
 O = {1: 50e3, 2: 85e3, 3: 100e3, 4: 110e3}  # TSC per extra eval
 RATE = {0: 1.0, 1: 0.5}                   # extra evals per cycle per receiving clock level
 SYNC = 60e3                               # runtime overhead per cycle (publish, wait)
-ALPHA = 0.0                               # extra evals per crossing combinational link
+ALPHA = 1.0                               # extra evals per change of a crossing combinational link
+ACT0 = 0.05                               # activity of a port with no measurement
 
 
 class Model:
@@ -88,11 +89,15 @@ class Model:
             open(cache, "w").write(json.dumps({"units": sorted(units), "rec": rec}))
         self.rec = rec
         cl = os.path.join("build", "gsplit", design, "comblinks.json")
-        if os.path.exists(cl) and json.load(open(cl)).get("units") == sorted(units):
-            self.links = [tuple(x) for x in json.load(open(cl))["links"]]
+        cj = json.load(open(cl)) if os.path.exists(cl) else {}
+        if cj.get("units") == sorted(units) and cj.get("v") == 2:
+            self.links = [tuple(x) for x in cj["links"]]
         else:
             self.links = comb_links(design, sorted(units))
-            open(cl, "w").write(json.dumps({"units": sorted(units), "links": self.links}))
+            open(cl, "w").write(json.dumps({"v": 2, "units": sorted(units), "links": self.links}))
+        # port activity (tools/activity.py): fraction of cycles a port's value changes
+        aj = os.path.join("build", "gsplit", design, "activity.json")
+        self.act = json.load(open(aj))["ports"] if os.path.exists(aj) else {}
 
     def evals(self, assign, k):
         """Per partition: work share, receiving clock levels, crossing comb links, and
@@ -111,11 +116,18 @@ class Model:
         for it in rcv:
             Wr[assign[it]] += self.W[it]
         cx = [0] * k
-        for u, v in self.links:
+        # a crossing link makes the reader's partition evaluate again whenever the
+        # driver port changes; several links: probability that any changes
+        quiet = [1.0] * k
+        seen = set()
+        for u, v, pn in self.links:
             pu, pv = assign.get(u), assign.get(v)
-            if pu is not None and pv is not None and pu != pv:
-                cx[pu] += 1
-                cx[pv] += 1
+            if pu is None or pv is None or pu == pv or (u, pn, pv) in seen:
+                continue
+            seen.add((u, pn, pv))
+            a = self.act.get(u, {}).get(pn, ACT0) if self.act else ACT0
+            quiet[pv] *= 1.0 - min(1.0, a)
+        cx = [1.0 - q for q in quiet]
         return W, lv, Wr, cx
 
     def parts(self, assign, vt):
@@ -154,7 +166,7 @@ class Model:
 
 
 def comb_links(design, units):
-    """[(driver unit, reader unit)]: a driver output port with combinational fan-in from
+    """[(driver unit, reader unit, driver port)]: a driver output port with combinational fan-in from
     the driver's inputs reaches the reader through glue (a TL-UL device's response, whose
     a_ready follows its request). Per port: an upper bound on what tools/gsplit.py finds
     per bit."""
@@ -192,7 +204,7 @@ def comb_links(design, units):
                 seen.add(n)
                 for v in rd.get(n, ()):
                     if v != it:
-                        links.add((it, v))
+                        links.add((it, v, pn))
                 stk += gin.get(n, [])
     return sorted(links)
 
