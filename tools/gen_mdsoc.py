@@ -24,6 +24,9 @@ def main():
                     help="stores with these many top address bits set go off-die (0 = all)")
     ap.add_argument("--txn", action="store_true",
                     help="transaction-level die-to-die links (d2d_channel_txn: words, same timing)")
+    ap.add_argument("--lookahead", action="store_true",
+                    help="links export their TX pipeline state (d2d_channel_lk) as outputs pipe<d>, and a "
+                         "split spec designs/specs/<name>_link<D>.json declares it as lookahead")
     ap.add_argument("--name", help="module name (default mdsoc_<D>x<C>)")
     ap.add_argument("--out")
     a = ap.parse_args()
@@ -47,6 +50,8 @@ def main():
         C = CL[d]
         ports += [f"  output wire [31:0] sig{d},", f"  output wire [{C - 1}:0] valid{d},",
                   f"  output wire [{C - 1}:0] trap{d},"]
+    if a.lookahead:
+        ports += [f"  output wire [{a.lat * (a.lane + 2) - 1}:0] pipe{d}," for d in range(D)]
     ports[-1] = ports[-1].rstrip(",")
     L += ports + [");"]
     for d in range(D):
@@ -58,13 +63,36 @@ def main():
                  f".sig(sig{d}), .valid(valid{d}), .trap(trap{d}));")
     for d in range(D):
         n = (d + 1) % D
-        L.append(f"  d2d_channel{'_txn' if a.txn else ''} #(.LANE({a.lane}), .LAT({a.lat})) link{d}to{n} (.src_clk({clk[d]}), "
+        kind = "_txn" if a.txn else "_lk" if a.lookahead else ""
+        L.append(f"  d2d_channel{kind} #(.LANE({a.lane}), .LAT({a.lat})) link{d}to{n} (.src_clk({clk[d]}), "
                  f".dst_clk({clk[n]}), .link_clk(clk_link), .rstn(resetn), .in_valid(tx_v{d}), "
                  f".in_data(tx_d{d}), .in_ready(tx_r{d}), .out_valid(rx_v{n}), .out_data(rx_d{n}), "
-                 f".out_ready(rx_r{n}));")
+                 f".out_ready(rx_r{n})" + (f", .pipe_state(pipe{d}));" if a.lookahead else ");"))
     L.append("endmodule")
     open(out, "w").write("\n".join(L) + "\n")
     print(f"wrote {out}")
+    if a.lookahead:
+        # split on the links (die + TX half / RX half with the next die), and declare the
+        # lookahead: lane output bit b at link cycle t + j equals the pipeline state of
+        # stage LAT-1-j (stage s: valid bit s, last bit LAT+s, data bits 2*LAT+s*LANE+b)
+        import json
+        units, la = {}, []
+        for d in range(D):
+            n = (d + 1) % D
+            units[f"die{d}"] = d
+            units[f"link{d}to{n}.tx"] = d
+            units[f"link{d}to{n}.rx"] = n
+            U = f"link{d}to{n}.tx"
+            for port, w, base in (("lane_v", 1, 0), ("lane_l", 1, a.lat), ("lane_d", a.lane, 2 * a.lat)):
+                for b in range(w):
+                    fut = []
+                    for j in range(1, a.lat):
+                        s_ = a.lat - 1 - j
+                        fut.append(base + (s_ * a.lane + b if port == "lane_d" else s_))
+                    la.append({"unit": U, "port": port, "bit": b, "state": f"pipe{d}", "future": fut})
+        sp = os.path.join(ROOT, "designs", "specs", f"{name}_link{D}.json")
+        open(sp, "w").write(json.dumps({"units": units, "lookahead": la}, indent=0))
+        print(f"wrote {sp}")
 
 
 if __name__ == "__main__":

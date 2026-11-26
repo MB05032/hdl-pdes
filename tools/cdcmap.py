@@ -170,6 +170,34 @@ class UnitGraph:
             out[it] = lv
         return out
 
+    def clock_sources(self):
+        """Units whose outputs drive other units' clock ports (through glue and buffers):
+        the clock generators (a clock manager, an AST). A partitioner keeps them with
+        their consumers: making one a receiver would put its clocks behind a re-eval."""
+        out = set()
+        for it in self.items:
+            if it not in self.ports:
+                continue
+            for q in self.ana._ckports(self.tree.mod[it]):
+                stk, seen = [n for n in self.ports[it].get(q, []) if n is not None], set()
+                while stk:
+                    n = stk.pop()
+                    if n in seen:
+                        continue
+                    seen.add(n)
+                    d = self.drv.get(n)
+                    if d is None:
+                        continue
+                    if d[0] == "u":
+                        if d[1] != it:
+                            out.add(d[1])
+                    else:
+                        Q, c, con = self.glue[d[1]]
+                        if c["type"] not in gsplit.SEQ_TYPES:
+                            stk += [m for pn, dd in c.get("port_directions", {}).items() if dd == "input"
+                                    for m in con.get(pn, []) if m is not None]
+        return out
+
     def receivers(self):
         """[(receiver item, clock port, clock level, {source item: level})]: flops of the
         receiver on a derived clock (level >= 0) that sample new values of other units'

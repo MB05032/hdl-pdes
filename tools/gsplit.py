@@ -696,6 +696,7 @@ class Split:
             spec = "inst:" + ipart_partition(design, algo, int(k))
         f = spec[5:]
         units = {P: int(q) for P, q in json.load(open(f))["units"].items()}
+        self.la_decl = json.load(open(f)).get("lookahead", [])
         tag = tag or re.sub(r"[^A-Za-z0-9_]+", "_", os.path.basename(f).replace(".json", ""))
         self.dir = os.path.join(BUILD, design, f"{tag}_inst" + (f"_d{round(100 * self.dup_max, 2):g}"
                                                                 if self.expand_comb else ""))
@@ -2985,16 +2986,29 @@ class Split:
              f'static const int CS[{nch}] = {{{CS}}}, CD[{nch}] = {{{CD}}}, CNW[{nch}] = {{{NW}}};',
              f'static int txfd[{nch}], rxfd[{nch}]; static uint64_t txpos[{nch}]; static std::atomic<uint64_t> txbytes{{0}}, txframes{{0}}, txmsgs{{0}};',
              f'static std::vector<int> txl[{k}];',
+             'static int64_t nxtc(int ci, int64_t t) {', '  switch (ci) {'] + \
+            [f'    case {ci}: return nxt{ci}(t);' for ci in range(len(self.chans))] + \
+            ['  } return INT64_MAX; }',
              'static Stepper* mkp(int p) {', '  switch (p) {']
         for p in range(k):
             L.append(f'    case {p}: return new S{p};')
         L += ['  } return nullptr; }',
+              '// frame: [records, messages], then per record either a changed message {c, h, 1, values}',
+              '// or a run of unchanged messages {RUN | n}: the receiver regenerates their times and',
+              '// horizons (consecutive messages of a channel fall on consecutive change times: nxt)',
+              'static constexpr uint64_t RUN = 1ull << 63;',
+              f'static int64_t txlastc[{nch}];',
               'static void flushTx(int p, std::vector<uint64_t>& b) {',
               '  for (int ci : txl[p]) { Chan& C = chan[ci]; const uint64_t pp = C.prod.load(std::memory_order_acquire);',
               '    if (txpos[ci] >= pp) continue;',
-              '    b.clear(); b.push_back(pp - txpos[ci]);',
+              '    b.clear(); b.push_back(0); b.push_back(pp - txpos[ci]); uint64_t nrec = 0; bool inrun = false;',
               '    for (uint64_t i = txpos[ci]; i < pp; i++) { const uint64_t* s = C.slot(i);',
-              '      b.insert(b.end(), s, s + 3); if (s[2]) b.insert(b.end(), s + 3, s + 3 + C.nw); }',
+              '      if (!s[2] && nxtc(ci, txlastc[ci]) == (int64_t)s[0]) { txlastc[ci] = (int64_t)s[0];   // regenerable',
+              '        if (inrun) b.back()++; else { b.push_back(RUN | 1); nrec++; inrun = true; } continue; }',
+              '      txlastc[ci] = (int64_t)s[0];',
+              '      inrun = false; b.push_back(s[0] + 2); b.push_back(s[1]); b.push_back(s[2]);   // time + 2: never RUN',
+              '      b.insert(b.end(), s + 3, s + 3 + C.nw); nrec++; }',
+              '    b[0] = nrec;',
               '    writen(txfd[ci], b.data(), 8 * b.size()); txbytes += 8 * b.size(); txframes++; txmsgs += pp - txpos[ci];',
               '    txpos[ci] = pp; C.cons.store(pp, std::memory_order_release); } }',
               'static int dmain(const char* pof) {',
@@ -3002,7 +3016,7 @@ class Split:
               '  { const char* e = getenv("HDLPDES_PROCS"); for (int p = 0; p < ' + str(k) + ' && *e; p++) {',
               '      po_[p] = atoi(e); if (po_[p] + 1 > np) np = po_[p] + 1; while (*e && *e != \',\') e++; if (*e) e++; } }',
               '  const int tpp = getenv("HDLPDES_THREADS_PER_PROC") ? atoi(getenv("HDLPDES_THREADS_PER_PROC")) : 1;',
-              f'  for (int ci = 0; ci < {nch}; ci++) {{ txfd[ci] = rxfd[ci] = -1;',
+              f'  for (int ci = 0; ci < {nch}; ci++) {{ txfd[ci] = rxfd[ci] = -1; txlastc[ci] = -2;',
               f'    if ({len(self.chans)} == 0 || po_[CS[ci]] == po_[CD[ci]]) continue;',
               '    int ls = socket(AF_INET, SOCK_STREAM, 0); sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);',
               '    if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, 1)) { perror("listen"); return 3; }',
@@ -3018,6 +3032,7 @@ class Split:
               f'  std::vector<int> loc; for (int p = 0; p < {k}; p++) if (po_[p] == me) loc.push_back(p);',
               f'  std::vector<Stepper*> P({k}, nullptr); for (int p : loc) P[p] = mkp(p);',
               '  // receiving thread: incoming connections into the local rings',
+              f'  std::vector<int64_t> lastc({nch}, -2);',
               '  std::thread rx([&] { std::vector<pollfd> fds; std::vector<int> cis;',
               f'    for (int ci = 0; ci < {nch}; ci++) if (rxfd[ci] >= 0 && po_[CD[ci]] == me) {{ fds.push_back({{rxfd[ci], POLLIN, 0}}); cis.push_back(ci); }}',
               '    size_t open_ = fds.size(); std::vector<uint64_t> h(3);',
@@ -3025,10 +3040,16 @@ class Split:
               '      for (size_t i = 0; i < fds.size(); i++) { if (fds[i].fd < 0 || !(fds[i].revents & (POLLIN | POLLHUP))) continue;',
               '        const int ci = cis[i]; Chan& C = chan[ci]; uint64_t n;',
               '        if (!readn(fds[i].fd, &n, 8)) { close(fds[i].fd); fds[i].fd = -1; open_--; continue; }',
+              '        uint64_t nm; readn(fds[i].fd, &nm, 8); (void)nm;',
               '        uint64_t pr = C.prod.load(std::memory_order_relaxed);',
-              '        for (uint64_t m = 0; m < n; m++) { while (pr - C.cons.load(std::memory_order_acquire) >= NR) spin();',
-              '          uint64_t* s = C.slot(pr); readn(fds[i].fd, s, 24); if (s[2]) readn(fds[i].fd, s + 3, 8 * C.nw);',
-              '          C.prod.store(++pr, std::memory_order_release); } } } });',
+              '        for (uint64_t m = 0; m < n; m++) { uint64_t w0; readn(fds[i].fd, &w0, 8);',
+              '          if (w0 & RUN) { for (uint64_t r_ = 0; r_ < (w0 & ~RUN); r_++) {',
+              '              while (pr - C.cons.load(std::memory_order_acquire) >= NR) spin();',
+              '              uint64_t* s = C.slot(pr); const int64_t c = nxtc(ci, lastc[ci]); s[0] = (uint64_t)c; s[1] = (uint64_t)nxtc(ci, c); s[2] = 0;',
+              '              lastc[ci] = c; C.prod.store(++pr, std::memory_order_release); } continue; }',
+              '          while (pr - C.cons.load(std::memory_order_acquire) >= NR) spin();',
+              '          uint64_t* s = C.slot(pr); s[0] = w0 - 2; readn(fds[i].fd, s + 1, 16); readn(fds[i].fd, s + 3, 8 * C.nw);',
+              '          lastc[ci] = (int64_t)s[0]; C.prod.store(++pr, std::memory_order_release); } } } });',
               '  // start together: children report ready, the parent starts the clock and releases them',
               '  std::chrono::steady_clock::time_point t0;',
               '  if (me) { char x = 1; writen(rp[1], &x, 1); readn(gp[me][0], &x, 1); }',
@@ -3082,6 +3103,95 @@ class Split:
                     pos[(p, pn)] = off[p]
                     off[p] += self.width[(p, pn)]
         return pos
+
+    def _lookahead(self):
+        """Declared sender-side lookahead (spec "lookahead": for a unit output bit, the
+        design outputs that hold its value 1, 2, ... cycles of its clock ahead, e.g. the
+        stages of a link pipeline). {channel: (L, clock index, {(port, bit): [(port, bit)
+        of the sender partition for 1 .. L-1 cycles ahead]})} for channels whose every
+        bit is covered, that change only at one clock's rising edges, at phase (0, 0).
+        Such a channel's messages are published up to L-1 cycles early, so receivers can
+        run that far ahead (frames batched to the lookahead). A wrong declaration shows
+        up as a mismatch against monolithic Verilator."""
+        if hasattr(self, "_la"):
+            return self._la
+        self._la = {}
+        decl = getattr(self, "la_decl", [])
+        if not decl or os.environ.get("HDLPDES_NO_LOOKAHEAD"):
+            return self._la
+        top = self.post["modules"][self.design]
+
+        def bufmap(m):
+            # $pos / $_BUF_ copies: output bit -> input bit
+            out = {}
+            for c in m["cells"].values():
+                if c["type"] in ("$pos", "$_BUF_") and len(c["connections"].get("A", [])) == len(c["connections"].get("Y", [])):
+                    for a_, y_ in zip(c["connections"]["A"], c["connections"]["Y"]):
+                        if isinstance(a_, int) and isinstance(y_, int):
+                            out[y_] = a_
+            return out
+        tb = bufmap(top)
+        pcell = collections.defaultdict(list)          # top net bit -> (partition, port, index)
+        for cn, c in top["cells"].items():
+            mn = c["type"]
+            ps = [q for q, m in self.mods.items() if m == mn]
+            if not ps:
+                continue
+            for pn, bits in c["connections"].items():
+                for i, x in enumerate(bits):
+                    if isinstance(x, int):
+                        pcell[x].append((ps[0], pn, i))
+
+        def part_out(x, p):
+            seen = set()
+            while x not in seen:
+                seen.add(x)
+                for (pp, pn, i) in pcell.get(x, []):
+                    if pp == p and self.post["modules"][self.mods[p]]["ports"][pn]["direction"] == "output":
+                        return (pn, i)
+                if x not in tb:
+                    return None
+                x = tb[x]
+            return None
+        srcmap = {}
+        for d in decl:
+            for p, mn in self.mods.items():
+                M = self.post["modules"][mn]
+                if d["unit"] not in M["cells"]:
+                    continue
+                x = M["cells"][d["unit"]]["connections"][d["port"]][d["bit"]]
+                mb = bufmap(M)
+                fwd = collections.defaultdict(list)
+                for y_, a_ in mb.items():
+                    fwd[a_].append(y_)
+                near, stk = set(), [x]
+                while stk:
+                    y_ = stk.pop()
+                    if y_ not in near:
+                        near.add(y_)
+                        stk += fwd.get(y_, [])
+                for pn, q in M["ports"].items():
+                    if q["direction"] != "output":
+                        continue
+                    for i, b in enumerate(q["bits"]):
+                        if b in near:
+                            srcmap[(p, pn, i)] = [part_out(top["ports"][d["state"]]["bits"][k], p) for k in d["future"]]
+        for ci, ch in enumerate(self.chans):
+            if len(ch["spec"]) != 1 or ch["spec"][0][1] != 1 or ch["spec"][0][0] < 0 or ch["phase"] != (0, 0):
+                continue
+            fm = {}
+            for pn in ch["ports"]:
+                for i in range(ch["layout"][pn][1]):
+                    f = srcmap.get((ch["src"], pn, i))
+                    if not f or None in f:
+                        fm = None
+                        break
+                    fm[(pn, i)] = f
+                if fm is None:
+                    break
+            if fm:
+                self._la[ci] = (1 + min(len(f) for f in fm.values()), ch["spec"][0][0], fm)
+        return self._la
 
     def _opt_members(self, p, ins, outs):
         """Optimistic execution for partition p (HDLPDES_OPT=1). A step blocked on input
@@ -3354,6 +3464,8 @@ class Split:
             ci for ci, ch in ins if ch["phase"] >= Z and ch["spec"] and all(c >= 0 and e == 1 for c, e in ch["spec"])
             and ci not in latchin and ci not in ckin and ci not in falldeps}
         rising = " || ".join(f"(t % r[{c}] == 0 && ((t / r[{c}]) & 1))" for c in range(len(self.clocks))) or "true"
+        def ch_src_is(ci, p_):
+            return self.chans[ci]["src"] == p_
         # optimism (HDLPDES_OPT=1 at generation): see _opt_members
         opt = bool(os.environ.get("HDLPDES_OPT")) and vthreads(p) == 1 and not defer
         NI, NO = max(1, len(ins)), max(1, len(outs))
@@ -3410,6 +3522,29 @@ class Split:
                       f'    if (c > pubhi[{j}]) pubhi[{j}] = c;']
             L += [f'    chan[{ci}].prod.store(++pr[{j}], std::memory_order_release);', '  }',
                   f'  uint64_t last{j}[{nw}] = {{}};']
+        la = {} if opt else {ci: v for ci, v in self._lookahead().items() if ch_src_is(ci, p)}
+        for j, (ci, ch) in enumerate(outs):
+            if ci not in la:
+                continue
+            Lk, _, fm = la[ci]
+            nw = max(1, (ch["bits"] + 63) // 64)
+            L += [f'  int64_t lpub{j} = -1;',
+                  f'  void publishAt{j}(int64_t c, int k) {{   // the values of k cycles ahead',
+                  f'    uint64_t* s = chan[{ci}].slot(pr[{j}]);',
+                  f'    s[0] = (uint64_t)c; s[1] = (uint64_t)nxt{ci}(c); uint64_t* w = s + 3; memset(w, 0, {8 * nw});',
+                  '    switch (k) {']
+            for k in range(1, Lk):
+                L.append(f'      case {k}:')
+                for pn in ch["ports"]:
+                    off, wdt = ch["layout"][pn]
+                    for b in range(wdt):
+                        spn, sb = fm[(pn, b)][k - 1]
+                        L.append(f'        put(w, {off + b}, 1, rd(top.{pn_(spn)}, {sb}, 1));')
+                L.append('        break;')
+            L += ['    }',
+                  f'    const bool d = memcmp(w, last{j}, {8 * nw}) != 0;',
+                  f'    s[2] = d; if (d) memcpy(last{j}, w, {8 * nw});',
+                  f'    chan[{ci}].prod.store(++pr[{j}], std::memory_order_release);', '  }']
         # apply
         for i, (ci, ch) in enumerate(ins):
             L += [f'  bool apply{i}(const uint64_t* w) {{', '    bool c = false; uint64_t v;']
@@ -3578,7 +3713,18 @@ class Split:
             L.append('      if (pend && (' + " || ".join(f"chg{ci}(t)" for _, ci, _ in plain) +
                      ')) { EV(2); pend = false; }')
         for j, ci, ch in plain:
-            L.append(f'      if (chg{ci}(t)) publish{j}(t);')
+            if ci in la:
+                Lk, ck_, _ = la[ci]
+                # once reset has settled, publish up to Lk-1 cycles ahead (each time once, in
+                # time order); the ring-full check above covers the current message only
+                L += [f'      if (chg{ci}(t)) {{',
+                      f'        const int64_t P_ = 2 * r[{ck_}], a0_ = rst0 * 2 * r[0] + {Lk + 1} * P_;',
+                      f'        for (int k_ = 0; k_ < (t >= a0_ ? {Lk} : 1); k_++) {{ const int64_t c_ = t + k_ * P_;',
+                      f'          if (c_ <= lpub{j} || c_ >= T) continue;',
+                      f'          if (k_ > 0 && pr[{j}] - chan[{ci}].cons.load(std::memory_order_acquire) >= NR) break;   // ring full: later',
+                      f'          if (k_ == 0) publish{j}(c_); else publishAt{j}(c_, k_); lpub{j} = c_; }} }}']
+            else:
+                L.append(f'      if (chg{ci}(t)) publish{j}(t);')
         if levels:
             L.append('      if (' + " || ".join(active(P) for P in levels) + ') { ph = 1; prog = true; continue; }')
         L += ['      t++; prog = true;', '    }']

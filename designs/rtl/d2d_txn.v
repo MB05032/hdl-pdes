@@ -93,3 +93,26 @@ module d2d_channel_txn #(parameter LANE = 8, parameter LAT = 4) (
     .out_valid(out_valid), .out_data(out_data), .out_ready(out_ready));
 endmodule
 
+
+// Pin-level die-to-die channel that also exports its TX pipeline state (for lookahead:
+// the lane values of the next LAT-1 link cycles are already in the pipeline registers).
+module d2d_channel_lk #(parameter LANE = 8, parameter LAT = 4) (
+  input  wire        src_clk, dst_clk, link_clk, rstn,
+  input  wire        in_valid,
+  input  wire [31:0] in_data,
+  output wire        in_ready,
+  output wire        out_valid,
+  output wire [31:0] out_data,
+  input  wire        out_ready,
+  output wire [LAT*(LANE+2)-1:0] pipe_state
+);
+  wire            lv, ll;
+  wire [LANE-1:0] ld;
+  d2d_tx #(.LANE(LANE), .LAT(LAT)) tx (
+    .src_clk(src_clk), .link_clk(link_clk), .rstn(rstn), .in_valid(in_valid),
+    .in_data(in_data), .in_ready(in_ready), .lane_v(lv), .lane_l(ll), .lane_d(ld),
+    .pipe_state(pipe_state));
+  d2d_rx #(.LANE(LANE)) rx (
+    .link_clk(link_clk), .dst_clk(dst_clk), .rstn(rstn), .lane_v(lv), .lane_l(ll),
+    .lane_d(ld), .out_valid(out_valid), .out_data(out_data), .out_ready(out_ready));
+endmodule

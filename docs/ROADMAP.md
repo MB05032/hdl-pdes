@@ -807,10 +807,50 @@ results compared at the transaction level.
 
       Each link channel needs a message every link cycle (≈ 30 bytes; the 24-byte
       header dominates). Each wait between partitions within a cycle adds a network
-      round trip. With one-cycle lookahead nothing amortizes that. Batching frames to
-      the lookahead needs multi-cycle lookahead: a receiver-side pure register chain
-      (a link pipeline) moved into the runtime as a delay, so messages can be stamped
-      LAT cycles later. That is the open phase-4 item.
+      round trip. With one-cycle lookahead nothing amortizes that.
+  - *Frames batched to the lookahead* (declared sender-side lookahead; spec
+    `"lookahead"`, written by `tools/gen_mdsoc.py --lookahead`).
+    - *Declaration.* For a unit output bit, it names the design outputs holding the
+      bit's values 1 … L−1 clock cycles ahead. Here these are the TX link pipeline's
+      stage registers (`d2d_tx.pipe_state`, exported by `d2d_channel_lk`).
+    - *Resolution.* gsplit maps each declared bit to the sender partition's channel
+      bits and exported state bits, following `$pos` copies (`_lookahead`). A channel
+      qualifies when every bit is covered, it changes only at one clock's rising edges,
+      and it sits at phase (0, 0).
+    - *Publishing.* Once reset has settled, the sender publishes that channel's messages
+      up to L−1 cycles early, each time once and in time order; on a full ring it
+      publishes later. Receivers are unchanged: their horizon simply runs ahead, so a
+      frame carries several cycles.
+    - *Checking.* A wrong declaration would show as a mismatch against monolithic
+      Verilator.
+    - *Results.* Exact with 1 and 4 threads and over 4 TCP processes, for LAT 4 and
+      LAT 16. The mdsoc link split over loopback TCP (4 processes, 200k cycles,
+      exclusive, medians of 3):
+
+      | link | wall | frames per process | vs threads |
+      |---|---|---|---|
+      | no lookahead | 34.5 s | ~330k | ~120× slower |
+      | lookahead 4 | 12.2 s | ~100k | ~47× |
+      | lookahead 16 | 4.1 s | ~27k | ~15× |
+
+      Frames drop roughly in proportion to the lookahead, and the wall time follows.
+    - *Unchanged messages run-length encoded.* A run of messages that change no value
+      is one 8-byte word. The receiver regenerates their times and horizons, since a
+      channel's consecutive messages fall on consecutive change times (`nxt`). The
+      sender only run-encodes a message when that holds, and sends it explicitly
+      otherwise. Exact on all three link variants and on Earl Grey over 3 processes.
+      Same benchmark:
+
+      | link | wall | bytes per process |
+      |---|---|---|
+      | no lookahead | 21.3 s (from 34.5) | 4.2 MB (from 12.3) |
+      | lookahead 4 | 5.9 s (from 12.2) | 1.6 MB (from 10.4) |
+      | lookahead 16 | 2.0 s (from 4.1) | 0.5 MB (from 9.9) |
+
+      Together, lookahead and run-length encoding take the 4-process TCP run of the
+      LAT-16 link from 34.5 s to 2.0 s (17×), 7.7× the in-process threads. Deriving
+      the lookahead declaration automatically, by detecting pure register chains in
+      front of boundary outputs, is the remaining step towards making this general.
   - *Transaction-level boundaries* (`tools/gen_mdsoc.py --txn`, `designs/rtl/d2d_txn.v`).
     The die-to-die link carries whole words through the same LAT pipeline. It keeps
     the serializer's busy/beat counter, so flow control and arrival cycle are
@@ -845,6 +885,10 @@ results compared at the transaction level.
     machine; phase 5 (an upstream Verilator mode) is gated on these phases showing a
     general win, which so far holds on Earl Grey (1.00–1.05×), Rocket (1.57×) and the
     synthetic multi-die/multi-clock designs.
+  - *Clock-source rule* (`autopart --rules`): `cdcmap` lists units whose outputs drive
+    other units' clock ports (on Earl Grey: clkmgr, pinmux for the JTAG clock, the AON
+    divider; AST's clock models are bypassed in this benchmark configuration). They
+    are never made receivers.
 
 ## Phases
 
@@ -899,16 +943,17 @@ cancellation and absorption. Compare with Verilator 1 thread and N threads.
 **4. Distributed.** TCP or MPI transport, frames batched to the lookahead and
 compressed, transaction-level boundaries, conservative between machines and
 optimistic within, topology-aware mapping.
-*Status:* done except lookahead batching.
+*Status:* done on one machine.
 - *Done:* TCP transport across processes (`HDLPDES_PROCS`; loopback, exact on mdsoc and
   Earl Grey), changed-only encoding, transaction-level die links (cycle-identical to
   pin level), topology-aware mapping (`procmap`). Optimism never sends speculative
   values, so "conservative between, optimistic within" holds by construction.
-- *Open:* frames batched to the lookahead. It needs multi-cycle lookahead from link
-  pipelines: either sender-side, by publishing the pipeline stages' future values
-  ahead, or receiver-side, by moving a pure register chain into the runtime as a
-  delay. Without it, per-cycle round trips make loopback TCP 3.6× (Earl Grey) to
-  ~100× (mdsoc) slower than threads.
+- *Frames batched to the lookahead:* declared sender-side lookahead (link pipeline
+  stages) publishes messages up to L−1 cycles early. Over TCP, frames per process drop
+  12× and wall time 8.4× with L = 16.
+- *Compression:* runs of unchanged messages are one word (12–20× fewer bytes).
+- *Open:* deriving lookahead declarations automatically from pure register chains;
+  a real second machine.
 
 **5. Inside Verilator.** Only if phases 3–4 show a win: an alternative multithreading
 mode emitting partitioned models plus this runtime, aimed at upstream.

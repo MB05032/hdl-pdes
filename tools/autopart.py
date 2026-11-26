@@ -69,15 +69,18 @@ class Model:
         self.W = {u: Wall.get(u, 0.0) for u in units}
         cache = os.path.join("build", "gsplit", design, "cdcmap.json")
         cj = json.load(open(cache)) if os.path.exists(cache) else {}
-        if cj.get("units") == sorted(units) and "levels" in cj:
-            rec, levels = cj["rec"], cj["levels"]
+        if cj.get("units") == sorted(units) and "levels" in cj and "clksrc" in cj:
+            rec, levels, clksrc = cj["rec"], cj["levels"], cj["clksrc"]
         else:
             g = cdcmap.UnitGraph(design, sorted(units))
             rec = [[it, q, L, src] for it, q, L, src in g.receivers()]
             levels = g.clock_levels()
+            clksrc = sorted(g.clock_sources())
             os.makedirs(os.path.dirname(cache), exist_ok=True)
-            open(cache, "w").write(json.dumps({"units": sorted(units), "rec": rec, "levels": levels}))
+            open(cache, "w").write(json.dumps({"units": sorted(units), "rec": rec, "levels": levels,
+                                               "clksrc": clksrc}))
         self.rec = rec
+        self.clksrc = set(clksrc)
         # share of a unit's work on derived clocks (evaluated after the edge eval)
         self.der = {}
         for u in units:
@@ -309,9 +312,11 @@ def rule_groups(m, cap=0.52, act_thr=0.02):
         it, src = pending.pop(0)
         if it in receivers:
             continue
-        if cost((it, src)) > cap:
+        if cost((it, src)) > cap and it not in m.clksrc:
             receivers.add(it)
         else:
+            # (a clock source joins its sources whatever the size: as a receiver its
+            # clocks would sit behind a re-eval)
             union([it] + src)
     links = sorted(((m.act.get(u, {}).get(pn, 0.0 if m.act else ACT0), u, v) for u, v, pn in m.links
                     if u not in receivers and v not in receivers), reverse=True)

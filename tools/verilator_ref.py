@@ -60,7 +60,7 @@ def sources(design):
     if design.startswith("clksoc"):
         return [f"{RTL}/{design}.v", f"{RTL}/clk_lib.v", f"{RTL}/mdsoc_lib.v", f"{RTL}/picorv32_rand.v", PICO]
     if design.startswith("mdsoc_"):
-        txn = [f"{RTL}/d2d_txn.v"] if design.endswith("_txn") else []
+        txn = [f"{RTL}/d2d_txn.v"] if design.endswith(("_txn", "_lk")) else []
         return [f"{RTL}/{design}.v", f"{RTL}/mdsoc_lib.v"] + txn + [f"{RTL}/picorv32_rand.v", PICO]
     return SOURCES.get(design, [f"{RTL}/{design}.v"])
 
@@ -91,6 +91,17 @@ def ports(design):
     transaction-level variant (<base>_txn, same top ports) uses its base design's."""
     if design.endswith("_txn") and not has_netlist(design) and has_netlist(design[:-4]):
         design = design[:-4]
+    if design.endswith("_lk") and not has_netlist(design) and has_netlist(design[:-3]):
+        # the base design's inputs and domains, plus the extra (pipeline state) outputs
+        ins, outs, clocks, reset = ports(design[:-3])
+        import re
+        src = open(sources(design)[0]).read()
+        hdr = re.search(r"module\s+" + design + r"\s*\((.*?)\);", src, re.S).group(1)
+        have = {o[0] for o in outs}
+        for msb, lsb, nm in re.findall(r"output\s+(?:wire\s+)?(?:\[(\d+):(\d+)\]\s*)?(\w+)", hdr):
+            if nm not in have:
+                outs.append([nm, int(msb) - int(lsb) + 1 if msb else 1])
+        return ins, outs, clocks, reset
     if not has_netlist(design):
         return _header_ports(design)
     path = netlist(design)
