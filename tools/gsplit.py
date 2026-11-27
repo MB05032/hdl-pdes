@@ -57,6 +57,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verilator_ref as vr  # noqa: E402
+import icogate  # noqa: E402
 
 ROOT = vr.ROOT
 BUILD = os.path.join(ROOT, "build", "gsplit")
@@ -3758,7 +3759,8 @@ class Split:
                    "-CFLAGS", CFLAGS] + (["--threads", str(VTHREADS)] if VTHREADS > 1 else []) + \
                 [f"+define+{x}" for x in vr.defines(self.design)] + srcs
             lib, stamp = os.path.join(md, f"V{mn}__ALL.a"), os.path.join(md, "cmd.txt")
-            key = " ".join(cmd) + "\n" + open(vf).read()
+            icog = os.environ.get("HDLPDES_ICOGATE", "0") != "0"
+            key = " ".join(cmd) + (" +icogate" if icog else "") + "\n" + open(vf).read()
             if os.path.exists(lib) and fresh(lib, srcs[1:]) and os.path.exists(stamp) and open(stamp).read() == key:
                 objs.append((md, lib))           # unchanged partition: keep its build
                 continue
@@ -3773,6 +3775,8 @@ class Split:
                 r = subprocess.run(cmd[:i] + ["-fno-gate"] + cmd[i:], capture_output=True, text=True)
             if r.returncode:
                 sys.exit(f"command failed: {' '.join(cmd)[:300]}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
+            if icog:                             # change-gated ico region (tools/icogate.py)
+                log(f"{mn}: " + icogate.transform(md))
             sh(["make", "-s", "-C", md, "-f", f"V{mn}.mk", "-j", "4", f"V{mn}__ALL.a"])
             open(stamp, "w").write(key)
             objs.append((md, lib))

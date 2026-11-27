@@ -798,6 +798,40 @@ results compared at the transaction level.
       (to be confirmed by xcheck on all workloads and the regression list). Estimated
       gain: p0 drops from ~490k to ~300k TSC per cycle. That would remove idle's
       bottleneck and most of the 1-core overhead.
+  - *Change-gated ico* (2026-11-27): `tools/icogate.py`, enabled by `HDLPDES_ICOGATE=1`
+    (opt-in until the Rocket and regression lists have run with it).
+    - Per-function gating fails: Verilator merges p0's ico into a few multi-megabyte
+      functions, each of which reads all 101 inputs. The gating is per statement instead.
+      Inputs are split by the size of their forward cone through the ico pass. 84 of
+      p0's 101 inputs, including the clock (3 statements: the clock-gate latch and the
+      gated-clock AND), together reach 3.3% of the code. 17 inputs (TL-UL buses,
+      resets, a second clock) reach the rest. On an eval where none of the 17 changed,
+      the first ico iteration runs only the slice for the small inputs.
+    - First version not exact: base and crypto diverged at about 85k and 67k cycles.
+      The slice missed variables written more than once per pass, such as an FSM
+      `state_d = state_q;` default followed by a conditional update, or the `dst_ack_d`
+      defaults of `prim_sync_reqack`. Only the update ran, so it started from the
+      previous pass's final value. The slice is now a fixpoint: later writers of
+      anything rewritten, and earlier writers of multiply-written values a slice
+      statement reads, are added too (+20 statements in p0, +6 in p2).
+    - Exact on all five workloads over 250k cycles. Exclusive lease, 400k cycles,
+      median of 3; gated against ungated (same code, `ot_eg_cry3c_ng`) and Verilator 4T:
+
+      | workload | gated vs ungated | ungated vs Verilator 4T | gated vs Verilator 4T |
+      |---|---|---|---|
+      | crypto | 1.011 | 1.017 | 1.028 |
+      | periph | 1.019 | 0.987 | 1.006 |
+      | cpu | 1.025 | 1.005 | 1.030 |
+      | idle | 1.121 | 0.971 | **1.088** |
+      | base | 1.026 | 0.995 | 1.021 |
+
+    - TSC per cycle: p0 drops 494k → 333k (base) and 469k → 310k (idle), p1 drops
+      440k → 378k, and p2 barely moves (633k → 610k). p2 (CPU, crossbar, rest) is now
+      the bottleneck on every workload, with p0 at about half of it. *Next:* rebalance
+      with the gated costs, moving work from p2 to p0. The cost model has to price an
+      instance's ico logic by how often its big inputs change, not per eval.
+    - Partition generation is not fully deterministic. Two builds from the same seed
+      gave p2 netlists that differ in some output port widths. Both were exact.
 * **Phases 3 and 4 completed as far as one machine allows** (2026-11-26). Every item
   below is exact against monolithic Verilator; the regression list passes with each
   feature on.
