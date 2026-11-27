@@ -741,6 +741,63 @@ results compared at the transaction level.
       analysis (phases and need sets are exact there, ~10 min per candidate seeded)
       instead of the unit-level approximation; and add an affinity rule for clock
       sources (AST, clkmgr) with their clock consumers.
+  - *Follow-up: workloads, core budget, where the overhead goes* (2026-11-26, evening).
+    - *Workloads* (`designs/ot/sw/wl/`, `tools/ot_workload.py`). The models read the ROM
+      image at startup, so a workload switch rebuilds nothing.
+      - `crypto`: AES, KMAC, HMAC, CSRNG and OTBN each iteration.
+      - `periph`: a fast UART with RX, GPIO, and reads across the peripheral crossbar.
+      - `cpu`: SRAM sorting only.
+      - `idle`: WFI with timer wakeups.
+
+      Two findings about the old benchmark. Its 100k cycles were mostly boot (the CPU starts at
+      ~50k). And `base` is UART-bound: a line takes as long as an iteration. The AST RNG
+      model is too slow to seed CSRNG/EDN from entropy within a benchmark (a 4-bit sample
+      per ~120 TL clocks), so `crypto` instantiates them with flag0 while entropy_src
+      runs in the background. All workloads are exact on cry3c and cry4r for 250k cycles.
+    - *Results* (exclusive, 400k cycles, medians of 3, vs Verilator 4T): crypto 1.04×,
+      cpu 1.04×, base 1.02×, periph 1.00× (cry4r 1.02×), idle **0.96×**. Steady state
+      after boot gives the same ratios. Verilator 4T is the best Verilator configuration
+      on every workload (1T 2.2–2.5k, 2T 3.3–3.9k, 4T 4.7–5.9k cycles/s). The ranking of
+      splits does not change with the workload: cry3c leads auto1 and cry3 by 7–10% on
+      all five. So the structural rules carry over between workloads. How close the best
+      split gets to Verilator does not.
+    - *Idle loses because of the per-eval fixed cost.* When the CPU sleeps, the rest
+      partition shrinks by 21% (581k → 457k TSC per cycle), about as much as Verilator does.
+      The crypto partitions barely shrink (514k → 492k, 442k → 407k), and p0 (OTBN with
+      the receivers) becomes the bottleneck.
+    - *Core budget* (cry3c built single-threaded for 1–3 cores, pinned with taskset):
+
+      | cores | 1 | 2 | 3 | 4 |
+      |---|---|---|---|---|
+      | base: cry3c vs Verilator NT | 0.80 | 0.70 | 0.91 | 1.01 |
+      | idle | 0.79 | 0.70 | 0.95 | 0.95 |
+
+      From 1 to 3 cores the split speeds up 2.17× (72% parallel efficiency); Verilator
+      speeds up 2.18× from 1 to 4. So the split wins on parallel efficiency and loses on
+      a ~25% serial overhead. With 2 cores, 3 partitions don't balance.
+      `HDLPDES_VTHREADS` is fixed at build time: running a binary with more threads than
+      cores (Verilator's workers and our steppers both busy-wait) is 10–20× slower.
+    - *Where the serial overhead goes* (1 core, base, TSC per cycle). Partitions: edge evals 1,243k,
+      extra evals 251k, falling-edge evals 213k; 98% of the time is in evals. Monolithic
+      1T: rising eval 1,295k, falling and input evals 82k. perf shows the whole
+      overhead is Verilator's input-combinational region (`ico`): 23% of single-core
+      time (p0 15%, p1 5%, p2 2.4%). In p0 it is 55% of the partition's time (~267k TSC
+      per cycle), more than its sequential logic. Verilator 5.032 sets
+      `__VicoFirstIteration` on every `eval()` and runs every ico function under that
+      bit, so all logic fed by boundary inputs reruns on each of p0's 2.5 evals per cycle.
+      Its data inputs change in only ~22% of those evals (channel change counts). The
+      falling-edge skip from Rocket (below, 2026-11-22) does not apply on Earl Grey. It
+      needs no latches, no derived clocks from other partitions and no negedge logic,
+      and every Earl Grey partition holds clock-gate latches.
+    - *Next: change-gated ico.* Post-process each partition's generated C++. Per ico
+      function, extract the top-level inputs it reads and the variables it writes. Then
+      run a function only if one of its inputs changed since the last eval, or an
+      earlier function that ran wrote something it reads, or its own internal trigger
+      fired. Logic that also depends on internal state already has copies in the
+      act/nba regions, so skipping ico when its inputs are unchanged should be exact
+      (to be confirmed by xcheck on all workloads and the regression list). Estimated
+      gain: p0 drops from ~490k to ~300k TSC per cycle. That would remove idle's
+      bottleneck and most of the 1-core overhead.
 * **Phases 3 and 4 completed as far as one machine allows** (2026-11-26). Every item
   below is exact against monolithic Verilator; the regression list passes with each
   feature on.
