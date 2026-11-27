@@ -3759,7 +3759,7 @@ class Split:
                    "-CFLAGS", CFLAGS] + (["--threads", str(VTHREADS)] if VTHREADS > 1 else []) + \
                 [f"+define+{x}" for x in vr.defines(self.design)] + srcs
             lib, stamp = os.path.join(md, f"V{mn}__ALL.a"), os.path.join(md, "cmd.txt")
-            icog = os.environ.get("HDLPDES_ICOGATE", "0") != "0"
+            icog = os.environ.get("HDLPDES_ICOGATE", "1") != "0"   # HDLPDES_ICOGATE=0 disables
             key = " ".join(cmd) + (" +icogate" if icog else "") + "\n" + open(vf).read()
             if os.path.exists(lib) and fresh(lib, srcs[1:]) and os.path.exists(stamp) and open(stamp).read() == key:
                 objs.append((md, lib))           # unchanged partition: keep its build

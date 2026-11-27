@@ -798,8 +798,8 @@ results compared at the transaction level.
       (to be confirmed by xcheck on all workloads and the regression list). Estimated
       gain: p0 drops from ~490k to ~300k TSC per cycle. That would remove idle's
       bottleneck and most of the 1-core overhead.
-  - *Change-gated ico* (2026-11-27): `tools/icogate.py`, enabled by `HDLPDES_ICOGATE=1`
-    (opt-in until the Rocket and regression lists have run with it).
+  - *Change-gated ico* (2026-11-27): `tools/icogate.py` (default on since 2026-11-27; `HDLPDES_ICOGATE=0` disables)
+    It was opt-in until Rocket and the regression list passed with it (below).
     - Per-function gating fails: Verilator merges p0's ico into a few multi-megabyte
       functions, each of which reads all 101 inputs. The gating is per statement instead.
       Inputs are split by the size of their forward cone through the ico pass. 84 of
@@ -832,6 +832,30 @@ results compared at the transaction level.
       instance's ico logic by how often its big inputs change, not per eval.
     - Partition generation is not fully deterministic. Two builds from the same seed
       gave p2 netlists that differ in some output port widths. Both were exact.
+    - *Rebalanced with the gated costs:* `ot_eg_cry3e0` moves entropy_src and EDN0 from
+      the rest partition to OTBN's, and `ot_eg_cry3e1` moves them to KMAC's. Both are
+      exact on all five workloads for 150k cycles. Same session, 400k cycles, median of 3,
+      against Verilator 4T:
+
+      | workload | cry3c gated | cry3e0 | cry3e1 |
+      |---|---|---|---|
+      | crypto | 1.054× | **1.092×** | 1.032× |
+      | periph | 1.045× | **1.066×** | 1.009× |
+      | cpu | 1.051× | **1.099×** | 1.029× |
+      | idle | 1.092× | **1.095×** | 0.952× |
+      | base | 1.046× | **1.092×** | 1.029× |
+
+      On base (TSC per cycle), moving the two units adds about 140k to p0 (326k → 466k)
+      but takes only about 45k off p2 (542k → 496k). Moved away from the AST whose RNG it
+      samples in the same step, entropy_src costs extra evals. p2 still sets the pace and
+      p1 (~373k) has the slack. What is left in p2 (CPU, crossbars, peripherals on
+      clocks derived in p2) is harder to cut.
+    - *Regression list and Rocket with gating:* all exact at 1 and 4 threads (rocket_s4
+      s4_008 30k cycles; mdsoc_4x2 hier with uneven clocks, metis, and lk link4; picorv32_mc4
+      hier and metis; systolic16 band and metis). Every partition model was transformed.
+      rocket_s4 s4_008 at 4 threads, exclusive, 7 reps: 129.3k cycles/s gated against
+      122.4k ungated (+5.6%). That is 1.61× Verilator 4T (80.3k), against 1.52× ungated
+      in the same session. Gating is now the default.
 * **Phases 3 and 4 completed as far as one machine allows** (2026-11-26). Every item
   below is exact against monolithic Verilator; the regression list passes with each
   feature on.
