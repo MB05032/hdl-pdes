@@ -2,291 +2,384 @@
 
 # HDL PDES
 
-**hdlpdes** is a prototype open-source HDL simulator, at gate level and at RTL
-(word level), that partitions a design into logical processes and runs them in
-parallel with **optimistic (Time Warp) synchronization**: speculative execution, rollback through incremental
-state saving, aggressive or lazy cancellation, GVT, fossil collection, and bounded
-optimism. The design follows the WARPED/WARPED2 kernels from Philip Wilsey's group
-at the University of Cincinnati. It ships with partitioning algorithms, detailed
-performance instrumentation, and a benchmark and report pipeline for measuring how
-well parallelization works across real designs.
+**hdlpdes** is a research simulator that runs a hardware design as parallel discrete-event simulation
+(PDES). Its current form uses **Verilator as the code generator and hdlpdes as the runtime**:
 
-* **Front end:** Verilog → Yosys → flat gate netlist, or flat word-level RTL netlist
-  (yosys coarse-grain cells: arithmetic, muxes, comparators, registers, memories);
-  or ISCAS'89 `.bench`.
-* **Kernels:** a lean sequential reference and a multi-threaded (shared-memory) Time
-  Warp kernel, both templates over a gate-level (3-valued) or word-level (64-bit,
-  2-state) model. RTL can run event-driven (delta cycles) or **levelized** (zero-delay
-  cells in level order within each LP; only flops and LP boundaries take a delta).
-* **RTL-specific Time Warp:** straggler absorption at register inputs, local
-  per-LP optimism windows, flop-aware partitioning.
-* **Partitioners:** round-robin, random, DFS-chunk, fan-in cone, and multilevel
-  min-cut (METIS-style), optionally weighted by profiled switching activity.
-* **Verified:** every parallel run must reproduce the sequential kernel's
-  64-bit commit signature exactly. The gate-level kernel is cross-checked cycle by
-  cycle against Icarus Verilog; the RTL kernel against the gate-level netlist of the
-  same Verilog and against Verilator.
+1. Partition a design at module instances.
+2. Emit each partition as its own Verilog module and compile it with Verilator.
+3. Run the compiled partitions under a **conservative Chandy–Misra–Bryant runtime**, with lookahead
+   taken from the clocking of every boundary signal.
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the plan beyond this prototype, and
-[docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL
-simulation, and [docs/NETLIST_FORMAT.md](docs/NETLIST_FORMAT.md) for the netlist
-format.
+Every run is checked cycle by cycle against monolithic Verilator, and the results below come only
+from runs that matched.
+
+The goal was a measured win over the **best** Verilator configuration (1 thread or N threads) on a
+recognizable design. That goal has been met on real SoCs, though the margins are narrow on the hardest one:
+
+| design | hdlpdes split (4 cores) | best Verilator | split vs best Verilator |
+|---|---|---|---|
+| Rocket Chip, 4 tiles (`rocket_s4`) | 129.3k cycles/s | 80.3k (4 threads) | **1.61×** |
+| Rocket Chip, 8 tiles (`rocket_s8`)¹ | 62.3k cycles/s | 47.1k (4 threads) | **1.32×** |
+| OpenTitan Earl Grey, 5 workloads (`ot_eg`) | 5.1k–6.4k cycles/s | 4.6k–5.8k (4 threads) | **1.07–1.10×** |
+| `clksoc_c8`: 4 dies on gated, divided, DFS and muxed clocks | 134k cycles/s | 104k (2 threads) | **1.29×** |
+| `mdsoc_4x2`: 4 dies × 2 picorv32, equal clocks | 5.0× Verilator 1T | 1.14× Verilator 1T | **4.4×** |
+| `systolic16`: 16×16 MAC array, row bands | 3.6× Verilator 1T | 1.68× Verilator 1T | **2.1×** |
+
+¹ Measured before change-gated ico (below), which added 5.6% on `rocket_s4`.
+
+All measurements ran on a 4-core Intel i5-3450 (Ivy Bridge, no SMT, 1 MiB L2 total, 6 MiB L3) with
+16 GB of RAM, under an exclusive CPU lease, using Verilator 5.032. Ratios are medians of 3–7 runs,
+with Verilator measured in the same session, because Verilator's own rate drifts by about 4% between
+sessions.
+
+## Contents
+
+- [What the numbers mean](#what-the-numbers-mean)
+- [How it works](#how-it-works)
+- [Cross-partition messaging](#cross-partition-messaging)
+- [Detailed results](#detailed-results)
+- [Quick start](#quick-start)
+- [Runtime options](#runtime-options)
+- [The interpreted Time Warp prototype](#the-interpreted-time-warp-prototype)
+- [Designs](#designs)
+- [Repository layout](#repository-layout)
+
+## What the numbers mean
+
+- **Rocket** is where the approach clearly wins. A 4-tile Rocket SoC split at tile boundaries runs
+  1.61× faster than Verilator's own 4-thread mode. Partitions communicate through TileLink
+  buffers, and combinational ready/valid paths through the crossbar re-evaluate only when a value
+  actually changes.
+- **Earl Grey** is the hard case. It is a real multi-clock SoC: clkmgr makes six clocks with root and
+  per-block gates, and Verilator's own threads scale 2.2× on it. The best split
+  (`designs/specs/ot_eg_cry3e0.json`) has three partitions on 1 + 1 + 2 Verilator threads. It beats
+  Verilator 4T on all five workloads by 7–10%. It took several steps to get there:
+  - per-bit boundary analysis;
+  - derived-clock phases;
+  - need sets;
+  - change-gated ico.
+- **The synthetic multi-die designs** show the upper end. When dies are decoupled, per-partition
+  compilation alone gives about 1.45×, because one die's code is shared by all dies. Parallel scaling
+  adds the rest.
+- **Where the approach does not win:**
+  - dense lockstep dataflow cut badly (systolic16 with METIS: 0.7×);
+  - partitions compiled from re-synthesized netlists instead of source RTL (0.04–0.24×);
+  - multi-process TCP runs on one machine without lookahead (more than 100× slower than threads);
+  - optimism on compute-bound splits (neutral to slightly slower).
+
+  All the work so far ran on a 4-core machine, so scaling beyond 4 cores is untested.
+
+## How it works
+
+```
+partition spec ──► gsplit analysis ──► one Verilog module ──► Verilator ──► icogate ──► generated ──► xcheck vs
+(instances → p)    (support, phases,    per partition          C++ model     rewrite      runtime.cpp     monolithic
+                    loopbacks, need                                                       + models        Verilator
+                    sets, channels)
+```
+
+- **Partitions are module instances** (`inst:` specs, `tools/ipart.py`, `tools/autopart.py`). The
+  coarsest instances that lie in one partition are compiled from the original Verilog. Only the glue
+  above them is flattened, and combinational glue moves to the partitions of the registers it feeds,
+  replicated when it feeds several.
+- **Boundary analysis** (`tools/gsplit.py`). Each output bit's support is traced per bit through the
+  instance hierarchy. This covers the clocks of the flops in its fan-in, combinational paths through
+  other partitions, primary inputs and reset class. The result gives each boundary bit a **phase**
+  `(level, depth)`:
+  - `level` is the derived-clock level of its driving flops;
+  - `depth` is the number of combinational hops through other partitions in the same time step.
+- **Derived clocks** (dividers, latch-based gates, run-time DFS dividers, clock muxes) may cross
+  partitions. Three transformations keep each Verilator model from mixing levels in one `eval()`:
+  - *Loopback:* a clock a partition derives for its own logic is cut and fed back through a channel
+    to that same partition.
+  - *Expansion:* a clock manager that clocks its own registers with its divided clocks is expanded.
+  - *Duplication:* a flop-free clock mux is copied into the partitions that use it.
+- **Change-gated ico** (`tools/icogate.py`). Verilator 5.032 reruns a model's whole
+  input-combinational region on every `eval()`. The gate post-processes the generated C++ and slices
+  the ico code per statement. Inputs whose forward cone is at most 1% of the region are "small". When
+  no "big" input changed since the last eval, the first ico iteration runs only the small inputs'
+  slice. The slice is a forward/backward fixpoint, so multiply-written values such as FSM defaults
+  stay exact. On Earl Grey's OTBN partition this cut 494k to 333k TSC per cycle; on Rocket it added
+  5.6%.
+- **Exactness check.** `gsplit.py xcheck` compares every primary output of every cycle with
+  monolithic Verilator. Every feature on this list is on by default only after Rocket, Earl Grey and
+  the regression list matched.
+
+## Cross-partition messaging
+
+This section describes the best Earl Grey split, `ot_eg_cry3e0`, as a concrete example.
+
+**Channels.**
+- Boundary bits are grouped into channels keyed by (sender, receiver, phase): 20 channels and
+  15,434 bits for cry3e0.
+- Clock-carrying ports get channels of their own.
+- A cut is rejected only when dependencies form a cycle within one phase.
+
+**Transport.**
+- Within a process, each channel is a lock-free single-producer, single-consumer ring of 1024
+  slots, with the producer and consumer counters on separate cache lines.
+- A slot is `{c, h, changed, words[nw]}`:
+  - `c` is the time the values took effect;
+  - `h` is the **horizon**, the sender's promise that nothing changes before it;
+  - `changed` is a flag;
+  - `words` holds the packed boundary bits.
+- **Sending:** the sender packs its ports, `memcmp`s them against the last message to set `changed`,
+  and release-stores the producer index. Unchanged messages are still sent, because they carry the
+  horizon (CMB's null messages).
+- **Receiving:** the receiver skips unchanged slots and writes an input only when its value differs.
+  It marks the partition pending only if something changed, so an eval whose only purpose is to
+  absorb inputs is skipped when there is nothing to absorb.
+
+**Lookahead.**
+- Time is counted in half clock periods `r`. A sender's rising-edge message has `h = t + 2r`.
+- A receiver's falling edge at `t + r` waits for and applies its senders' rising-edge-`t` messages.
+  Its next rising edge at `t + 2r` needs no wait, and its flops sample what Verilator's would.
+- So the effective lookahead is half a cycle, with two synchronization points per cycle and no
+  global barrier.
+
+**Phases.**
+- After the edge eval, a partition walks the step's phases in order. At each phase it waits only
+  for its **need set**: the input channels that the logic evaluated in that phase can sample.
+- It then applies those channels' current messages, re-evaluates if anything changed, and publishes
+  that phase's outputs.
+- This resolves combinational paths between partitions and same-step derived-clock sampling
+  exactly, without rollback.
+
+**Scheduling.**
+- Runtime threads own fixed partitions and step them round-robin. A step returns when an input
+  horizon blocks it, and an idle thread spins with `_mm_pause`.
+- Busy-waiting needs a dedicated core per thread, so oversubscribing costs 10–20×.
+
+**Traffic.** On the base workload, cry3e0 sends 20 messages per cycle, and about 10% of them change any value. The widest channels (2,769 and
+2,200 bits) changed 14 and 12 times in 100k cycles. Transport costs little next to evals of
+300–500k TSC per partition per cycle. The cycle rate is set by the critical chain: the sender's
+rising eval, its publish, the receiver's falling eval and the phase re-evals. In cry3e0 that chain
+runs through the 2-thread partition p2 (CPU, crossbars, peripherals).
+
+**Also built.** These features were also built but are not used by cry3e0:
+- multi-process mode over TCP, with frames batched to a declared lookahead and runs of unchanged
+  messages run-length encoded;
+- optimistic execution, with checkpoints taken as a Verilator root `memcpy`, speculation on unchanged
+  or predicted inputs, and causal release of outputs;
+- deferred inputs.
+
+## Detailed results
+
+### OpenTitan Earl Grey
+
+Earl Grey is built at release `Earlgrey-PROD-M6` from OpenTitan's Verilator chip top
+(`tools/gen_ot.py`). The workloads are our own ROM programs (`designs/ot/sw/wl/`), swapped without
+a rebuild (`tools/ot_workload.py`). Runs were 400k cycles each, median of 3, against Verilator 4T,
+which is the best Verilator configuration on every workload (1T 2.2–2.5k, 2T 3.3–3.9k, 4T 4.6–5.9k
+cycles/s; cry3e0 runs 5.1k on `crypto` to 6.4k on `idle`):
+
+| workload | what runs | cry3c, ico ungated | cry3c, ico gated | **cry3e0, gated** |
+|---|---|---|---|---|
+| `crypto` | AES, KMAC, HMAC, CSRNG, OTBN every iteration | 1.017× | 1.054× | **1.092×** |
+| `periph` | fast UART with RX, GPIO, peripheral-crossbar reads | 0.987× | 1.045× | **1.066×** |
+| `cpu` | SRAM sorting only | 1.005× | 1.051× | **1.099×** |
+| `idle` | WFI with timer wakeups | 0.971× | 1.092× | **1.095×** |
+| `base` | boot, sort, SHA-256, timer, GPIO, UART | 0.995× | 1.046× | **1.092×** |
+
+The ungated column comes from a separate session from the two gated columns.
+
+Earl Grey took several steps to reach parity and then a win. Each row is a different split or
+runtime change:
+
+| step | vs Verilator 4T |
+|---|---|
+| 4-way clock-domain split | 0.47× |
+| crypto / rest, 2 Verilator threads each | 0.90× |
+| three-way split with Verilator threads (`cry3`) | 0.93× |
+| derived-clock samplers placed with their sources, loopbacks kept (`cry3c`) | 0.94× |
+| need sets: phases wait only on channels they actually sample | 1.00–1.05× |
+| change-gated ico | 1.05–1.09× |
+| rebalanced with gated costs (`cry3e0`) | **1.07–1.10×** |
+
+Lessons that carry over to other designs:
+- A partition's cost is (evals per cycle) × (eval cost).
+- Each extra eval pays a fixed cost for input logic.
+- The number of evals is decided by structure: same-step samplers that cross partitions,
+  derived clocks, and combinational paths that are actually active.
+- Wall time follows the critical chain of evals within a cycle, not the busiest partition.
+
+The rules in `tools/autopart.py --rules` find the right structure from the design alone. Choosing
+among good candidates still takes a build and a measurement. See
+[docs/ROADMAP.md](docs/ROADMAP.md) (Progress) for the full record.
+
+### Rocket Chip
+
+These are pre-generated multicore Rocket Chip SoCs (LiteX configurations) with a synthesizable harness
+(`tools/gen_rocket.py`). They are partitioned at module instances; the best `rocket_s4` partition is
+`designs/specs/rocket_s4_008.json`. All runs used 4 threads and every one was exact:
+
+| step (`rocket_s4`) | cycles/s | vs Verilator 4T |
+|---|---|---|
+| Verilator 1T / 4T | 39k / 80k | |
+| first instance-level split | 83.7k | 1.04× |
+| change-driven combinational phases | 109.1k | 1.38× |
+| skipped no-op falling edges, unchanged-message flag | 125.4k | 1.57× |
+| change-gated ico | **129.3k** | **1.61×** |
+
+Two findings matter for partitioning in general:
+- Static cost estimates are badly wrong on real designs. The uncore is about 38% of the design by
+  cells and about 52% by profile, and it measures about 2× its profile once partitioned.
+- Costs are not additive across partition-mates.
+
+A measured local search found no gains beyond the ±4–5% measurement noise.
+
+### Synthetic multi-die and multi-clock designs
+
+Runs used 4 threads, and speedups are over single-threaded monolithic Verilator
+(`tools/gsplit_suite.sh`):
+
+| design | partition | split | Verilator best |
+|---|---|---|---|
+| `mdsoc_4x2` | METIS / die boundary | 5.0× / 4.1× | 1.14× |
+| `mdsoc_4x2`, die clocks 4:5:6:7 | die boundary | 2.4× | 0.60× |
+| `mdsoc_4u` (dies of 1, 1, 2, 4 cores) | refined hierarchy / dies only | 3.3× / 2.2× | 1.12× |
+| `picorv32_mc4` | METIS / core per partition | 3.2× / 2.7× | 0.74× |
+| `systolic16` | row bands / METIS | 3.6× / 0.7× | 1.68× |
+
+On these designs, balance beats cut size, and on dense dataflow the choice of cut decides
+everything. A hand-built die-link split (`tools/split_run.py`) with link-latency windows reaches
+5.7×. Over 4 TCP processes, lookahead batching plus run-length encoding take the LAT-16 link run
+from 34.5 s to 2.0 s.
 
 ## Quick start
 
-```sh
-# prerequisites (Debian/Ubuntu): g++ >= 11, make, python3; yosys + iverilog to (re)build
-# designs; verilator for the RTL reference
-sudo apt-get install -y g++ make python3 yosys iverilog verilator
+Prerequisites (Debian/Ubuntu): g++ ≥ 11, make, python3, Verilator 5.032 (icogate pattern-matches
+this version's generated code), yosys, iverilog. Earl Grey also needs `riscv64-unknown-elf-gcc`;
+`tools/gen_ot.py` fetches OpenTitan, fusesoc (in a venv) and sv2v.
 
-make                 # builds build/hdlpdes
-make designs         # designs/netlists/<d>.net (gate level) and <d>_rtl.net (RTL)
-make test            # correctness sweep: Time Warp vs sequential, gate level and RTL
+```sh
+sudo apt-get install -y g++ make python3 yosys iverilog verilator
+make && make designs && make test       # interpreted kernels and their correctness sweep
 ```
 
+**Run a split and check it against Verilator:**
+
 ```sh
-# design statistics
-build/hdlpdes info designs/netlists/s38417.net
-
-# sequential baseline
-build/hdlpdes sim designs/netlists/mac4.net --cycles 3000
-
-# Time Warp on 4 threads, check against sequential
-build/hdlpdes sim designs/netlists/mac4.net --cycles 3000 --kernel tw --threads 4 --verify
-
-# try other policies
-build/hdlpdes sim designs/netlists/s38417.net --kernel tw --threads 4 --lps 8 \
-    --partition multilevel --weights activity --cancel lazy --window-cycles 2 \
-    --gvt-mode async --json run.json
-
-# partition quality only
-build/hdlpdes partition designs/netlists/s38417.net --lps 4 --partition cone
-
-# cross-check the sequential kernel against Icarus Verilog
-python3 tools/xcheck_iverilog.py designs/netlists/picorv32_rand.net 300
-
-# RTL: levelized Time Warp on a 4-core picorv32 SoC, lazy cancellation
-build/hdlpdes sim designs/netlists/picorv32_mc4_rtl.net --cycles 20000 --kernel tw \
-    --threads 4 --cancel lazy --window-cycles 16 --verify
-
-# multi-clock: a 2-die SoC with die clocks at 2:3 and a fast link clock
-build/hdlpdes sim designs/netlists/mdsoc_2x2_rtl.net --cycles 5000 --kernel tw --threads 2 \
-    --clock-ratio clk=2,clk_d1=3,clk_link=1 --cancel lazy --verify
-
-# partition analysis (roadmap phase 1)
-build/hdlpdes graph designs/netlists/mdsoc_2x2_rtl.net --out g.json --clock-ratio clk=2,clk_d1=3
-python3 tools/partan.py g.json --k 2 --netlist designs/netlists/mdsoc_2x2_rtl.net \
-    --clock-ratio clk=2,clk_d1=3 --simulate 20000
-
-# RTL cross-checks: against the gate-level netlist, and against Verilator
-python3 tools/xcheck_rtl.py designs/netlists/systolic8_rtl.net designs/netlists/systolic8.net 1000
-python3 tools/verilator_ref.py xcheck picorv32_mc4 2000
-python3 tools/verilator_ref.py bench picorv32_mc4 --threads 1,4
-
-# compiled partitions (roadmap phase 2): one Verilator model per die, conservative
-# runtime with lookahead = die-to-die link latency; checked against monolithic Verilator
-python3 tools/split_run.py xcheck mdsoc_4x2 2000 --threads 0,4
-python3 tools/split_run.py bench mdsoc_4x2 --threads 0,2,4
-python3 tools/test.py --split                         # adds the split cross-checks
-
-# any partition: one Verilator model per partition, generic conservative runtime
-python3 tools/gsplit.py info   mdsoc_2x2 partan:hier:4     # partitions, channels, lookahead
+python3 tools/gsplit.py info   mdsoc_2x2 partan:hier:4          # partitions, channels, phases
 python3 tools/gsplit.py xcheck mdsoc_2x2 partan:hier:4 2000 --threads 1,4
 python3 tools/gsplit.py bench  systolic16 'partan:band:row\[(\d+)\]:4' --threads 1,2,4
-tools/gsplit_suite.sh && python3 tools/gsplit_report.py results/split/gsplit.jsonl
+python3 tools/test.py --split                                   # regression list
 ```
 
-## Benchmarking
+**Rocket Chip:**
 
 ```sh
-python3 tools/bench.py --out results/myrun            # all suites, default designs
-python3 tools/bench.py --suite scaling,partition --designs s38417,mac4 --reps 5
-python3 tools/bench.py --designs rtl --verilator --out results/rtl   # RTL designs + Verilator
-python3 tools/report.py results/myrun                 # → results/myrun/report.html
-```
-
-`bench.py` calibrates the cycle count per design (so the sequential run takes
-about `--target-sec`), runs each configuration `--reps` times, and records the
-median. It also rejects any run whose commit signature differs from the
-sequential baseline. Suites:
-
-| suite | sweeps |
-|---|---|
-| `scaling` | worker threads 1..N (LPs = threads) |
-| `partition` | all partitioners, plus activity-weighted multilevel |
-| `cancel` | aggressive vs. lazy cancellation |
-| `window` | optimism window: 1, 2, 4, 8, 16 cycles, unbounded |
-| `lps` | over-decomposition: N, 2N, 4N LPs on N threads |
-| `gvt` | GVT period × {stop-the-world, asynchronous} |
-| `sched` | RTL: levelized vs event-driven (delta-cycle) scheduling |
-| `rtlopt` | RTL: straggler absorption, local optimism window, flop-aware partitioning |
-
-The HTML report shows speedup and event-efficiency curves, heat tables per suite,
-per-thread time breakdowns (execution / rollback / receive / GVT / idle),
-committed vs. rolled-back events per LP, GVT progress over wall time, and a table
-of every run.
-
-## Results so far: gate level (4-core machine)
-
-From `results/baseline` (7 designs, 189 parallel runs, all bit-identical to sequential;
-speedup is relative to the sequential kernel, median of 3):
-
-* **Best speedups on 4 threads:** crc_bank 2.47×, mac4 2.19×, s35932 1.71×,
-  s38417 1.55×, s38584 1.54×, fir16 1.33×, picorv32_rand 1.22×.
-* **Partitioning dominates everything else.** Round-robin and random partitions
-  are 2–5× *slower* than sequential, because over 100% of committed events become
-  messages. DFS, cone and multilevel cut traffic to ~1–15%. Weighting the
-  multilevel partitioner by profiled activity is the best choice on 4 of 7
-  designs.
-* **Lazy cancellation** helps on every design with real rollback traffic, by up
-  to +36% (fir16).
-* **Async GVT** beats stop-the-world GVT on every design by 5–35%, but needs
-  **adaptive optimism control**: without it, pathological partitions thrash
-  (efficiency below 2%).
-* **Over-decomposition** (more LPs than threads) hurts at this granularity.
-  The fixed window size barely matters once the partitioning is good.
-* **The ceiling** is single-LP Time Warp overhead: about 1.5× the sequential
-  kernel's cost (incremental state saving, GVT, queues). Gate-level events are
-  only ~30 ns of work. That makes coarser-grained (RTL / word-level) LPs the
-  natural next step.
-
-## Results so far: RTL (4-core machine)
-
-From `results/rtl` (7 RTL designs + 5 gate-level counterparts, 265 parallel runs, all
-verified; RTL speedups are relative to the levelized sequential kernel):
-
-* **Best 4-thread speedups at RTL:** crc_bank 2.90×, picorv32_mc4 2.18×, mac4 1.54×,
-  picorv32_rand 1.24×, systolic16 1.23×, systolic8 0.99×, fir16 0.68×. The same designs
-  at gate level reach 1.6–2.9× (mac4 2.83×, systolic8 2.72×, picorv32_mc4 2.41×):
-  gate-level netlists carry ~10–100× more events per cycle, so there is more work to
-  hide synchronization behind.
-* **Levelized scheduling is essential.** Delta-cycle (unit-delay) RTL Time Warp is
-  1.2–4.4× slower than levelized on the same partition, because an LP otherwise runs
-  ~10 tiny timesteps per clock phase.
-* **Lazy cancellation matters much more at RTL** (picorv32_rand 0.48× → 1.22×,
-  systolic8 0.60× → 0.94×): a rolled-back RTL phase usually regenerates identical
-  boundary values.
-* **Window:** small fixed windows are GVT-bound at RTL (each LP covers many cycles per
-  GVT round); unbounded/large windows are best (mac4 0.86× at 16 cycles → 1.54×
-  unbounded).
-* **Absorption, local windows and flop-aware partitioning** are design dependent:
-  flop-edge partitioning lifts picorv32_mc4 from 1.75× to 2.18× but halves
-  picorv32_rand; local windows raise efficiency but usually cost speed.
-* **Against Verilator:** single-threaded Verilator is 10–120× faster than hdlpdes's
-  interpreted sequential kernel on these designs, and Verilator's own 4-thread mode is
-  *slower* than 1 thread on all but systolic16 (1.7×). These designs are small for
-  parallel RTL simulation; absolute competitiveness needs compiled LP code.
-
-## Results so far: compiled partitions (4-core machine)
-
-From `results/split` (`tools/split_report.py`): `mdsoc_4x2` (4 dies × 2 picorv32
-cores) with link latency LAT = 2…32, one Verilator-compiled `die_half` per die under a
-conservative runtime whose window is the link latency. All runs match monolithic
-Verilator cycle by cycle. Speedups are over single-threaded monolithic Verilator.
-
-| clocks | Verilator best (1/2/4 threads, no-inline) | split, 1 thread | split, 2 threads | split, 4 threads |
-|---|---|---|---|---|
-| all equal | 1.08–1.18× | 1.44–1.48× | 2.90–3.07× | 4.46–5.73× |
-| dies 4:5:6:7, link 1 | 1.06–1.08× | 1.10–1.17× | 2.16–2.31× | 3.75–4.26× |
-
-* Splitting alone wins ~1.45× (equal clocks): every die shares one compiled model, so
-  the instruction working set is one die instead of four.
-* With uneven die clocks the fastest die bounds the run (load imbalance); Verilator's
-  multithreading collapses there (2 threads 0.6×, 4 threads 0.3×).
-* Lookahead (LAT) barely matters within one machine. 4-thread numbers on a 4-core
-  machine are noisy (±10%).
-
-## Results so far: generic compiled partitions (4-core machine)
-
-`tools/gsplit.py` turns any partition into one Verilator model per partition under a
-conservative runtime whose lookahead comes from the clocking of each boundary signal
-(see docs/ROADMAP.md). All runs match monolithic Verilator cycle by cycle. 4 threads,
-speedup over single-threaded monolithic Verilator (`results/split/gsplit.jsonl`):
-
-| design | partition | flow | split, 4 threads | Verilator best (2/4 threads) |
-|---|---|---|---|---|
-| mdsoc_4x2 | METIS / die boundary | rtl | 5.0× / 4.1× | 1.14× |
-| mdsoc_4x2, die clocks 4:5:6:7 | die boundary / clock domain | rtl | 2.4× / 1.3× | 0.60× |
-| mdsoc_4u (dies of 1,1,2,4 cores) | refined hierarchy / dies only | rtl | 3.3× / 2.2× | 1.12× |
-| mdsoc_2x2 | core per partition (cuts inside dies) | rtl | 2.2× | 0.84× |
-| picorv32_mc4 | METIS / core per partition | rtl | 3.2× / 2.7× | 0.74× |
-| systolic16 | row bands / METIS | netlist | 3.6× / 0.7× | 1.68× |
-| crc_bank | METIS | netlist | 0.20× | 0.21× |
-
-* Balance matters more than cut size (mdsoc_4u), and on dense dataflow the choice of
-  cut decides everything (systolic16: bands 3.6×, METIS 0.7×).
-* Compiling partitions from source RTL costs nothing; re-synthesized netlists cost 4×
-  on the picorv32 designs and 24× on crc_bank, which is why splitting inside modules
-  is expensive.
-
-## Results so far: real SoC, instance-level partitions (4-core machine)
-
-Pre-generated multicore Rocket Chip with a synthesizable harness (fetch with
-`designs/third_party/rocket/fetch.sh`, then `python3 tools/gen_rocket.py`), partitioned
-at module instances by `tools/ipart.py` and run by `tools/gsplit.py` (`inst:` specs).
-All runs match monolithic Verilator cycle by cycle (`results/scale/rocket.jsonl`):
-
-| design | Verilator 1T | Verilator 2T / 4T | split 2T / 4T (best partition) |
-|---|---|---|---|
-| rocket_s4 (4 tiles) | 38.5k cycles/s | 1.63× / 2.08× | 1.22× / **3.26×** |
-| rocket_s8 (8 tiles) | 18.9k cycles/s | 1.62× / 2.49× | 1.65× / **3.29×** |
-
-At 4 threads the split is 1.57× (4 tiles) and 1.32× (8 tiles) faster than Verilator's
-own multithreading, which does scale at this size (`results/scale/rocket_best.jsonl`).
-Combinational paths through the interconnect run in per-step phases that evaluate only
-when a boundary value actually changes; duplicating the interconnect logic into its
-readers instead (`--expand-comb`) costs more than it saves on Rocket. See
-docs/ROADMAP.md (Progress) for the findings: partition cost is evals per cycle × eval
-cost, and costs are not additive across partition-mates.
-
-```
-tools/costs.py rocket_s4 --cost vprof                 # instance costs (static | vprof | fb)
+designs/third_party/rocket/fetch.sh && python3 tools/gen_rocket.py
+python3 tools/gsplit.py xcheck  rocket_s4 inst:designs/specs/rocket_s4_008.json 30000 --threads 1,4
+python3 tools/gsplit.py bench   rocket_s4 inst:designs/specs/rocket_s4_008.json --threads 4
+python3 tools/gsplit.py profile rocket_s4 inst:designs/specs/rocket_s4_008.json 20000 --threads 4
+tools/costs.py rocket_s4 --cost vprof          # instance costs: static | vprof | fb
 tools/ipart.py rocket_s4 --k 4 --algo vprof+2 --out p.json
-tools/gsplit.py xcheck  rocket_s4 inst:p.json 30000 --threads 1,4
-tools/gsplit.py profile rocket_s4 inst:p.json 20000 --threads 4   # per-partition eval cost; feeds `fb`
-tools/gsplit.py bench   rocket_s4 inst:p.json --threads 1,2,4
 ```
+
+**OpenTitan Earl Grey** (the first build takes about 10 minutes and 2 GB for monolithic Verilator; the
+split analysis needs about 6.5 GB):
+
+```sh
+python3 tools/gen_ot.py                                        # fetch, boot images, plain Verilog
+python3 tools/ot_workload.py build && python3 tools/ot_workload.py use crypto
+python3 tools/verilator_ref.py bench ot_eg --threads 1,2,4
+HDLPDES_VTHREADS=1,1,2 python3 tools/gsplit.py xcheck ot_eg inst:designs/specs/ot_eg_cry3e0.json 150000 --threads 3
+HDLPDES_VTHREADS=1,1,2 python3 tools/gsplit.py bench  ot_eg inst:designs/specs/ot_eg_cry3e0.json --threads 3
+python3 tools/cdcmap.py ot_eg --spec designs/specs/ot_eg_cry3e0.json   # same-step samplers crossing the split
+```
+
+`HDLPDES_VTHREADS=1,1,2` with 3 runtime threads needs 4 free cores. Both the runtime and
+Verilator's workers busy-wait, so oversubscription is 10–20× slower.
+
+## Runtime options
+
+Most options are environment variables, read when the split is generated or when it runs.
+
+| variable | effect |
+|---|---|
+| `HDLPDES_VTHREADS=a,b,…` | Verilator threads per partition (build time) |
+| `HDLPDES_ICOGATE=0` | disable change-gated ico (on by default) |
+| `HDLPDES_PROF=1` | per-partition eval cost, evals per cycle, idle time, per-channel message and change counts |
+| `HDLPDES_PROCS=a,b,…` | map partitions to processes connected over TCP |
+| `HDLPDES_OPT=1` (`_OPT_D`, `_OPT_MAXSTATE`) | optimistic execution with checkpoint and rollback |
+| `HDLPDES_DEFER=1` | apply rising-edge-only inputs just before the next rising edge |
+| `HDLPDES_PRUNE_LOOPBACKS=1` | drop loopbacks that no same-step sampler needs (kept by default) |
+| `HDLPDES_FULL_NEED=1` | wait for every lower phase instead of need sets |
+| `HDLPDES_CKPT_TEST=N` | save, run ahead and restore every N cycles (rollback test) |
+| `HDLPDES_SEED_FROM=dir` | reuse a previous build's expansion rounds (cuts a build to about 15–40 min) |
+
+## The interpreted Time Warp prototype
+
+The project started as an interpreted simulator with an **optimistic (Time Warp)** kernel, following
+the WARPED/WARPED2 kernels from Philip Wilsey's group at the University of Cincinnati. The kernel
+provides:
+- speculative execution;
+- rollback through incremental state saving;
+- aggressive and lazy cancellation;
+- GVT and fossil collection;
+- bounded optimism.
+
+It is still built by `make` and covered by `make test`:
+
+- **Front end:** Verilog → Yosys → flat gate netlist or word-level RTL netlist, or ISCAS'89 `.bench`.
+- **Kernels:** a sequential reference and a multi-threaded Time Warp kernel. Each runs over a
+  gate-level (3-valued) or word-level (64-bit, 2-state) model, with event-driven or levelized RTL
+  scheduling.
+- **Partitioners:** round-robin, random, DFS chunks, fan-in cones, and multilevel min-cut
+  (METIS-style), optionally weighted by profiled activity.
+- **Benchmarks:** `tools/bench.py` (suites `scaling`, `partition`, `cancel`, `window`, `lps`, `gvt`,
+  `sched`, `rtlopt`) and an HTML report from `tools/report.py`.
+
+Results on 4 threads, all bit-identical to the sequential kernel:
+
+- **Gate level:** 1.22–2.47× over its own sequential kernel (crc_bank 2.47×, mac4 2.19×, ISCAS
+  s38417 1.55×). Partitioning dominates: round-robin is 2–5× *slower* than sequential.
+- **RTL:** 0.68–2.90× (crc_bank 2.90×, picorv32_mc4 2.18×). Levelized scheduling is essential, and
+  lazy cancellation matters much more than at gate level.
+- **Against Verilator:** single-threaded Verilator is 10–120× faster than the interpreted kernel.
+  That is why the project moved to compiled partitions. [docs/ROADMAP.md](docs/ROADMAP.md)
+  explains that decision.
+
+```sh
+build/hdlpdes sim designs/netlists/mac4.net --cycles 3000 --kernel tw --threads 4 --verify
+build/hdlpdes sim designs/netlists/picorv32_mc4_rtl.net --cycles 20000 --kernel tw \
+    --threads 4 --cancel lazy --window-cycles 16 --verify
+python3 tools/bench.py --out results/myrun && python3 tools/report.py results/myrun
+```
+
+See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL simulation, and
+[docs/NETLIST_FORMAT.md](docs/NETLIST_FORMAT.md) for the netlist format.
 
 ## Designs
 
-| design | origin | gates | flops | character |
-|---|---|---|---|---|
-| `s38417`, `s38584`, `s35932`, `s9234` | ISCAS'89 | 6k–24k | 0.2k–1.7k | classic parallel logic sim benchmarks |
-| `mac4` | `designs/rtl` | 7.8k | 416 | 4 independent 16×16 MAC lanes; arithmetic-heavy |
-| `fir16` | `designs/rtl` | 4.9k | 463 | 16-tap transposed FIR; long tap chain |
-| `crc_bank` | `designs/rtl` | 8.8k | 1,024 | 32 independent CRC-32 engines; embarrassingly parallel |
-| `picorv32` | YosysHQ picorv32 | 10.6k | 1.6k | RV32 CPU core (random bus; traps quickly) |
-| `picorv32_rand` | `designs/rtl` + picorv32 | 14.4k | 2.1k | RV32IM CPU executing random valid instructions; control-dominated |
-| `picorv32_mc4` | `designs/rtl` + picorv32 | 56.8k | 8.3k | four `picorv32_rand` cores in a ring (each core's loads see its predecessor's last store) |
-| `mdsoc_DxC` | `tools/gen_mdsoc.py` + picorv32 | 60k (2×2) | 9.7k (2×2) | D dies × C cores, one clock per die, die-to-die links (async FIFOs, serializer, pipelined link) on their own clock |
-| `systolic8`, `systolic16` | `designs/rtl` | 35.6k (8×8) | 2.6k (8×8) | output-stationary systolic MAC arrays; nearest-neighbour traffic every cycle (16×16: RTL only) |
-| `rocket_s4`, `rocket_s8` | Rocket Chip (LiteX config, fetched) + `tools/gen_rocket.py` | – | – | 4 / 8 Rocket tiles, TileLink system bus, broadcast coherence, AXI memory; each hart loops over a private array, a shared atomic counter and MMIO stores (no hdlpdes netlist: too large for the interpreter) |
+| design | origin | character |
+|---|---|---|
+| `ot_eg` | OpenTitan Earl Grey `Earlgrey-PROD-M6` (fetched) + `tools/gen_ot.py` | Ibex, crossbars, OTBN, KMAC, AES, HMAC, CSRNG/EDN/entropy_src, keymgr, lc/otp, ~30 peripherals; 6 clocks from clkmgr with root and block gates |
+| `rocket_s4`, `rocket_s8` | Rocket Chip LiteX configs (fetched) + `tools/gen_rocket.py` | 4 / 8 tiles, TileLink system bus, broadcast coherence, AXI memory; per-hart loops, shared atomic counter, MMIO |
+| `clksoc*` | `tools/gen_clksoc.py` + picorv32 | 4 dies on gated main, gated ÷2, DFS and muxed clocks, async links |
+| `mdsoc_DxC` | `tools/gen_mdsoc.py` + picorv32 | D dies × C cores, one clock per die, die-to-die links (async FIFOs, serializer, pipelined link); `--txn` and `--lookahead` variants |
+| `picorv32_mc4`, `picorv32_rand` | `designs/rtl` + picorv32 | four / one RV32IM cores running random valid instructions |
+| `systolic8`, `systolic16` | `designs/rtl` | output-stationary systolic MAC arrays |
+| `mac4`, `fir16`, `crc_bank` | `designs/rtl` | arithmetic lanes, FIR tap chain, 32 independent CRC engines |
+| `s9234` … `s38584` | ISCAS'89 | classic parallel logic-simulation benchmarks (interpreted kernels only) |
 
-Every Verilog design (all but ISCAS) also exists as a word-level RTL netlist,
-`designs/netlists/<d>_rtl.net`:
-
-| RTL netlist | cells | register bits | memories |
-|---|---|---|---|
-| `mac4_rtl` | 44 | 416 | – |
-| `fir16_rtl` | 59 | 488 | – |
-| `crc_bank_rtl` | 896 | 1,024 | – |
-| `systolic8_rtl` / `systolic16_rtl` | 636 / 2,548 | 2,566 / 10,246 | – |
-| `picorv32_rand_rtl` | 830 | 1,135 | 1 (register file) |
-| `picorv32_mc4_rtl` | 3,345 | 4,668 | 4 |
-
-Third-party sources and licenses: [designs/third_party/README.md](designs/third_party/README.md).
+Third-party sources and licenses are listed in
+[designs/third_party/README.md](designs/third_party/README.md). OpenTitan and Rocket are fetched
+by script and are not stored in this repository.
 
 ## Repository layout
 
 ```
-src/            C++20 simulator (netlist, models, seq kernel, partitioners, Time Warp kernel, CLI)
-tools/          synth.sh / synth_word.sh, yosys2net.py / yosys2wnet.py, bench2net.py, test.py,
-                xcheck_iverilog.py, xcheck_rtl.py, verilator_ref.py, bench.py, report.py,
-                gen_mdsoc.py (multi-die SoC generator), partan.py (partition analysis),
-                split_run.py (hand-built die split), gsplit.py (any partition, compiled),
-                gsplit_suite.sh / gsplit_report.py, gen_rocket.py (Rocket harness),
-                costs.py (instance cost providers), ipart.py (instance-level partitioner)
-designs/        RTL, third-party sources, Makefile, generated netlists
-docs/           design notes and netlist format
-results/        benchmark outputs (not tracked)
+src/              C++20 interpreted simulator: netlist, models, sequential and Time Warp kernels, partitioners, CLI
+tools/gsplit.py   partition analysis, per-partition Verilog, runtime generator, xcheck / bench / profile / predict
+tools/icogate.py  change-gated ico rewrite of Verilator's generated C++
+tools/            ipart.py, autopart.py, cdcmap.py, activity.py, costs.py, costmodel.py, costdata.py,
+                  search.py, procmap.py (partitioning and cost models); gen_ot.py, ot_workload.py,
+                  gen_rocket.py, gen_mdsoc.py, gen_clksoc.py (designs); verilator_ref.py (monolithic
+                  reference); split_run.py (hand-built die split); bench.py, report.py, test.py, xcheck_*.py
+designs/specs/    partition specs (instance → partition), including the best Earl Grey and Rocket splits
+designs/rtl/      benchmark RTL; designs/ot/sw/ Earl Grey ROM workloads
+docs/             ROADMAP.md (plan and the full record of results), DESIGN.md, NETLIST_FORMAT.md
+build/, results/  generated (not tracked)
 ```
