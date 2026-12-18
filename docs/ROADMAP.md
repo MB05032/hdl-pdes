@@ -1005,6 +1005,95 @@ results compared at the transaction level.
     divider; AST's clock models are bypassed in this benchmark configuration). They
     are never made receivers.
 
+* **Change-gated functions** (2026-12-17): `tools/nbagate.py`, opt-in (`HDLPDES_NBAGATE`).
+  - *Why.* With the ico region gated, Earl Grey's partitions spend their time in
+    Verilator's act and nba logic functions, which run whenever their trigger fires. About
+    0.2% of the state words change per cycle, so most runs rewrite the values already
+    there. A prototype (`build/experiments/activity-2026-12-17`, not tracked) that skipped
+    such runs reached 1.8–1.9× Verilator 4T on three threads.
+  - *How it works.* It is a post-pass over each partition's generated C++, after icogate:
+    - *Analysis.* For each logic function, a statement-level pass finds the root members
+      it reads before writing them (upward-exposed reads) and the ones it writes.
+      Verilator's helper macros are classified from `verilated_funcs.h`: which arguments
+      they write, and which write their output whole. A function that calls anything else
+      (system tasks, DPI, time) runs whenever triggered. So does one that reads a member
+      written by code that is not gated.
+    - *Run.* A dirty function whose trigger fired goes through `ng_run`. It saves the
+      members the function writes, calls it, compares, and marks two sets dirty: the
+      readers of every changed word (through a word → readers table) and the other writers
+      of every changed block. Input ports are compared with a copy taken at the previous
+      eval. Memories over 2 KB are not compared; their write statements set a flag.
+    - *Layout.* Tracked members move, within the root class, into groups that share a set
+      of writing functions, input ports first. A function's outputs are then a few runs
+      of 32-byte blocks. `static_assert`s check the modelled offsets.
+    - *Schedule.* The act and nba regions are scanned through a dirty bitmap in
+      Verilator's call order, each call site with its guard (trigger words and masks). A
+      function called from several regions has one bit per call site. Act triggers are
+      evaluated per group of statements that share previous-value variables or
+      temporaries, and only for groups whose watched members changed; a skipped group's
+      triggers are false. Groups that watch input ports run on every eval, because the
+      runtime updates clock previous values directly when it skips a falling-edge eval.
+    - *Integration.* All gate state is in the root object, so it is carried by a
+      checkpoint (a root `memcpy`) and kept separately by partitions that share a class.
+      Both evaluation paths are compiled, and `__VgOn` picks one per instance at run time
+      (`HDLPDES_NBAGATE=1`, a per-partition list, or `auto`). `gsplit.py profile` with
+      the flag profiles both and saves the cheaper choice per partition. A gated build
+      has its own directory (`_gated`), seeded with the ungated build's expansion rounds.
+      Multithreaded partition models are not gated.
+  - *Exactness.* Everything matched monolithic Verilator cycle by cycle:
+    - the regression list gated (`tools/test.py --split --gated`, 14 configurations,
+      plus the rest of the sweep), and ungated after the change;
+    - the checkpoint test (`HDLPDES_CKPT_TEST=5`) and optimistic execution
+      (`HDLPDES_OPT=1`, with real rollbacks, e.g. 52 on one clksoc partition) on gated
+      clksoc, mdsoc_4x2 and mdsoc_4u builds, with 1 and 4 threads;
+    - Earl Grey cry3e0, gated, on all five workloads over 150k cycles with 3 threads, and
+      on `base` with 1 thread;
+    - Rocket `s4_008`, gated, over 30k cycles with 1 and 4 threads.
+  - *Per-partition profile* (TSC per cycle over 20k cycles, gated vs ungated):
+    - Earl Grey on `base`, 3 threads: p0 50k vs 413k, p1 187k vs 352k, p2 116k vs 592k.
+      All three gated. Runs per cycle are 16, 17 and 50; 34%, 35% and 63% of them
+      changed nothing. p1 (AES, KMAC, CSRNG, EDN1, keymgr) is now the bottleneck at 53%
+      of eval time.
+    - Rocket, clksoc and mdsoc_4x2: every partition is cheaper ungated, so the profile
+      leaves them ungated. They run 2–5 coarse functions per cycle, most of which change
+      something, so there is little to skip. The bookkeeping costs about 0.4–0.7k TSC per
+      run on clksoc and mdsoc, whose largest function saves about 1 KB per run. On Rocket,
+      where the largest saves are 1.9–9.9 KB, it costs 0.6–2.8k.
+  - *Results.* Exclusive lease, 150k cycles, median of 3, against Verilator 4T in the same
+    session. The gated split is cry3e0 with three single-threaded partitions on 3 runtime
+    threads (`HDLPDES_NBAGATE=auto`, i.e. 1,1,1); the 1-core column is one run.
+
+    | workload | Verilator 4T | cry3e0 (1 + 1 + 2 threads) | gated, 3 threads | gated, 1 core |
+    |---|---|---|---|---|
+    | crypto | 31.2 s | 1.07× | **1.91×** | 1.27× |
+    | periph | 29.6 s | 1.09× | **2.10×** | 1.54× |
+    | cpu | 31.1 s | 1.12× | **2.02×** | 1.54× |
+    | idle | 26.4 s | 1.11× | **3.87×** | 2.38× |
+    | base | 31.0 s | 1.11× | **2.02×** | 1.52× |
+
+    - That is 1.8–3.5× over the ungated split. Against Verilator 4T in its own session,
+      it is 5–17% better than the prototype's gated split, which reached 1.86×, 1.81×,
+      1.82× and 3.30× on cpu, crypto, base and idle. The layout by writer set saves and
+      compares less per run.
+    - Most of the gain is the gating, which also works on one core. Three threads add
+      1.3–1.6× over one.
+    - Rocket (same session, 150k cycles): `auto` (all ungated) runs in 1.03 s, the same
+      as the ungated split. Gating every partition takes 1.62 s on 4 threads and 6.14 s
+      against 4.57 s on 1 core.
+    - One Verilator run on cpu took 40.1 s against 30.8 and 31.1 s for the others; the
+      median is unaffected.
+  - *Next.*
+    - Rebalance Earl Grey for gated costs. p1 now carries half the eval time, so moving
+      work off it and using the fourth core are the obvious steps.
+    - Optimistic run-ahead. Gated partitions are much cheaper per cycle, so they wait
+      more. At 4 partitions, the prototype's model gives optimistic execution 1.8–2.1×
+      over one gated partition (1–3 µs per rollback), against 1.6–1.7× for conservative.
+    - Cheaper bookkeeping for small or coarse partitions: compare only the words a
+      function can write, or switch per function rather than per partition.
+    - The same rewrite applies to monolithic Verilator: the prototype's gated monolith
+      on one core ran about as fast as the gated split on one core. That is a candidate
+      for upstream (phase 5).
+
 ## Phases
 
 **0. Benchmarks and hardware (prerequisite).** Large designs, including ones with
@@ -1054,6 +1143,9 @@ cancellation and absorption. Compare with Verilator 1 thread and N threads.
   value prediction for periodic channels, causal release. It is exact. It is a net
   gain only on wait-bound partitions, which none of the measured designs has once
   need sets are in place.
+- *Change-gated functions* (`HDLPDES_NBAGATE`, 2026-12-17) cut Earl Grey's partition
+  costs by 1.9–8×. That makes the partitions wait more, so optimism is worth
+  revisiting on gated splits (Progress, last entry).
 
 **4. Distributed.** TCP or MPI transport, frames batched to the lookahead and
 compressed, transaction-level boundaries, conservative between machines and
@@ -1074,3 +1166,5 @@ optimistic within, topology-aware mapping.
 mode emitting partitioned models plus this runtime, aimed at upstream.
 *Status:* not started. It would need a Verilator fork and upstream review, which is
 outside what can be done here; the win it is gated on now exists (phase 3).
+Change-gated evaluation (`tools/nbagate.py`, a post-pass today) belongs there too, and
+would also apply to monolithic models.

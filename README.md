@@ -14,18 +14,23 @@ Every run is checked cycle by cycle against monolithic Verilator, and the result
 from runs that matched.
 
 The goal was a measured win over the **best** Verilator configuration (1 thread or N threads) on a
-recognizable design. That goal has been met on real SoCs, though the margins are narrow on the hardest one:
+recognizable design. That goal has been met on real SoCs. On the hardest one, Earl Grey, the margin was
+narrow until change-gated functions (opt-in), which skip logic whose inputs have not changed:
 
 | design | hdlpdes split (4 cores) | best Verilator | split vs best Verilator |
 |---|---|---|---|
 | Rocket Chip, 4 tiles (`rocket_s4`) | 129.3k cycles/s | 80.3k (4 threads) | **1.61×** |
 | Rocket Chip, 8 tiles (`rocket_s8`)¹ | 62.3k cycles/s | 47.1k (4 threads) | **1.32×** |
 | OpenTitan Earl Grey, 5 workloads (`ot_eg`) | 5.1k–6.4k cycles/s | 4.6k–5.8k (4 threads) | **1.07–1.10×** |
+| Earl Grey, change-gated functions² | 9.2k–22.0k cycles/s | 4.8k–5.7k (4 threads) | **1.91–3.87×** |
 | `clksoc_c8`: 4 dies on gated, divided, DFS and muxed clocks | 134k cycles/s | 104k (2 threads) | **1.29×** |
 | `mdsoc_4x2`: 4 dies × 2 picorv32, equal clocks | 5.0× Verilator 1T | 1.14× Verilator 1T | **4.4×** |
 | `systolic16`: 16×16 MAC array, row bands | 3.6× Verilator 1T | 1.68× Verilator 1T | **2.1×** |
 
 ¹ Measured before change-gated ico (below), which added 5.6% on `rocket_s4`.
+² `HDLPDES_NBAGATE`: the same split with three single-threaded partitions, on 3 of the 4 cores; 150k
+cycles. Most of the gain is the gating itself: on one core the gated split already runs 1.27–2.38×
+Verilator 4T.
 
 All measurements ran on a 4-core Intel i5-3450 (Ivy Bridge, no SMT, 1 MiB L2 total, 6 MiB L3) with
 16 GB of RAM, under an exclusive CPU lease, using Verilator 5.032. Ratios are medians of 3–7 runs,
@@ -58,6 +63,13 @@ sessions.
   - derived-clock phases;
   - need sets;
   - change-gated ico.
+
+  **Change-gated functions** (opt-in) change the picture. Only about 0.2% of Earl Grey's state
+  changes in a cycle. Skipping the logic functions whose inputs did not change makes the same split,
+  with single-threaded partitions, 1.9–3.9× Verilator 4T. Most of that is the gating, not
+  parallelism. On one core the gated split is already 1.27–2.38× Verilator 4T. The same rewrite
+  speeds up a monolithic model too: in the prototype, a gated monolith on one core ran within 10% of
+  the gated split on one core. Three threads add 1.3–1.6× over one.
 - **The synthetic multi-die designs** show the upper end. When dies are decoupled, per-partition
   compilation alone gives about 1.45×, because one die's code is shared by all dies. Parallel scaling
   adds the rest.
@@ -65,16 +77,18 @@ sessions.
   - dense lockstep dataflow cut badly (systolic16 with METIS: 0.7×);
   - partitions compiled from re-synthesized netlists instead of source RTL (0.04–0.24×);
   - multi-process TCP runs on one machine without lookahead (more than 100× slower than threads);
-  - optimism on compute-bound splits (neutral to slightly slower).
+  - optimism on compute-bound splits (neutral to slightly slower);
+  - change gating on small or coarse partitions (Rocket, clksoc, mdsoc: 1.1–2.5× slower per
+    partition), which the profile therefore leaves ungated.
 
   All the work so far ran on a 4-core machine, so scaling beyond 4 cores is untested.
 
 ## How it works
 
 ```
-partition spec ──► gsplit analysis ──► one Verilog module ──► Verilator ──► icogate ──► generated ──► xcheck vs
-(instances → p)    (support, phases,    per partition          C++ model     rewrite      runtime.cpp     monolithic
-                    loopbacks, need                                                       + models        Verilator
+partition spec ──► gsplit analysis ──► one Verilog module ──► Verilator ──► icogate,  ──► generated ──► xcheck vs
+(instances → p)    (support, phases,    per partition          C++ model     nbagate      runtime.cpp     monolithic
+                    loopbacks, need                                          rewrites     + models        Verilator
                     sets, channels)
 ```
 
@@ -101,6 +115,22 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   slice. The slice is a forward/backward fixpoint, so multiply-written values such as FSM defaults
   stay exact. On Earl Grey's OTBN partition this cut 494k to 333k TSC per cycle; on Rocket it added
   5.6%.
+- **Change-gated functions** (`tools/nbagate.py`, `HDLPDES_NBAGATE`, off by default). Verilator
+  runs every logic function whose trigger fired, whether or not anything it reads has changed. On
+  Earl Grey about 0.2% of the state words change in a cycle. The rewrite runs a function only if a
+  value it reads changed since its last run, or another function overwrote a value it writes:
+  - A statement-level pass finds what each generated function reads before writing it. A function
+    that calls anything not known to be pure runs whenever triggered.
+  - A run saves what the function writes, calls it, compares, and marks the readers of what changed.
+    Values are laid out by the set of functions that write them, so a function's outputs are a few
+    runs of 32-byte blocks. Writes to memories over 2 KB set a flag instead.
+  - Act triggers are evaluated per group that shares previous-value variables, and only for groups
+    whose inputs changed.
+  - Both evaluation paths are kept and chosen per partition at run time. `gsplit.py profile` with
+    the flag measures both and saves the cheaper one per partition. Small, busy partitions are
+    slower gated.
+  - The gate state lives in Verilator's root object, so checkpoints and shared partition classes
+    carry it.
 - **Exactness check.** `gsplit.py xcheck` compares every primary output of every cycle with
   monolithic Verilator. Every feature on this list is on by default only after Rocket, Earl Grey and
   the regression list matched.
@@ -195,6 +225,25 @@ runtime change:
 | need sets: phases wait only on channels they actually sample | 1.00–1.05× |
 | change-gated ico | 1.05–1.09× |
 | rebalanced with gated costs (`cry3e0`) | **1.07–1.10×** |
+| change-gated functions, single-threaded partitions (opt-in) | **1.91–3.87×** |
+
+**Change-gated functions** (`HDLPDES_NBAGATE`, `tools/nbagate.py`). These runs were 150k cycles,
+median of 3, under an exclusive lease, with Verilator 4T in the same session. The gated split is
+cry3e0 with every partition on one Verilator thread, on 3 runtime threads. The profile chose gating
+for all three partitions. All five workloads are exact against Verilator over 150k cycles.
+
+| workload | Verilator 4T | cry3e0 ungated (1 + 1 + 2 Verilator threads) | **cry3e0 gated, 3 threads** | cry3e0 gated, 1 core |
+|---|---|---|---|---|
+| `crypto` | 31.2 s | 1.07× | **1.91×** | 1.27× |
+| `periph` | 29.6 s | 1.09× | **2.10×** | 1.54× |
+| `cpu` | 31.1 s | 1.12× | **2.02×** | 1.54× |
+| `idle` | 26.4 s | 1.11× | **3.87×** | 2.38× |
+| `base` | 31.0 s | 1.11× | **2.02×** | 1.52× |
+
+The single-core column is one run per workload. Per partition (TSC per cycle on `base`, gated vs
+ungated): p0 50k vs 413k, p1 187k vs 352k, p2 116k vs 592k. Between 34% and 63% of the function runs
+that remain still change nothing. p1 (AES, KMAC, CSRNG, keymgr) now has 53% of the eval time, so the
+split is due for rebalancing.
 
 Lessons that carry over to other designs:
 - A partition's cost is (evals per cycle) × (eval cost).
@@ -227,6 +276,11 @@ Two findings matter for partitioning in general:
 - Costs are not additive across partition-mates.
 
 A measured local search found no gains beyond the ±4–5% measurement noise.
+
+Change-gated functions do not pay on Rocket. Each partition runs 2–4 large generated functions per
+cycle that nearly always change something. Saving and comparing their outputs (up to 10 KB per run)
+costs more than skipping saves, so the profile keeps all four partitions ungated. Gated everywhere,
+150k cycles on 4 threads take 1.62 s against 1.03 s.
 
 ### Synthetic multi-die and multi-clock designs
 
@@ -287,10 +341,16 @@ python3 tools/verilator_ref.py bench ot_eg --threads 1,2,4
 HDLPDES_VTHREADS=1,1,2 python3 tools/gsplit.py xcheck ot_eg inst:designs/specs/ot_eg_cry3e0.json 150000 --threads 3
 HDLPDES_VTHREADS=1,1,2 python3 tools/gsplit.py bench  ot_eg inst:designs/specs/ot_eg_cry3e0.json --threads 3
 python3 tools/cdcmap.py ot_eg --spec designs/specs/ot_eg_cry3e0.json   # same-step samplers crossing the split
+# change-gated functions: single-threaded partitions, built in ot_eg_cry3e0_inst_gated
+HDLPDES_NBAGATE=1 python3 tools/gsplit.py xcheck  ot_eg inst:designs/specs/ot_eg_cry3e0.json 150000 --threads 3
+HDLPDES_NBAGATE=1 python3 tools/gsplit.py profile ot_eg inst:designs/specs/ot_eg_cry3e0.json 20000 --threads 3
+HDLPDES_NBAGATE=auto python3 tools/gsplit.py bench ot_eg inst:designs/specs/ot_eg_cry3e0.json --threads 3
 ```
 
 `HDLPDES_VTHREADS=1,1,2` with 3 runtime threads needs 4 free cores. Both the runtime and
-Verilator's workers busy-wait, so oversubscription is 10–20× slower.
+Verilator's workers busy-wait, so oversubscription is 10–20× slower. `profile` with
+`HDLPDES_NBAGATE` set runs gated and ungated and saves the faster choice per partition, which
+`HDLPDES_NBAGATE=auto` then uses.
 
 ## Runtime options
 
@@ -300,6 +360,7 @@ Most options are environment variables, read when the split is generated or when
 |---|---|
 | `HDLPDES_VTHREADS=a,b,…` | Verilator threads per partition (build time) |
 | `HDLPDES_ICOGATE=0` | disable change-gated ico (on by default) |
+| `HDLPDES_NBAGATE=1` (or `a,b,…`, `auto`) | change-gated functions. At build time: a separate `_gated` build whose single-threaded partitions get both evaluation paths. At run time: gated or not, for all partitions or per partition; `auto` is the choice `profile` saved |
 | `HDLPDES_PROF=1` | per-partition eval cost, evals per cycle, idle time, per-channel message and change counts |
 | `HDLPDES_PROCS=a,b,…` | map partitions to processes connected over TCP |
 | `HDLPDES_OPT=1` (`_OPT_D`, `_OPT_MAXSTATE`) | optimistic execution with checkpoint and rollback |
@@ -374,6 +435,7 @@ by script and are not stored in this repository.
 src/              C++20 interpreted simulator: netlist, models, sequential and Time Warp kernels, partitioners, CLI
 tools/gsplit.py   partition analysis, per-partition Verilog, runtime generator, xcheck / bench / profile / predict
 tools/icogate.py  change-gated ico rewrite of Verilator's generated C++
+tools/nbagate.py  change-gated logic functions: rewrite of Verilator's generated C++
 tools/            ipart.py, autopart.py, cdcmap.py, activity.py, costs.py, costmodel.py, costdata.py,
                   search.py, procmap.py (partitioning and cost models); gen_ot.py, ot_workload.py,
                   gen_rocket.py, gen_mdsoc.py, gen_clksoc.py (designs); verilator_ref.py (monolithic

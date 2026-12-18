@@ -5,7 +5,8 @@ and RTL netlists. For RTL netlists it also checks that event-driven (delta-cycle
 levelized scheduling agree on every register transition.
 
 --split adds the compiled partitioned runtime (tools/split_run.py): its primary
-outputs must match monolithic Verilator cycle by cycle (needs verilator)."""
+outputs must match monolithic Verilator cycle by cycle (needs verilator). With --gated
+the generic splits are built and run change-gated (HDLPDES_NBAGATE=1, tools/nbagate.py)."""
 import itertools
 import json
 import os
@@ -114,10 +115,11 @@ def main():
                 fails += not ok
                 print(f"{'PASS' if ok else 'FAIL'}  split  {line}", flush=True)
     if "--split" in sys.argv:
+        env = dict(os.environ, HDLPDES_NBAGATE="1") if "--gated" in sys.argv else None
         for d, part, n, th, r in GSPLIT:
             out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsplit.py"), "xcheck", d, part,
                                   str(n), "--threads", th] + (["--clock-ratio", r] if r else []),
-                                 capture_output=True, text=True)
+                                 capture_output=True, text=True, env=env)
             lines = [l for l in out.stdout.splitlines() if "monolithic" in l]
             for line in lines or [f"{d} {part}: {(out.stdout + out.stderr).strip().splitlines()[-1:]}"]:
                 ok = out.returncode == 0 and "MATCH" in line

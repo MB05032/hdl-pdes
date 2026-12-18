@@ -39,6 +39,8 @@ usage:
   tools/gsplit.py xcheck <design> <partition> [cycles] [seed] [--threads ...]
   tools/gsplit.py bench  <design> <partition> [--threads 1,2,4] [--target-sec S] [--reps N]
   tools/gsplit.py info   <design> <partition>
+  tools/gsplit.py profile <design> <partition> [cycles] [--threads N]   per-partition eval costs; with
+                 HDLPDES_NBAGATE set, also picks gated or ungated evaluation per partition (nbagate.txt)
 common options: --clock-ratio clk=2,clk_d1=3,...  --tag NAME (build directory name)
 <partition> is a partition file (one LP index per hdlpdes cell), `partan:ALGO:K` (run
 tools/partan.py, e.g. partan:metis:4 or 'partan:band:row\\[(\\d+)\\]:4'), `hier:K`, or
@@ -46,6 +48,7 @@ tools/partan.py, e.g. partan:metis:4 or 'partan:band:row\\[(\\d+)\\]:4'), `hier:
 """
 import argparse
 import collections
+import hashlib
 import json
 import os
 import re
@@ -58,6 +61,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verilator_ref as vr  # noqa: E402
 import icogate  # noqa: E402
+import nbagate  # noqa: E402
 
 ROOT = vr.ROOT
 BUILD = os.path.join(ROOT, "build", "gsplit")
@@ -80,6 +84,15 @@ _VT = [int(x) for x in os.environ.get("HDLPDES_VTHREADS", "1").split(",")]
 
 def vthreads(p):
     return _VT[min(p, len(_VT) - 1)]
+
+
+# Change gating (tools/nbagate.py, HDLPDES_NBAGATE): unset or 0 is off. Otherwise the split
+# is built in a directory of its own (suffix _gated), every single-threaded partition model
+# gets both evaluation paths, and the value picks one per partition at run time: 1 gated
+# everywhere; a list such as "0,1,1" per partition (the last entry for the rest); "auto" the
+# choice `profile` saved in the split's nbagate.txt (all gated until then), also when the
+# built binary runs without the variable
+NBAGATE = os.environ.get("HDLPDES_NBAGATE", "0") not in ("", "0")
 _T0 = __import__("time").time()
 
 
@@ -679,7 +692,7 @@ class Split:
         part = load_partition(design, spec, ncells)
         tag = tag or re.sub(r"[^A-Za-z0-9_]+", "_", spec if ":" in spec else
                             os.path.basename(spec).replace(".part", ""))
-        self.dir = os.path.join(d, f"{tag}_{mode}")
+        self.dir = os.path.join(d, f"{tag}_{mode}" + ("_gated" if NBAGATE else ""))
         os.makedirs(self.dir, exist_ok=True)
         tj = self._tag_rtl(part) if mode in ("rtl", "auto") else None
         if tj is None:
@@ -701,6 +714,9 @@ class Split:
         tag = tag or re.sub(r"[^A-Za-z0-9_]+", "_", os.path.basename(f).replace(".json", ""))
         self.dir = os.path.join(BUILD, design, f"{tag}_inst" + (f"_d{round(100 * self.dup_max, 2):g}"
                                                                 if self.expand_comb else ""))
+        ungated = self.dir
+        if NBAGATE:                              # a gated build has a directory of its own
+            self.dir += "_gated"
         os.makedirs(self.dir, exist_ok=True)
         self.mode = "rtl"
         # combinational logic duplication: a unit instance that carries a combinational
@@ -720,6 +736,8 @@ class Split:
         # re-elaborates the whole design); expanding or duplicating more than needed is
         # still exact, and the loop below adds whatever is still missing
         seedf = os.path.join(self.dir, "rounds.json")
+        if NBAGATE and not os.path.exists(seedf) and os.path.exists(os.path.join(ungated, "rounds.json")):
+            shutil.copy(os.path.join(ungated, "rounds.json"), seedf)   # (used below if its key matches)
         seedkey = [units, self.expand_comb, self.dup_max, [os.path.getmtime(x) for x in vr.sources(design)]]
         # HDLPDES_SEED_FROM=<build dir of another spec of the same design>: start from its
         # sets (a related spec: the same clock managers expand the same way), with each
@@ -2862,7 +2880,21 @@ class Split:
             '  uint64_t evc[4] = {}, evn[4] = {}; uint64_t idle = 0;',
             '  std::vector<uint64_t> imsg, ichg, ich;   // per input channel: messages, messages changing a value',
             '  virtual void ckpt(uint64_t& bytes, double& save, double& restore) { bytes = 0; save = restore = 0; }',
-            '  virtual void optStats(uint64_t& a, uint64_t& b, uint64_t& c) { a = b = c = 0; } };',
+            '  virtual void optStats(uint64_t& a, uint64_t& b, uint64_t& c) { a = b = c = 0; }',
+            '  virtual void ngStats(uint64_t& runs, uint64_t& idle) { runs = idle = 0; } };',
+            '// change gating per partition (HDLPDES_NBAGATE, see gsplit.py); called while the worker',
+            '// threads build their partitions, so the list is a thread-safe static',
+            'static const char* argv0 = "";',
+            'static int ngOn(int p) {',
+            '  static const std::vector<int> v = [] {',
+            '    std::vector<int> v; const char* e = getenv("HDLPDES_NBAGATE"); std::string s = e ? e : "auto";',
+            '    if (s == "auto") {',
+            '      std::string f = argv0; f = f.substr(0, f.rfind(\'/\') + 1) + "nbagate.txt"; s = "1";',
+            '      if (FILE* h = fopen(f.c_str(), "r")) { char b[4096] = {}; if (fgets(b, sizeof b, h)) s = b; fclose(h); } }',
+            '    for (size_t i = 0; i <= s.size();) { size_t j = s.find(\',\', i); if (j == std::string::npos) j = s.size();',
+            '      v.push_back(atoi(s.substr(i, j - i).c_str())); i = j + 1; }',
+            '    return v; }();',
+            '  return v[std::min<size_t>(p, v.size() - 1)]; }',
             '#define EV(k) do { if (prof) { uint64_t a_ = __rdtsc(); top.eval(); evc[k] += __rdtsc() - a_; evn[k]++; } \\',
             '                   else top.eval(); } while (0)']
         for ci, ch in enumerate(self.chans):
@@ -2881,7 +2913,7 @@ class Split:
         for p in range(k):
             L += self._stepper(p)
         L += self._dist_main()
-        L += ['int main(int argc, char** argv) {',
+        L += ['int main(int argc, char** argv) {', '  argv0 = argv[0];',
               '  cycles = strtoull(argv[1], 0, 10); seed = strtoull(argv[2], 0, 10);',
               '  const char* pof = strcmp(argv[3], "-") ? argv[3] : nullptr; dump = pof != nullptr;',
               '  int nthr = atoi(argv[4]); prof = getenv("HDLPDES_PROF") != nullptr;',
@@ -2949,9 +2981,10 @@ class Split:
               '    printf("]}\\n");',
               '    printf("{\\"prof2\\": [");',
               f'    for (int p = 0; p < {k}; p++) {{',
-              '      uint64_t by; double sv, rs; P[p]->ckpt(by, sv, rs);',
-              '      printf("%s{\\"idle\\": %llu, \\"state_bytes\\": %llu, \\"save_tsc\\": %.0f, \\"restore_tsc\\": %.0f, \\"in\\": [",',
-              '             p ? ", " : "", (unsigned long long)P[p]->idle, (unsigned long long)by, sv, rs);',
+              '      uint64_t by; double sv, rs; P[p]->ckpt(by, sv, rs); uint64_t gr, gi; P[p]->ngStats(gr, gi);',
+              '      printf("%s{\\"idle\\": %llu, \\"state_bytes\\": %llu, \\"save_tsc\\": %.0f, \\"restore_tsc\\": %.0f, "',
+              '             "\\"ng_runs\\": %llu, \\"ng_idle\\": %llu, \\"in\\": [", p ? ", " : "", (unsigned long long)P[p]->idle,',
+              '             (unsigned long long)by, sv, rs, (unsigned long long)gr, (unsigned long long)gi);',
               '      for (size_t i = 0; i < P[p]->ich.size(); i++) printf("%s[%llu, %llu, %llu]", i ? ", " : "",',
               '        (unsigned long long)P[p]->ich[i], (unsigned long long)P[p]->imsg[i], (unsigned long long)P[p]->ichg[i]);',
               '      printf("]}"); }',
@@ -3487,6 +3520,8 @@ class Split:
             for lo in range(0, r[3], 64):
                 n = min(64, r[3] - lo)
                 L.append(f'    wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, {"~0ull" if r[4] else "0"});')
+        if self.cls[p] in getattr(self, "gated", ()):
+            L.append(f'    top.rootp->__VgOn = ngOn({p}) != 0;')
         L += ['    top.eval();']
         for j, (ci, ch) in enumerate(outs):
             L.append(f'    publish{j}(-1);')
@@ -3495,6 +3530,8 @@ class Split:
         L.append('  }')
         if opt:
             L.append('  void optStats(uint64_t& a, uint64_t& b, uint64_t& c) override { a = nspec; b = nroll; c = npred; }')
+        if self.cls[p] in getattr(self, "gated", ()):
+            L.append('  void ngStats(uint64_t& a, uint64_t& b) override { a = top.rootp->__VgRuns; b = top.rootp->__VgIdle; }')
         # publish
         for j, (ci, ch) in enumerate(outs):
             nw_ = max(1, (ch["bits"] + 63) // 64)
@@ -3744,10 +3781,21 @@ class Split:
         return L
 
     # -----------------------------------------------------------------------------------
+    def _gated(self):
+        """Partition models built with change gating."""
+        out = set()
+        for mn in self.vfiles:
+            h = os.path.join(self.dir, f"obj_{mn}", f"V{mn}___024root.h")
+            if NBAGATE and os.path.exists(h) and nbagate.MARK in open(h).read():
+                out.add(mn)
+        return out
+
     def build(self):
         exe = os.path.join(self.dir, "Vsplit")
-        deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.sources(self.design)
+        deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.sources(self.design) + \
+            ([os.path.abspath(nbagate.__file__)] if NBAGATE else [])
         if fresh(exe, deps) and os.path.exists(exe):
+            self.gated = self._gated()
             return exe
         objs = []
         for mn, vf in self.vfiles.items():
@@ -3760,7 +3808,10 @@ class Split:
                 [f"+define+{x}" for x in vr.defines(self.design)] + srcs
             lib, stamp = os.path.join(md, f"V{mn}__ALL.a"), os.path.join(md, "cmd.txt")
             icog = os.environ.get("HDLPDES_ICOGATE", "1") != "0"   # HDLPDES_ICOGATE=0 disables
-            key = " ".join(cmd) + (" +icogate" if icog else "") + "\n" + open(vf).read()
+            ng = NBAGATE and VTHREADS == 1
+            key = " ".join(cmd) + (" +icogate" if icog else "") + \
+                (" +nbagate:" + hashlib.sha1(open(nbagate.__file__, "rb").read()).hexdigest()[:12] if ng else "") + \
+                "\n" + open(vf).read()
             if os.path.exists(lib) and fresh(lib, srcs[1:]) and os.path.exists(stamp) and open(stamp).read() == key:
                 objs.append((md, lib))           # unchanged partition: keep its build
                 continue
@@ -3777,9 +3828,15 @@ class Split:
                 sys.exit(f"command failed: {' '.join(cmd)[:300]}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
             if icog:                             # change-gated ico region (tools/icogate.py)
                 log(f"{mn}: " + icogate.transform(md))
+            if ng:                               # change-gated logic functions (tools/nbagate.py)
+                msg = nbagate.transform(md)
+                log(f"{mn}: " + msg)
+                if "skipped" in msg:
+                    print(f"{mn}: {msg}", file=sys.stderr)
             sh(["make", "-s", "-C", md, "-f", f"V{mn}.mk", "-j", "4", f"V{mn}__ALL.a"])
             open(stamp, "w").write(key)
             objs.append((md, lib))
+        self.gated = self._gated()
         self.skipfall = {}
         if os.environ.get("HDLPDES_NO_SKIPFALL") is None:
             for p, mn in self.cls.items():
@@ -3809,12 +3866,12 @@ def run(exe, cycles, seed=1, po=None, threads=1, ratios=()):
     return json.loads(out.strip().splitlines()[-1])
 
 
-def profile(sp, cycles, ratios, threads=1):
+def profile(sp, cycles, ratios, threads=1, env=None):
     """Per-partition eval() cost (TSC cycles per simulated cycle) from an instrumented run."""
     exe = sp.build()
     args = [exe, str(cycles), "1", "-", str(threads)] + list(vr.ratio_args(sp.design, ratios))
     out = subprocess.run(args, capture_output=True, text=True, check=True,
-                         env=dict(os.environ, HDLPDES_PROF="1")).stdout.strip().splitlines()
+                         env=dict(os.environ, HDLPDES_PROF="1", **(env or {}))).stdout.strip().splitlines()
     pr = next(json.loads(l)["prof"] for l in out if l.startswith('{"prof"'))
     p2 = next(json.loads(l)["prof2"] for l in out if l.startswith('{"prof2"'))
     res = json.loads(out[-1])
@@ -3827,7 +3884,7 @@ def profile(sp, cycles, ratios, threads=1):
                      "evals_per_cycle": (r[1] + r[3] + r[5] + r[7]) / cycles,
                      "idle": p2[p]["idle"] / cycles if threads >= sp.k else None,
                      "state_bytes": p2[p]["state_bytes"], "save_tsc": p2[p]["save_tsc"],
-                     "restore_tsc": p2[p]["restore_tsc"],
+                     "restore_tsc": p2[p]["restore_tsc"], "ng_runs": p2[p]["ng_runs"], "ng_idle": p2[p]["ng_idle"],
                      # per input channel: [channel, messages, messages that changed a value]
                      "inputs_activity": p2[p]["in"]})
     if getattr(sp, "unit_part", None):
@@ -3931,7 +3988,24 @@ def main():
         sys.exit(0 if xcheck(sp, a.cycles, a.seed, a.clock_ratio, th) else 1)
     if a.mode == "profile":
         pth = min(th[-1], sp.k)
-        rows, res = profile(sp, a.cycles, a.clock_ratio, pth)
+        if NBAGATE and sp.build() and sp.gated:
+            # change gating: profile both paths, keep the cheaper one per partition (nbagate.txt,
+            # used by HDLPDES_NBAGATE=auto)
+            on, _ = profile(sp, a.cycles, a.clock_ratio, pth, {"HDLPDES_NBAGATE": "1"})
+            off, _ = profile(sp, a.cycles, a.clock_ratio, pth, {"HDLPDES_NBAGATE": "0"})
+            pick = [int(sp.cls[x["p"]] in sp.gated and x["tsc_per_cycle"] < y["tsc_per_cycle"]) for x, y in zip(on, off)]
+            for x, y, c in zip(on, off, pick):
+                if sp.cls[x["p"]] not in sp.gated:
+                    print(f"  p{x['p']}: {y['tsc_per_cycle']:>10,.0f} TSC/cycle, not gated (multithreaded or not recognised)")
+                    continue
+                runs, idle = x["ng_runs"] / a.cycles, 100 * x["ng_idle"] / max(1, x["ng_runs"])
+                print(f"  p{x['p']}: gated {x['tsc_per_cycle']:>10,.0f} TSC/cycle, ungated {y['tsc_per_cycle']:>10,.0f}: "
+                      f"{'gated' if c else 'ungated'} ({runs:,.1f} function runs/cycle, {idle:.0f}% changed nothing)")
+            choice = ",".join(map(str, pick))
+            open(os.path.join(sp.dir, "nbagate.txt"), "w").write(choice + "\n")
+            print(f"HDLPDES_NBAGATE={choice} (saved for HDLPDES_NBAGATE=auto in {os.path.join(sp.dir, 'nbagate.txt')})")
+        rows, res = profile(sp, a.cycles, a.clock_ratio, pth,     # (gated builds: with the choice just made)
+                            {"HDLPDES_NBAGATE": "auto"} if NBAGATE and sp.gated else None)
         print(f"{pth} thread(s), {res['cycles']} cycles, {res['cycles'] / res['wall_sec']:,.0f} cycles/s (instrumented)")
         for r in rows:
             print(f"  p{r['p']}: {r['tsc_per_cycle']:>10,.0f} TSC/cycle ({100 * r['share']:4.1f}%): edge {r['edge']:,.0f}, "
