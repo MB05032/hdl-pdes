@@ -31,6 +31,12 @@ reads a member written outside the gated functions likewise. Act-trigger groups 
 input ports run on every eval (the runtime updates clock previous values directly when it
 skips a falling-edge eval). Code that is not recognised leaves the model unchanged.
 
+Verilator versions: 5.032 (the evaluation loop is generated: `eval` is wrapped) and
+5.050 and later (the loop is in the runtime library: the gate is entered from
+eval_sample and the eval_body__{ico,act,nba} region functions; the ports, which these
+versions put in a struct __VprimaryPorts, are made plain root members; the act triggers
+are not gated; the model must be verilated with -fno-inline-cfuncs, which gsplit.py adds).
+
 All gate state (dirty bits, the port copy, memory flags) is in the root object, so a
 checkpoint (memcpy of the root) carries it, and partitions sharing a class keep their own.
 The original evaluation code stays: `__VgOn` (default 1) selects the gated path per
@@ -45,7 +51,8 @@ import os
 import re
 import sys
 
-VINC = "/usr/share/verilator/include"
+import verilator_ref  # noqa: E402
+VINC = verilator_ref.vinfo()[1]
 MARK = "// hdlpdes nbagate"
 BIGMEM = 2048                    # members larger than this (bytes) are memories: writes set a flag
 MAXSTACK = 1 << 18               # largest saved write set of one function (bytes)
@@ -305,8 +312,8 @@ def effects(s):
     return R, [], W
 
 
-GTOK = re.compile(r"\s*(?:(0x[0-9a-fA-F]+|\d+)ULL|vlSelfRef\.__V(\w+)Triggered\.word\(((?:0x)?[0-9a-fA-F]+)U\)"
-                  r"|([&|()]))")
+GTOK = re.compile(r"\s*(?:(0x[0-9a-fA-F]+|\d+)ULL|vlSelfRef\.__V(\w+)Triggered(?:\.word\(|\[)((?:0x)?[0-9a-fA-F]+)U[)\]]"
+                  r"|([&|()]|!=))")
 
 
 def guard_terms(e, reg):
@@ -333,11 +340,19 @@ def guard_terms(e, reg):
     def peek():
         return toks[k[0]][0] if k[0] < len(toks) else None
 
+    def cmp():                                          # (Verilator 5.050+: `(mask & word) != 0ULL`)
+        v = orx()
+        if peek() == "!=":
+            k[0] += 1
+            if atom() != ("c", 0):
+                raise ValueError
+        return v
+
     def atom():
         t, v = toks[k[0]]
         k[0] += 1
         if t == "(":
-            v = orx()
+            v = cmp()
             if peek() != ")":
                 raise ValueError
             k[0] += 1
@@ -375,7 +390,7 @@ def guard_terms(e, reg):
             v = ("t", d)
         return v
     try:
-        v = orx()
+        v = cmp()
     except (ValueError, IndexError):
         return None
     if k[0] != len(toks) or v[0] != "t":
@@ -402,7 +417,7 @@ def rough_writes(t):
 
 def ctype(t):
     """(size, alignment) of a member type, or None if not plain data."""
-    t = re.sub(r"/\*.*?\*/", "", t).strip()
+    t = re.sub(r"/\*.*?\*/", "", t).strip().replace("::", "")
     base = {"CData": (1, 1), "SData": (2, 2), "IData": (4, 4), "EData": (4, 4), "QData": (8, 8),
             "double": (8, 8), "float": (4, 4)}
     if t in base:
@@ -441,34 +456,70 @@ class Model:
             r"(___024root|__Syms|__pch|__Dpi|__ver|__024unit)\.h$|/" + re.escape(self.V) + r"\.h$", h)]
         if extra:
             raise ValueError("model has classes besides the root: " + os.path.basename(extra[0]))
-        self.h = open(self.hdr).read()
-        if MARK in self.h:
+        self.files = {}                                  # path -> text (ports flattened)
+        raw = open(self.hdr).read()
+        if MARK in raw:
             raise ValueError("already applied")
+        # Verilator 5.050 and later: the evaluation loop is in the runtime library, regions
+        # are entered through eval_sample / eval_body__{ico,act,nba}, trigger vectors are
+        # arrays of words, and the ports are members of a struct __VprimaryPorts (flattened
+        # here into plain members of the root, in every file that names them)
+        self.new = "// TOP LEVEL PORTS\n" in raw
+        self.h = self.read(self.hdr)
         self._members()
         mk = open(os.path.join(md, f"{self.V}_classes.mk")).read()
-        live = set(re.findall(r"\b(" + re.escape(R) + r"__DepSet_\w+)", mk))
+        live = set(re.findall(r"\b(" + re.escape(R) + r"__\w+)", mk))
         fre = re.compile(r"^((?:VL_INLINE_OPT |VL_ATTR_COLD )*)(void|bool) " + R + r"___(\w+)\(" + R +
                          r"\* vlSelf\) \{\n(.*?)^\}\n", re.S | re.M)
         self.F, self.pool = {}, {}
-        for f in sorted(glob.glob(os.path.join(md, R + "__DepSet_*.cpp"))):
+        for f in sorted(glob.glob(os.path.join(md, R + ("__*.cpp" if self.new else "__DepSet_*.cpp")))):
             if f.endswith("__Slow.cpp") or os.path.basename(f)[:-4] not in live:
                 continue
-            txt = open(f).read()
+            txt = self.read(f)
             for m in re.finditer(r"^extern const [^;]*\b(" + re.escape(self.V) + r"__ConstPool__\w+);$", txt, re.M):
                 self.pool[m.group(1)] = m.group(0)
             for m in fre.finditer(txt):
                 self.F[m.group(3)] = dict(file=f, ret=m.group(2), body=m.group(4), bstart=m.start(4))
-        for need in ("eval", "eval_act", "eval_nba", "eval_triggers__act", "eval_phase__act", "eval_phase__nba"):
-            if need not in self.F:
-                raise ValueError("no " + need)
-        self.ico = "eval_ico" in self.F                  # (no input-combinational logic: no ico region)
-        if self.ico != ("eval_phase__ico" in self.F):
-            raise ValueError("unrecognised ico region")
-        if "__Vm_threadPoolp" in self.F["eval_nba"]["body"] or "__Vm_mtaskstate" in self.h:
+        if self.new:
+            # region -> the function holding its list of guarded calls
+            self.regfn = {"eval_ico": "eval_body__ico", "eval_act": "eval_body__act", "eval_nba": "eval_body__nba"}
+            for need in ("eval_sample", "eval_body__nba", "eval_triggers_vec__act"):
+                if need not in self.F:
+                    raise ValueError("no " + need)
+            self.ico = "eval_body__ico" in self.F
+            if "Inlined CFunc" in self.F["eval_body__nba"]["body"]:
+                raise ValueError("generated functions inlined (verilate with -fno-inline-cfuncs)")
+        else:
+            self.regfn = {r: r for r in REGIONS}
+            for need in ("eval", "eval_act", "eval_nba", "eval_triggers__act", "eval_phase__act", "eval_phase__nba"):
+                if need not in self.F:
+                    raise ValueError("no " + need)
+            self.ico = "eval_ico" in self.F              # (no input-combinational logic: no ico region)
+            if self.ico != ("eval_phase__ico" in self.F):
+                raise ValueError("unrecognised ico region")
+        if "__Vm_threadPoolp" in self.F[self.regfn["eval_nba"]]["body"] or "__Vm_mtaskstate" in self.h or \
+                "threadPoolp" in self.h:
             raise ValueError("multithreaded model")
 
+    def read(self, path):
+        """A generated file, with the ports of a Verilator 5.050+ model as plain root members."""
+        if path not in self.files:
+            t = open(path).read()
+            if self.new:
+                t = t.replace("__VprimaryPorts.", "")
+                m = re.search(r"\n    // TOP LEVEL PORTS\n    union \{\n        struct \{\n(.*?)\n        \} __VprimaryPorts;\n"
+                              r"    \};\n", t, re.S)
+                if m:
+                    ports = "\n".join(ln[8:] if ln.startswith("        ") else ln for ln in m.group(1).split("\n"))
+                    t = t[:m.start()] + "\n    // TOP LEVEL PORTS\n" + ports + "\n" + t[m.end():]
+                elif "__VprimaryPorts" in t:
+                    raise ValueError("unrecognised ports in " + os.path.basename(path))
+            self.files[path] = t
+        return self.files[path]
+
     def _members(self):
-        a = self.h.find("    // DESIGN SPECIFIC STATE\n")
+        self.head = "    // TOP LEVEL PORTS\n" if self.new else "    // DESIGN SPECIFIC STATE\n"
+        a = self.h.find(self.head)
         b = self.h.find("    // INTERNAL VARIABLES\n")
         if a < 0 or b < a:
             raise ValueError("unrecognised root header")
@@ -549,12 +600,13 @@ class Model:
         call = re.compile(R + r"___(\w+)\(vlSelf\);")
         out = {}
         for r in ("eval_ico", "eval_act", "eval_nba"):
-            if r not in self.F:                          # no ico region
+            rf = self.regfn[r]
+            if rf not in self.F:                         # no ico (act) region
                 out[r] = [[], None, ""]
                 continue
-            b, lo = self.body(r)
+            b, lo = self.body(rf)
             b = b[lo:]
-            sub = re.compile(r"[ \t]*" + R + r"___(" + r + r"__\d+)\(vlSelf\);\n")
+            sub = re.compile(r"[ \t]*" + R + r"___(" + rf + r"__\d+)\(vlSelf\);\n")
             while sub.search(b):                         # Verilator splits long lists: eval_nba__0, ...
                 b = sub.sub(lambda m: self.body(m.group(1))[0][self.body(m.group(1))[1]:], b)
             calls, guards = [], []
@@ -578,6 +630,8 @@ class Model:
         ([(statements, watched members, skippable)], statements that always run, the
         function's prologue and locals, its debug tail, {local: declaration}); None if the
         function is not recognised or has no triggers."""
+        if self.new:                                     # (5.050+: the act triggers run on every eval)
+            return None
         b, lo = self.body("eval_triggers__act")
         init, tail = b[:lo], ""
         k = b.find("#ifdef VL_DEBUG", lo)
@@ -711,7 +765,7 @@ class Model:
         volatile = set()
         for fn, f in self.F.items():
             if fn in fi or fn in ("eval_triggers__act", "eval_ico", "eval_act", "eval_nba") or \
-                    re.fullmatch(r"eval_(ico|act|nba)__\d+", fn):
+                    fn in self.regfn.values() or re.fullmatch(r"eval_(body__)?(ico|act|nba)__\d+", fn):
                 continue
             volatile |= rough_writes(f["body"])
         readers, writers = collections.defaultdict(set), collections.defaultdict(set)   # nodes; function indices
@@ -882,7 +936,7 @@ class Model:
               "    uint64_t __VgIdle = 0;",
               "    CData __VgOn = 1;",
               "    CData __VgReady = 0;"]
-        head = "    // DESIGN SPECIFIC STATE\n"
+        head = self.head
         if not txt.startswith(head):
             raise ValueError("unrecognised root header")
         return self.h[:a] + head + "\n".join(G) + "\n" + txt[len(head):] + self.h[b:]
@@ -901,7 +955,7 @@ class Model:
         used = set(re.findall(r"\b(" + re.escape(V) + r"__ConstPool__\w+)", both))
         C += [self.pool[x] for x in sorted(used) if x in self.pool]
         mine = {"eval", "eval_phase__ico", "eval_phase__act", "eval_phase__nba", "eval_ico", "eval_act", "eval_nba",
-                "eval_triggers__act"}
+                "eval_triggers__act", "eval_sample"} | set(self.regfn.values())
         protos = (set(re.findall(re.escape(R) + r"___(\w+)\(", both)) | set(order)) - {x + "__ng" for x in mine}
         for fn in sorted(protos):
             C.append(f"{self.F[fn]['ret'] if fn in self.F else 'void'} {R}___{fn}({R}* vlSelf);")
@@ -950,7 +1004,8 @@ class Model:
               arr("uint64_t", "NG_ALWAYS", [f"{x:#x}ull" for x in alw], "0"),
               f"constexpr uint32_t NG_NW = {P['NW']}, NG_NMW = {nmw}, NG_IN4 = {P['inb'] // 32}, "
               f"NG_MAXB = {max(1, P['maxb'])};",
-              RUNTIME, tgen, "}  // namespace", ent]
+              RUNTIME.replace("tv.word(NG_GW[k].w)", "tv[NG_GW[k].w]") if self.new else RUNTIME,
+              tgen, "}  // namespace", ent]
         return "\n".join(C) + "\n"
 
     def _tgroups(self, P):
@@ -972,6 +1027,8 @@ class Model:
         """Copies of the evaluation functions that use the gate (after the namespace)."""
         R = self.R
         L = P["L"]
+        if self.new:
+            return self._entry_new(P)
         ren = {f"{R}___{x}(vlSelf)": f"{R}___{x}__ng(vlSelf)" for x in
                ("eval_phase__ico", "eval_phase__act", "eval_phase__nba", "eval_ico", "eval_act", "eval_nba",
                 "eval_triggers__act")}
@@ -1020,6 +1077,44 @@ class Model:
         else:
             out.append(copy("eval_triggers__act", self.F["eval_triggers__act"]["body"]))
         return "\n".join(out)
+
+
+    def _entry_new(self, P):
+        """Verilator 5.050+: gated region bodies, entered from the originals when __VgOn."""
+        R, L = self.R, P["L"]
+        pre = "    auto& vlSelfRef = *vlSelf;\n    (void)vlSelfRef;\n"
+        call = re.compile(re.escape(R) + r"___(\w+)\(vlSelf\);")
+
+        def textual(text, sl):
+            it = iter(sl)
+
+            def one(m):
+                n = next(it)
+                return f"if (ng_dirty(vlSelf, {n})) ng_run(vlSelf, {n});"
+            return call.sub(one, text)
+        out = [f"void {R}___eval_sample__ng({R}* vlSelf) {{ ng_inputs(vlSelf); }}\n"]
+        for r, tv in (("eval_ico", "__VicoTriggered"), ("eval_act", "__VactTriggered"), ("eval_nba", "__VnbaTriggered")):
+            rf = self.regfn[r]
+            if rf not in self.F:
+                continue
+            calls, guards, flat = L[r]
+            w0, w1 = P["rng"][r]
+            if guards is not None and r != "eval_ico":
+                out.append(f"void {R}___{rf}__ng({R}* vlSelf) {{ ng_scan(vlSelf, vlSelf->{tv}, {w0}, {w1}); }}\n")
+            else:
+                out.append(f"void {R}___{rf}__ng({R}* vlSelf) {{\n{pre}{textual(flat, P['slots'][r])}}}\n")
+        return "\n".join(out)
+
+    def hooks(self):
+        """Verilator 5.050+: (function, statement inserted at its start) entering the gated path."""
+        R = self.R
+        h = [("eval_sample", f"    if (vlSelfRef.__VgOn) {R}___eval_sample__ng(vlSelf);\n"
+                             "    else vlSelfRef.__VgReady = 0;\n")]
+        for r in REGIONS:
+            rf = self.regfn[r]
+            if rf in self.F:
+                h.append((rf, f"    if (vlSelfRef.__VgOn) {{\n        {R}___{rf}__ng(vlSelf);\n        return;\n    }}\n"))
+        return h
 
 
 RUNTIME = r'''
@@ -1147,26 +1242,48 @@ def transform(md, dry=False):
                     raise ValueError(f"memory written in a condition in {fn}")
                 flag = " ".join(f"vlSelfRef.__VgMem[{k >> 6}] |= {1 << (k & 63):#x}ULL;" for k in ks)
                 edits[F["file"]].append((F["bstart"] + x, F["bstart"] + y, "{ " + flag + " ", " }"))
-        ev = m.F["eval"]
-        b, lo = m.body("eval")
-        edits[ev["file"]].append((ev["bstart"] + lo, ev["bstart"] + lo,
-                                  f"    if (vlSelfRef.__VgOn) {{\n        {R}___eval__ng(vlSelf);\n        return;\n"
-                                  "    }\n    vlSelfRef.__VgReady = 0;\n", ""))
-        head = f"void {R}___eval({R}* vlSelf) {{\n"
         mk = os.path.join(md, f"{V}_classes.mk")
         mkt = open(mk).read()
         if "VM_CLASSES_FAST += \\\n" not in mkt:
             raise ValueError("unrecognised class list")
+        pro = "auto& vlSelfRef = std::ref(*vlSelf).get();\n"
+        heads = {}                                       # file -> [(function head, prototype put before it)]
+        if m.new:
+            hooks = m.hooks()
+        else:
+            hooks = [("eval", None)]
+            b, lo = m.body("eval")
+            ev = m.F["eval"]
+            edits[ev["file"]].append((ev["bstart"] + lo, ev["bstart"] + lo,
+                                      f"    if (vlSelfRef.__VgOn) {{\n        {R}___eval__ng(vlSelf);\n        return;\n"
+                                      "    }\n    vlSelfRef.__VgReady = 0;\n", ""))
+        for fn, stmt in hooks:
+            F = m.F[fn]
+            if stmt is not None:
+                i = F["body"].find(pro)
+                if i < 0:
+                    raise ValueError(f"{fn}: unrecognised prologue")
+                at = F["bstart"] + i + len(pro)
+                edits[F["file"]].append((at, at, stmt, ""))
+            heads.setdefault(F["file"], []).append((f"{F['ret']} {R}___{fn}({R}* vlSelf) {{\n",
+                                                    f"void {R}___{fn}__ng({R}* vlSelf);\n\n"))
         new = {}
         for path, es in edits.items():
-            txt = open(path).read()
-            for x, y, pre, post in sorted(es, reverse=True):
+            txt = m.read(path)
+            for x, y, pre, post in sorted(es, reverse=True, key=lambda e: (e[0], e[1])):
                 txt = txt[:x] + pre + txt[x:y] + post + txt[y:]
-            if path == ev["file"]:
-                if txt.count(head) != 1:
-                    raise ValueError("eval not found")
-                txt = txt.replace(head, f"void {R}___eval__ng({R}* vlSelf);\n\n" + head, 1)
             new[path] = txt
+        for path, hs in heads.items():
+            txt = new.get(path, m.read(path))
+            for head, proto in hs:
+                if txt.count(head) != 1:
+                    raise ValueError("function head not found: " + head.strip())
+                txt = txt.replace(head, proto + head, 1)
+            new[path] = txt
+        if m.new:                                        # every file that names a port
+            for path in glob.glob(os.path.join(md, "*.cpp")) + glob.glob(os.path.join(md, "*.h")):
+                if path not in new and path != m.hdr and "__VprimaryPorts" in open(path).read():
+                    new[path] = m.read(path)
     except (ValueError, IndexError, KeyError) as e:
         return f"nbagate: skipped ({e})"
     if dry:

@@ -65,7 +65,7 @@ import nbagate  # noqa: E402
 
 ROOT = vr.ROOT
 BUILD = os.path.join(ROOT, "build", "gsplit")
-VINC = "/usr/share/verilator/include"
+VINC = vr.vinfo()[1]
 CFLAGS = "-O2 -march=native"
 SEQ = {"$dff": ("Q", "CLK", "CLK_POLARITY")}
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
@@ -692,7 +692,7 @@ class Split:
         part = load_partition(design, spec, ncells)
         tag = tag or re.sub(r"[^A-Za-z0-9_]+", "_", spec if ":" in spec else
                             os.path.basename(spec).replace(".part", ""))
-        self.dir = os.path.join(d, f"{tag}_{mode}" + ("_gated" if NBAGATE else ""))
+        self.dir = os.path.join(d, f"{tag}_{mode}" + vr.vtag() + ("_gated" if NBAGATE else ""))
         os.makedirs(self.dir, exist_ok=True)
         tj = self._tag_rtl(part) if mode in ("rtl", "auto") else None
         if tj is None:
@@ -715,8 +715,8 @@ class Split:
         self.dir = os.path.join(BUILD, design, f"{tag}_inst" + (f"_d{round(100 * self.dup_max, 2):g}"
                                                                 if self.expand_comb else ""))
         ungated = self.dir
-        if NBAGATE:                              # a gated build has a directory of its own
-            self.dir += "_gated"
+        # a gated build, and a build with another Verilator, have directories of their own
+        self.dir += vr.vtag() + ("_gated" if NBAGATE else "")
         os.makedirs(self.dir, exist_ok=True)
         self.mode = "rtl"
         # combinational logic duplication: a unit instance that carries a combinational
@@ -736,7 +736,7 @@ class Split:
         # re-elaborates the whole design); expanding or duplicating more than needed is
         # still exact, and the loop below adds whatever is still missing
         seedf = os.path.join(self.dir, "rounds.json")
-        if NBAGATE and not os.path.exists(seedf) and os.path.exists(os.path.join(ungated, "rounds.json")):
+        if self.dir != ungated and not os.path.exists(seedf) and os.path.exists(os.path.join(ungated, "rounds.json")):
             shutil.copy(os.path.join(ungated, "rounds.json"), seedf)   # (used below if its key matches)
         seedkey = [units, self.expand_comb, self.dup_max, [os.path.getmtime(x) for x in vr.sources(design)]]
         # HDLPDES_SEED_FROM=<build dir of another spec of the same design>: start from its
@@ -2226,10 +2226,17 @@ class Split:
             return None
         mn = self.cls[p]
         ck = {self.pname[(p, r[1])] for r in self.pin[p] if r[0] == "clock"}
-        names = re.findall(r"__Vtrigprevexpr___TOP__(\w+?)__0;", header)
+        # (Verilator 5.050+ keeps one previous value per region that watches a clock:
+        # __Vtrigprevexpr___TOP__clk__0 for ico, __1 for act, ...; all must be updated)
+        vars_ = re.findall(r"__Vtrigprevexpr___TOP__((\w+?)__\d+);", header)
+        names = sorted({nm for _, nm in vars_})
+        # other input ports: a fall is skipped only when no data input changed, so their
+        # previous values (Verilator 5.050+ keeps one per input port for its ico change
+        # detection) are still current
+        ins = {self.pname.get((p, r[1])) for r in self.pin[p]}
         taint = None
         for nm in names:
-            if nm in ck:
+            if nm in ck or nm in ins:
                 continue
             m = re.fullmatch(re.escape(mn) + r"__DOT__(n\d+)", nm)
             if not m:
@@ -2238,7 +2245,7 @@ class Split:
                 taint = self._clock_comb(p)
             if any(isinstance(x, int) and x in taint for x in self.netbits[p].get(m.group(1), [])):
                 return None
-        return sorted(ck)
+        return sorted((v, nm) for v, nm in vars_ if nm in ck)
 
     # flops whose output changes only at a clock edge (other inputs are sampled)
     EDGE = {"$dff", "$dffe", "$sdff", "$sdffe", "$sdffce"}
@@ -3742,7 +3749,7 @@ class Split:
                 # nothing changed but the clocks falling: update the clocks' previous values
                 # instead of running eval() (see _skip_fall)
                 L += ['      if (e && !up && !pend && !d) {'] + \
-                    [f'        top.rootp->__Vtrigprevexpr___TOP__{c}__0 = top.{c};' for c in skip] + \
+                    [f'        top.rootp->__Vtrigprevexpr___TOP__{v} = top.{c};' for v, c in skip] + \
                     ['        if (prof) evn[3]++;', '      } else if (e && !up) { EV(3); pend = d = false; }']
             else:
                 L += ['      if (e && !up) { EV(3); pend = d = false; }']
@@ -3802,13 +3809,17 @@ class Split:
             md = os.path.join(self.dir, f"obj_{mn}")
             VTHREADS = max(vthreads(p) for p in range(self.k) if self.cls[p] == mn)
             srcs = [vf] + (vr.sources(self.design) if self.mode == "rtl" else [])
-            cmd = ["verilator", "--cc", "-O3", "--x-assign", "fast", "--x-initial", "fast", "--noassert",
+            cmd = [vr.VERILATOR, "--cc", "-O3", "--x-assign", "fast", "--x-initial", "fast", "--noassert",
                    "-Wno-fatal", "-Wno-lint", "-Wno-style", "--top-module", mn, "--Mdir", md,
                    "-CFLAGS", CFLAGS] + (["--threads", str(VTHREADS)] if VTHREADS > 1 else []) + \
                 [f"+define+{x}" for x in vr.defines(self.design)] + srcs
             lib, stamp = os.path.join(md, f"V{mn}__ALL.a"), os.path.join(md, "cmd.txt")
-            icog = os.environ.get("HDLPDES_ICOGATE", "1") != "0"   # HDLPDES_ICOGATE=0 disables
+            # HDLPDES_ICOGATE=0 disables; Verilator 5.050 and later gate the ico region themselves
+            icog = os.environ.get("HDLPDES_ICOGATE", "1" if vr.vversion() < (5, 50) else "0") != "0"
             ng = NBAGATE and VTHREADS == 1
+            if ng and vr.vversion() >= (5, 50):
+                # nbagate needs the logic in functions of their own (5.050+ inlines small ones)
+                cmd.insert(cmd.index("-O3") + 1, "-fno-inline-cfuncs")
             key = " ".join(cmd) + (" +icogate" if icog else "") + \
                 (" +nbagate:" + hashlib.sha1(open(nbagate.__file__, "rb").read()).hexdigest()[:12] if ng else "") + \
                 "\n" + open(vf).read()
@@ -3833,7 +3844,7 @@ class Split:
                 log(f"{mn}: " + msg)
                 if "skipped" in msg:
                     print(f"{mn}: {msg}", file=sys.stderr)
-            sh(["make", "-s", "-C", md, "-f", f"V{mn}.mk", "-j", "4", f"V{mn}__ALL.a"])
+            sh(["make", "-s", "-C", md, "-f", f"V{mn}.mk", "-j", str(len(os.sched_getaffinity(0))), f"V{mn}__ALL.a"])
             open(stamp, "w").write(key)
             objs.append((md, lib))
         self.gated = self._gated()

@@ -32,6 +32,34 @@ SOURCES = {
     "systolic16": [f"{RTL}/systolic16.v", f"{RTL}/systolic_array.v"],
 }
 BUILD = os.path.join(ROOT, "build", "verilator")
+# Which Verilator (HDLPDES_VERILATOR=path of a verilator executable; default the one on
+# PATH). Builds with another Verilator go in directories of their own (suffix vtag()).
+VERILATOR = os.environ.get("HDLPDES_VERILATOR", "verilator")
+_VI = {}
+
+
+def vinfo():
+    """(version string, include directory) of the selected Verilator."""
+    if not _VI:
+        ver = subprocess.run([VERILATOR, "--version"], capture_output=True, text=True).stdout.split()
+        root = subprocess.run([VERILATOR, "--getenv", "VERILATOR_ROOT"], capture_output=True,
+                              text=True).stdout.strip()
+        _VI["ver"] = ver[1] if len(ver) > 1 else "?"
+        _VI["rev"] = ver[-1] if len(ver) > 3 else ""
+        _VI["inc"] = os.path.join(root, "include") if root else "/usr/share/verilator/include"
+    return _VI["ver"], _VI["inc"]
+
+
+def vversion():
+    """(major, minor) of the selected Verilator."""
+    return tuple(int(x) for x in vinfo()[0].split(".")[:2])
+
+
+def vtag():
+    """Build directory suffix: "" for the default Verilator, else e.g. _v5055."""
+    if "HDLPDES_VERILATOR" not in os.environ:
+        return ""
+    return "_v" + vinfo()[0].replace(".", "")
 ROCKET = os.path.join(ROOT, "designs", "third_party", "rocket")
 ROCKET_CFG = {"rocket_s4": "small_4_1", "rocket_s8": "small_8_1"}   # tools/gen_rocket.py
 # Designs without an hdlpdes netlist (too large for the interpreter): ports come from the
@@ -210,7 +238,7 @@ def testbench(design):
 
 def build(design, threads, noinline=False):
     """noinline: --inline-mult 1, so module instances share code (smaller i-cache footprint)."""
-    d = os.path.join(BUILD, f"{design}_t{threads}{'_ni' if noinline else ''}")
+    d = os.path.join(BUILD, f"{design}_t{threads}{'_ni' if noinline else ''}{vtag()}")
     exe = os.path.join(d, f"V{design}")
     srcs = sources(design)
     deps = srcs + [os.path.abspath(__file__)] + ([netlist(design)] if has_netlist(design) else [])
@@ -219,7 +247,7 @@ def build(design, threads, noinline=False):
     os.makedirs(d, exist_ok=True)
     tb = os.path.join(d, "tb.cpp")
     open(tb, "w").write(testbench(design))
-    cmd = ["verilator", "--cc", "--exe", "--build", "-j", "4", "-O3", "--x-assign", "fast",
+    cmd = [VERILATOR, "--cc", "--exe", "--build", "-j", "4", "-O3", "--x-assign", "fast",
            "--x-initial", "fast", "--noassert", "-Wno-fatal", "-Wno-lint", "-Wno-style",
            "--top-module", design, "--Mdir", d, "-CFLAGS", "-O2 -march=native"]
     if threads > 1:
