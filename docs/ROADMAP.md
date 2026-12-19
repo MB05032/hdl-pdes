@@ -1153,6 +1153,10 @@ results compared at the transaction level.
       | base | 16,575/s | 0.78× | 0.96× | **1.32×** |
 
       On one core, gated cry3n runs base at 12.7k, 2.11× master 1T (6.0k).
+    - *CPU partition ungated* (`HDLPDES_NBAGATE=1,1,0`; second session, all quiet, exact over
+      1M cycles on all five): crypto 1.51×, periph 1.38×, cpu 1.52×, base 1.42×, idle 2.21×,
+      against 1.31–1.34× and 5.56× all gated in the same session. Gating p2 pays only when
+      the CPU sleeps.
     - *Synthetic designs:* master is slower than 5.032 on clksoc_c8 and mdsoc_4x2 (both
       picorv32-based; 1T 71k vs 90k, 171k vs 214k) and 2.8× faster on systolic16. Best split
       against best Verilator of either version: clksoc_c8 1.79×, mdsoc_4x2 4.47×, systolic16
@@ -1160,6 +1164,8 @@ results compared at the transaction level.
   - *Next.*
     - Move more off cry3n's CPU partition (p2 is still 2.4× p1). The fourth core is unused:
       p2 on 2 Verilator threads ungated (115k on one thread) with p0/p1 gated is a candidate.
+    - Gate per function or switch at run time by measured idleness, so that one setting
+      serves both busy and sleeping workloads.
     - Why master's clksoc_c8 and mdsoc_4x2 models are slower than 5.032's.
     - Optimistic run-ahead. Gated partitions are much cheaper per cycle, so they wait
       more. At 4 partitions, the prototype's model gives optimistic execution 1.8–2.1×

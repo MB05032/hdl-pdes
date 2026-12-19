@@ -23,17 +23,20 @@ won it back. Rocket remains a loss:
 
 | design | hdlpdes split (4 cores) | best Verilator | split vs best Verilator |
 |---|---|---|---|
-| OpenTitan Earl Grey, 4 active workloads (`ot_eg`)¹ | 21.9k–22.3k cycles/s | 16.4k–16.6k (master, 4 threads) | **1.32–1.36×** |
-| Earl Grey, `idle` workload (WFI, timer wakeups)¹ | 97.0k cycles/s | 17.5k (master, 4 threads) | **5.54×** |
+| OpenTitan Earl Grey, 4 active workloads (`ot_eg`)¹ | 23.3k–25.4k cycles/s | 16.6k–16.8k (master, 4 threads) | **1.38–1.52×** |
+| Earl Grey, `idle` workload (WFI, timer wakeups)¹ | 97.9k cycles/s | 17.6k (master, 4 threads) | **5.56×** |
 | Rocket Chip, 4 tiles (`rocket_s4`)² | 142.8k cycles/s | 169.1k (master, 4 threads) | 0.84× |
 | `clksoc_c8`: 4 dies on gated, divided, DFS and muxed clocks³ | 176k cycles/s | 98.7k (5.032, 2 threads) | **1.79×** |
 | `mdsoc_4x2`: 4 dies × 2 picorv32, equal clocks³ | 1.10M cycles/s | 245k (5.032, 2 threads) | **4.47×** |
 | `systolic16`: 16×16 MAC array, row bands³ | 1.75M cycles/s | 1.35M (master, 2 threads) | **1.29×** |
 
-¹ `designs/specs/ot_eg_cry3n.json` with change-gated functions (`HDLPDES_NBAGATE=1`): three
-single-threaded partitions compiled with Verilator master, on 3 of the 4 cores. Rates are steady
-state, cycles 150k–1M, after boot. Without gating the same flow ties Verilator (0.96–0.98×, `idle`
-1.09×). On one core the gated split runs 2.11× Verilator master's single thread.
+¹ `designs/specs/ot_eg_cry3n.json` with change-gated functions: three single-threaded partitions
+compiled with Verilator master, on 3 of the 4 cores. On the active workloads the CPU partition runs
+ungated (`HDLPDES_NBAGATE=1,1,0`); on `idle` all three are gated (`HDLPDES_NBAGATE=1`). This is a
+run-time choice in the same binary. All gated, the active workloads run 1.31–1.34×; with the CPU
+partition ungated, `idle` runs 2.21×. Rates are steady state, cycles 150k–1M, after boot. Without
+gating the same flow ties Verilator (0.96–0.98×, `idle` 1.09×). On one core the gated split runs
+2.11× Verilator master's single thread.
 ² Split compiled with 5.032 (with master: 137.5k, 0.81×). Four tiles and the L2 are five units of
 about equal cost on four cores, so one partition always carries two of them. Gating does not help.
 ³ The split and Verilator 5.032 ran in one session, Verilator master in another session the same day.
@@ -65,7 +68,7 @@ in the same session, because Verilator's own rate drifts by about 4% between ses
   196k ungated. `cry3n` therefore moves the quiet blocks out of the CPU partition and into them:
   flash control, the I/O peripherals, the PLIC, the debug module and the always-on timers. The
   CPU partition keeps Ibex, the crossbars, the memories and the clock, reset and power managers,
-  and it is still the busiest of the three. Partitioning alone, without gating, now only ties
+  and it is still the busiest of the three. It runs faster ungated, except on `idle`. Partitioning alone, without gating, now only ties
   current Verilator (0.96–0.98×), whose own threads scale 2.8× from 1 to 4 on this design.
 - **Rocket** was the clearest win against 5.032 (1.61×) and is now a loss (0.84×). Verilator master
   runs it 2.1× faster than 5.032 did, and the split cannot be balanced well enough on 4 cores (see
@@ -222,17 +225,19 @@ exclusive lease per workload. The steady-state rate is 850k / (median time for 1
 150k), cycles 150k–1M, by which point every workload is in its main loop (`crypto` finishes setup at
 54k cycles, the first `base` iteration ends at 145k). Spreads were 0.3–3.9%.
 
-| workload | what runs | best Verilator, steady | Verilator 5.054 4T | split, ungated (cry3e0, 1 + 1 + 2 threads) | **split, gated (cry3n, 3 threads)** |
-|---|---|---|---|---|---|
-| `crypto` | AES, KMAC, HMAC, CSRNG, OTBN every iteration | 16.6k cycles/s | 0.78× | 0.98× | **1.32×** |
-| `periph` | fast UART with RX, GPIO, peripheral-crossbar reads | 16.4k | 0.79× | 0.97× | **1.36×** |
-| `cpu` | SRAM sorting only | 16.6k | 0.78× | 0.97× | **1.34×** |
-| `idle` | WFI with timer wakeups | 17.5k | 0.76× | 1.09× | **5.54×** |
-| `base` | boot, sort, SHA-256, timer, GPIO, UART | 16.6k | 0.78× | 0.96× | **1.32×** |
+| workload | what runs | best Verilator, steady | Verilator 5.054 4T | split, ungated (cry3e0, 1 + 1 + 2 threads) | split, cry3n, all gated | **split, cry3n, CPU partition ungated** |
+|---|---|---|---|---|---|---|
+| `crypto` | AES, KMAC, HMAC, CSRNG, OTBN every iteration | 16.6k cycles/s | 0.78× | 0.98× | 1.32× | **1.51×** |
+| `periph` | fast UART with RX, GPIO, peripheral-crossbar reads | 16.4k | 0.79× | 0.97× | 1.36× | **1.38×** |
+| `cpu` | SRAM sorting only | 16.6k | 0.78× | 0.97× | 1.34× | **1.52×** |
+| `idle` | WFI with timer wakeups | 17.5k | 0.76× | 1.09× | **5.54×** | 2.21× |
+| `base` | boot, sort, SHA-256, timer, GPIO, UART | 16.6k | 0.78× | 0.96× | 1.32× | **1.42×** |
 
-Both splits are compiled with Verilator master. Over the first 150k cycles the gated split is
+All splits are compiled with Verilator master and run on 3 threads (the ungated one on 4 cores).
+The last column comes from a second session with Verilator measured again (16.6–17.6k); all-gated
+cry3n gave 1.31–1.34× and 5.56× there. Over the first 150k cycles the all-gated split is
 1.42–1.47× (`idle` 3.16×). cry3n is exact against monolithic Verilator over 1M cycles on all five
-workloads. On one core it runs `base` at 12.7k cycles/s, 2.11× Verilator master's single thread
+workloads, both all gated and with the CPU partition ungated. On one core it runs `base` at 12.7k cycles/s, 2.11× Verilator master's single thread
 (6.0k).
 
 How the gated split was found:
@@ -243,7 +248,8 @@ How the gated split was found:
 | cry3e0 compiled with master, ungated (1 + 1 + 2 Verilator threads) | 0.93–0.99× |
 | cry3e0 compiled with master, gated | 0.80× |
 | `cry3m`: flash control and the I/O peripherals moved from the CPU partition to the gated crypto partitions | 1.21× |
-| `cry3n`: also the PLIC, debug module, always-on timer, sensor control and retention SRAM | **1.32×** |
+| `cry3n`: also the PLIC, debug module, always-on timer, sensor control and retention SRAM | 1.32× |
+| cry3n with the CPU partition ungated (`HDLPDES_NBAGATE=1,1,0`) | **1.42×** |
 
 With master, gating cry3e0 cut the crypto partitions from 131k and 115k TSC per cycle to 12k and
 17k, so they idled half the time while the CPU partition (204k gated, 185k ungated on 2 threads)
@@ -440,7 +446,7 @@ HDLPDES_NBAGATE=auto python3 tools/gsplit.py bench ot_eg inst:designs/specs/ot_e
 # the current best: cry3n, gated, compiled with another Verilator (built in ot_eg_cry3n_inst_v5055_gated)
 export HDLPDES_VERILATOR=~/opt/verilator-master/bin/verilator
 HDLPDES_NBAGATE=1 python3 tools/gsplit.py xcheck ot_eg inst:designs/specs/ot_eg_cry3n.json 150000 --threads 3
-HDLPDES_NBAGATE=1 build/gsplit/ot_eg/ot_eg_cry3n_inst_v5055_gated/Vsplit 1000000 1 - 3 1
+HDLPDES_NBAGATE=1,1,0 build/gsplit/ot_eg/ot_eg_cry3n_inst_v5055_gated/Vsplit 1000000 1 - 3 1   # gate p0, p1
 ```
 
 `HDLPDES_VTHREADS=1,1,2` with 3 runtime threads needs 4 free cores. Both the runtime and
