@@ -13,29 +13,37 @@
 Every run is checked cycle by cycle against monolithic Verilator, and the results below come only
 from runs that matched.
 
-The goal was a measured win over the **best** Verilator configuration (1 thread or N threads) on a
-recognizable design. That goal has been met on real SoCs. On the hardest one, Earl Grey, the margin was
-narrow until change-gated functions (opt-in), which skip logic whose inputs have not changed:
+The goal is a measured win over the **best** Verilator configuration on a recognizable design.
+"Best" is the fastest of Verilator 5.032, 5.054 (the latest release) and master (5.055-devel,
+3dd6e3d), each at 1, 2 or 4 threads, with master's `threads_group` hints where they help. Current
+Verilator is 2–3.6× faster than 5.032 on the two real SoCs. That erased every earlier SoC win, which
+had been measured against 5.032 (see the history tables under [Detailed results](#detailed-results)).
+Recompiling the partitions with Verilator master and repartitioning Earl Grey for change gating
+won it back. Rocket remains a loss:
 
 | design | hdlpdes split (4 cores) | best Verilator | split vs best Verilator |
 |---|---|---|---|
-| Rocket Chip, 4 tiles (`rocket_s4`) | 129.3k cycles/s | 80.3k (4 threads) | **1.61×** |
-| Rocket Chip, 8 tiles (`rocket_s8`)¹ | 62.3k cycles/s | 47.1k (4 threads) | **1.32×** |
-| OpenTitan Earl Grey, 5 workloads (`ot_eg`) | 5.1k–6.4k cycles/s | 4.6k–5.8k (4 threads) | **1.07–1.10×** |
-| Earl Grey, change-gated functions² | 8.5k–37.8k cycles/s | 4.6k–5.9k (4 threads) | **1.86–6.41×** |
-| `clksoc_c8`: 4 dies on gated, divided, DFS and muxed clocks | 134k cycles/s | 104k (2 threads) | **1.29×** |
-| `mdsoc_4x2`: 4 dies × 2 picorv32, equal clocks | 5.0× Verilator 1T | 1.14× Verilator 1T | **4.4×** |
-| `systolic16`: 16×16 MAC array, row bands | 3.6× Verilator 1T | 1.68× Verilator 1T | **2.1×** |
+| OpenTitan Earl Grey, 4 active workloads (`ot_eg`)¹ | 21.9k–22.3k cycles/s | 16.4k–16.6k (master, 4 threads) | **1.32–1.36×** |
+| Earl Grey, `idle` workload (WFI, timer wakeups)¹ | 97.0k cycles/s | 17.5k (master, 4 threads) | **5.54×** |
+| Rocket Chip, 4 tiles (`rocket_s4`)² | 142.8k cycles/s | 169.1k (master, 4 threads) | 0.84× |
+| `clksoc_c8`: 4 dies on gated, divided, DFS and muxed clocks³ | 176k cycles/s | 98.7k (5.032, 2 threads) | **1.79×** |
+| `mdsoc_4x2`: 4 dies × 2 picorv32, equal clocks³ | 1.10M cycles/s | 245k (5.032, 2 threads) | **4.47×** |
+| `systolic16`: 16×16 MAC array, row bands³ | 1.75M cycles/s | 1.35M (master, 2 threads) | **1.29×** |
 
-¹ Measured before change-gated ico (below), which added 5.6% on `rocket_s4`.
-² `HDLPDES_NBAGATE`: the same split with three single-threaded partitions, on 3 of the 4 cores. Rates
-are steady state, cycles 150k–1M, after boot (the CPU starts at ~50k cycles). Most of the gain is
-the gating itself: on one core the gated split already runs 1.24–3.81× Verilator 4T.
+¹ `designs/specs/ot_eg_cry3n.json` with change-gated functions (`HDLPDES_NBAGATE=1`): three
+single-threaded partitions compiled with Verilator master, on 3 of the 4 cores. Rates are steady
+state, cycles 150k–1M, after boot. Without gating the same flow ties Verilator (0.96–0.98×, `idle`
+1.09×). On one core the gated split runs 2.11× Verilator master's single thread.
+² Split compiled with 5.032 (with master: 137.5k, 0.81×). Four tiles and the L2 are five units of
+about equal cost on four cores, so one partition always carries two of them. Gating does not help.
+³ The split and Verilator 5.032 ran in one session, Verilator master in another session the same day.
+The fastest split was the one compiled with 5.032 in all three cases: master is slower than 5.032 on
+clksoc_c8 and mdsoc_4x2 (1 thread: 71k against 90k, 171k against 214k) and much faster on
+systolic16 (1.27M against 448k).
 
 All measurements ran on a 4-core Intel i5-3450 (Ivy Bridge, no SMT, 1 MiB L2 total, 6 MiB L3) with
-16 GB of RAM, under an exclusive CPU lease, using Verilator 5.032. Ratios are medians of 3–7 runs,
-with Verilator measured in the same session, because Verilator's own rate drifts by about 4% between
-sessions.
+16 GB of RAM, under an exclusive CPU lease. Ratios are medians of 3–5 runs, with Verilator measured
+in the same session, because Verilator's own rate drifts by about 4% between sessions.
 
 ## Contents
 
@@ -51,35 +59,28 @@ sessions.
 
 ## What the numbers mean
 
-- **Rocket** is where the approach clearly wins. A 4-tile Rocket SoC split at tile boundaries runs
-  1.61× faster than Verilator's own 4-thread mode. Partitions communicate through TileLink
-  buffers, and combinational ready/valid paths through the crossbar re-evaluate only when a value
-  actually changes.
-- **Earl Grey** is the hard case. It is a real multi-clock SoC: clkmgr makes six clocks with root and
-  per-block gates, and Verilator's own threads scale 2.2× on it. The best split
-  (`designs/specs/ot_eg_cry3e0.json`) has three partitions on 1 + 1 + 2 Verilator threads. It beats
-  Verilator 4T on all five workloads by 7–10%. It took several steps to get there:
-  - per-bit boundary analysis;
-  - derived-clock phases;
-  - need sets;
-  - change-gated ico.
-
-  **Change-gated functions** (opt-in) change the picture. Only about 0.2% of Earl Grey's state
-  changes in a cycle. Skipping the logic functions whose inputs did not change makes the same split,
-  with single-threaded partitions, 1.9–3.9× Verilator 4T. Most of that is the gating, not
-  parallelism. On one core the gated split is already 1.27–2.38× Verilator 4T. The same rewrite
-  speeds up a monolithic model too: in the prototype, a gated monolith on one core ran within 10% of
-  the gated split on one core. Three threads add 1.3–1.6× over one.
-- **The synthetic multi-die designs** show the upper end. When dies are decoupled, per-partition
-  compilation alone gives about 1.45×, because one die's code is shared by all dies. Parallel scaling
-  adds the rest.
+- **Earl Grey** wins through change gating plus a partition shaped for it. Only about 0.2% of
+  Earl Grey's state changes in a cycle. Skipping the logic functions whose inputs did not change
+  makes the crypto partitions cheap: on `base`, 14k and 50k TSC per cycle gated against 166k and
+  196k ungated. `cry3n` therefore moves the quiet blocks out of the CPU partition and into them:
+  flash control, the I/O peripherals, the PLIC, the debug module and the always-on timers. The
+  CPU partition keeps Ibex, the crossbars, the memories and the clock, reset and power managers,
+  and it is still the busiest of the three. Partitioning alone, without gating, now only ties
+  current Verilator (0.96–0.98×), whose own threads scale 2.8× from 1 to 4 on this design.
+- **Rocket** was the clearest win against 5.032 (1.61×) and is now a loss (0.84×). Verilator master
+  runs it 2.1× faster than 5.032 did, and the split cannot be balanced well enough on 4 cores (see
+  the footnote above). Rocket's cores change state every cycle, so gating has little to skip.
+- **The synthetic multi-die designs** show the upper end. When dies are decoupled, the split scales
+  almost linearly: `mdsoc_4x2` runs 1.16× Verilator on one thread (one die's code is shared by all
+  dies) and 5.11× on four.
 - **Where the approach does not win:**
   - dense lockstep dataflow cut badly (systolic16 with METIS: 0.7×);
   - partitions compiled from re-synthesized netlists instead of source RTL (0.04–0.24×);
   - multi-process TCP runs on one machine without lookahead (more than 100× slower than threads);
   - optimism on compute-bound splits (neutral to slightly slower);
   - change gating on small or coarse partitions (Rocket, clksoc, mdsoc: 1.1–2.5× slower per
-    partition), which the profile therefore leaves ungated.
+    partition), which the profile therefore leaves ungated;
+  - Rocket against current Verilator (0.84×), and Earl Grey without change gating (0.96–0.98×).
 
   All the work so far ran on a 4-core machine, so scaling beyond 4 cores is untested.
 
@@ -108,13 +109,17 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
     to that same partition.
   - *Expansion:* a clock manager that clocks its own registers with its divided clocks is expanded.
   - *Duplication:* a flop-free clock mux is copied into the partitions that use it.
-- **Change-gated ico** (`tools/icogate.py`). Verilator 5.032 reruns a model's whole
+- **Verilator version** (`HDLPDES_VERILATOR`, default the `verilator` on the path). A build with
+  another Verilator gets a directory of its own (suffix `_v<version>`). The runtime and both
+  post-processing passes handle the code of 5.032 and of 5.050 and later.
+- **Change-gated ico** (`tools/icogate.py`, Verilator 5.032 only). Verilator 5.032 reruns a model's whole
   input-combinational region on every `eval()`. The gate post-processes the generated C++ and slices
   the ico code per statement. Inputs whose forward cone is at most 1% of the region are "small". When
   no "big" input changed since the last eval, the first ico iteration runs only the small inputs'
   slice. The slice is a forward/backward fixpoint, so multiply-written values such as FSM defaults
   stay exact. On Earl Grey's OTBN partition this cut 494k to 333k TSC per cycle; on Rocket it added
-  5.6%.
+  5.6%. Verilator 5.050 and later detect input changes per input themselves, so the pass is off
+  for them.
 - **Change-gated functions** (`tools/nbagate.py`, `HDLPDES_NBAGATE`, off by default). Verilator
   runs every logic function whose trigger fired, whether or not anything it reads has changed. On
   Earl Grey about 0.2% of the state words change in a cycle. The rewrite runs a function only if a
@@ -125,7 +130,10 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
     Values are laid out by the set of functions that write them, so a function's outputs are a few
     runs of 32-byte blocks. Writes to memories over 2 KB set a flag instead.
   - Act triggers are evaluated per group that shares previous-value variables, and only for groups
-    whose inputs changed.
+    whose inputs changed (5.032 only; on 5.050 and later all act triggers are evaluated).
+  - On 5.050 and later the evaluation loop is in Verilator's runtime library. The gate is entered
+    from the generated region functions, the ports are made plain members of the model, and the
+    partition is verilated with `-fno-inline-cfuncs` so that the logic stays in separate functions.
   - Both evaluation paths are kept and chosen per partition at run time. `gsplit.py profile` with
     the flag measures both and saves the cheaper one per partition. Small, busy partitions are
     slower gated.
@@ -137,7 +145,7 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
 
 ## Cross-partition messaging
 
-This section describes the best Earl Grey split, `ot_eg_cry3e0`, as a concrete example.
+This section describes an ungated Earl Grey split, `ot_eg_cry3e0`, as a concrete example.
 
 **Channels.**
 - Boundary bits are grouped into channels keyed by (sender, receiver, phase): 20 channels and
@@ -199,8 +207,53 @@ runs through the 2-thread partition p2 (CPU, crossbars, peripherals).
 
 Earl Grey is built at release `Earlgrey-PROD-M6` from OpenTitan's Verilator chip top
 (`tools/gen_ot.py`). The workloads are our own ROM programs (`designs/ot/sw/wl/`), swapped without
-a rebuild (`tools/ot_workload.py`). Runs were 400k cycles each, median of 3, against Verilator 4T,
-which is the best Verilator configuration on every workload (1T 2.2–2.5k, 2T 3.3–3.9k, 4T 4.6–5.9k
+a rebuild (`tools/ot_workload.py`).
+
+**Against current Verilator (December 2026).** Verilator master was built from source (3dd6e3d,
+5.055-devel), as was the latest release, 5.054. Both match 5.032 cycle for cycle on Earl Grey. The
+best Verilator configuration is master on 4 threads with `threads_group` hints for the large IP
+blocks (OTBN, AES, KMAC, HMAC, Ibex, CSRNG, entropy source, EDNs, keymgr, OTP, alert handler, LC,
+flash control). It reaches 16.4–17.5k cycles/s. On one thread master runs 6.0k, 3 threads 12.4k,
+4 threads without hints 15.4k, with a thread profile (PGO) 16.6k, and pinned to cry3e0's grouping
+13.3k. Verilator 5.032 4T ran 4.7–6.1k.
+
+Each configuration ran for 150k and for 1M cycles, 3 times each, rotating the order, with one
+exclusive lease per workload. The steady-state rate is 850k / (median time for 1M − median time for
+150k), cycles 150k–1M, by which point every workload is in its main loop (`crypto` finishes setup at
+54k cycles, the first `base` iteration ends at 145k). Spreads were 0.3–3.9%.
+
+| workload | what runs | best Verilator, steady | Verilator 5.054 4T | split, ungated (cry3e0, 1 + 1 + 2 threads) | **split, gated (cry3n, 3 threads)** |
+|---|---|---|---|---|---|
+| `crypto` | AES, KMAC, HMAC, CSRNG, OTBN every iteration | 16.6k cycles/s | 0.78× | 0.98× | **1.32×** |
+| `periph` | fast UART with RX, GPIO, peripheral-crossbar reads | 16.4k | 0.79× | 0.97× | **1.36×** |
+| `cpu` | SRAM sorting only | 16.6k | 0.78× | 0.97× | **1.34×** |
+| `idle` | WFI with timer wakeups | 17.5k | 0.76× | 1.09× | **5.54×** |
+| `base` | boot, sort, SHA-256, timer, GPIO, UART | 16.6k | 0.78× | 0.96× | **1.32×** |
+
+Both splits are compiled with Verilator master. Over the first 150k cycles the gated split is
+1.42–1.47× (`idle` 3.16×). cry3n is exact against monolithic Verilator over 1M cycles on all five
+workloads. On one core it runs `base` at 12.7k cycles/s, 2.11× Verilator master's single thread
+(6.0k).
+
+How the gated split was found:
+
+| step (`base`, steady, vs best Verilator) | |
+|---|---|
+| cry3e0 gated, compiled with 5.032 (the earlier best) | 0.53× |
+| cry3e0 compiled with master, ungated (1 + 1 + 2 Verilator threads) | 0.93–0.99× |
+| cry3e0 compiled with master, gated | 0.80× |
+| `cry3m`: flash control and the I/O peripherals moved from the CPU partition to the gated crypto partitions | 1.21× |
+| `cry3n`: also the PLIC, debug module, always-on timer, sensor control and retention SRAM | **1.32×** |
+
+With master, gating cry3e0 cut the crypto partitions from 131k and 115k TSC per cycle to 12k and
+17k, so they idled half the time while the CPU partition (204k gated, 185k ungated on 2 threads)
+set the pace. Moving quiet blocks into the gated partitions fixes that balance. In cry3n the CPU
+partition (Ibex, crossbars, memories, clock, reset and power managers) is still the busiest: 121k
+TSC per cycle gated, 115k ungated, against 14k and 50k for the other two.
+
+**History: against Verilator 5.032.** All results in the rest of this section were measured against
+Verilator 5.032, the Debian package. Runs were 400k cycles each, median of 3, against Verilator 4T,
+which was the best 5.032 configuration on every workload (1T 2.2–2.5k, 2T 3.3–3.9k, 4T 4.6–5.9k
 cycles/s; cry3e0 runs 5.1k on `crypto` to 6.4k on `idle`):
 
 | workload | what runs | cry3c, ico ungated | cry3c, ico gated | **cry3e0, gated** |
@@ -213,8 +266,8 @@ cycles/s; cry3e0 runs 5.1k on `crypto` to 6.4k on `idle`):
 
 The ungated column comes from a separate session from the two gated columns.
 
-Earl Grey took several steps to reach parity and then a win. Each row is a different split or
-runtime change:
+Earl Grey took several steps to reach parity with Verilator 5.032 and then a win. Each row is a
+different split or runtime change:
 
 | step | vs Verilator 4T |
 |---|---|
@@ -227,7 +280,7 @@ runtime change:
 | rebalanced with gated costs (`cry3e0`) | **1.07–1.10×** |
 | change-gated functions, single-threaded partitions (opt-in) | **1.86–6.41×** |
 
-**Change-gated functions** (`HDLPDES_NBAGATE`, `tools/nbagate.py`). The gated split is cry3e0 with
+**Change-gated functions against 5.032** (`HDLPDES_NBAGATE`, `tools/nbagate.py`). The gated split is cry3e0 with
 every partition on one Verilator thread, on 3 runtime threads. The profile chose gating for all
 three partitions. All five workloads are exact against Verilator over 1M cycles.
 
@@ -267,7 +320,26 @@ among good candidates still takes a build and a measurement. See
 
 These are pre-generated multicore Rocket Chip SoCs (LiteX configurations) with a synthesizable harness
 (`tools/gen_rocket.py`). They are partitioned at module instances; the best `rocket_s4` partition is
-`designs/specs/rocket_s4_008.json`. All runs used 4 threads and every one was exact:
+`designs/specs/rocket_s4_008.json`.
+
+**Against current Verilator.** Steady state, cycles 300k–1.5M, 3 runs each, in exclusive leases on
+two consecutive days (the 5.032 and plain-master rows are from the first):
+
+| configuration | cycles/s | vs best Verilator |
+|---|---|---|
+| Verilator 5.032, 4 threads | 80.2k | 0.47× |
+| Verilator 5.054, 4 threads | 153.6k | 0.91× |
+| Verilator master, 4 threads | 143.5k | 0.85× |
+| **Verilator master, 4 threads, `threads_group` on `RocketTile`** | **169.1k** | **1.00×** |
+| split s4_008, compiled with 5.032, 4 threads | 142.8k | 0.84× |
+| split s4_008, compiled with master, 4 threads | 137.5k | 0.81× |
+
+Profiled with master, the two partitions that hold two tiles, or a tile and the L2, take 3.7–3.8G
+TSC per 200k cycles each, the other two 1.2G and 2.3G. With four tiles and the L2 on four cores one
+partition always holds two of them, so no 4-way split can beat about 0.85× here. Gating makes the
+master-compiled split 1.6× slower: 1–9% of the function runs change nothing.
+
+**History: against Verilator 5.032.** All runs used 4 threads and every one was exact:
 
 | step (`rocket_s4`) | cycles/s | vs Verilator 4T |
 |---|---|---|
@@ -291,8 +363,20 @@ costs more than skipping saves, so the profile keeps all four partitions ungated
 
 ### Synthetic multi-die and multi-clock designs
 
-Runs used 4 threads, and speedups are over single-threaded monolithic Verilator
-(`tools/gsplit_suite.sh`):
+Against current Verilator, in cycles/s. Each split and its own Verilator ran in one exclusive
+lease; the 5.032 and master sessions were run on the same day:
+
+| design | Verilator 5.032, 1 / 2 / 4 threads | Verilator master, 1 / 2 / 4 threads | split compiled with 5.032 / master, 4 threads | split vs best Verilator |
+|---|---|---|---|---|
+| `clksoc_c8` | 89.7k / **98.7k** / 81.7k | 71.3k / 80.3k / 83.4k | **176.3k** / 125.9k | **1.79×** |
+| `mdsoc_4x2` (METIS) | 214k / **245k** / 171k | 171k / 153k / 144k | **1.10M** / 802k | **4.47×** |
+| `systolic16` (row bands) | 448k / 693k / 731k | 1.27M / **1.35M** / 1.21M | **1.75M** / 1.56M | **1.29×** |
+
+Every split matched monolithic Verilator. Master is slower than 5.032 on the two designs built from
+picorv32 cores, both monolithic and partitioned.
+
+History, against Verilator 5.032: runs used 4 threads, and speedups are over single-threaded
+monolithic Verilator (`tools/gsplit_suite.sh`):
 
 | design | partition | split | Verilator best |
 |---|---|---|---|
@@ -309,8 +393,9 @@ from 34.5 s to 2.0 s.
 
 ## Quick start
 
-Prerequisites (Debian/Ubuntu): g++ ≥ 11, make, python3, Verilator 5.032 (icogate pattern-matches
-this version's generated code), yosys, iverilog. Earl Grey also needs `riscv64-unknown-elf-gcc`;
+Prerequisites (Debian/Ubuntu): g++ ≥ 11, make, python3, Verilator 5.032 or 5.050 and later
+(the post-processing passes recognise the code of these versions; the results above use 5.032 and
+master built from source), yosys, iverilog. Earl Grey also needs `riscv64-unknown-elf-gcc`;
 `tools/gen_ot.py` fetches OpenTitan, fusesoc (in a venv) and sv2v.
 
 ```sh
@@ -352,6 +437,10 @@ python3 tools/cdcmap.py ot_eg --spec designs/specs/ot_eg_cry3e0.json   # same-st
 HDLPDES_NBAGATE=1 python3 tools/gsplit.py xcheck  ot_eg inst:designs/specs/ot_eg_cry3e0.json 150000 --threads 3
 HDLPDES_NBAGATE=1 python3 tools/gsplit.py profile ot_eg inst:designs/specs/ot_eg_cry3e0.json 20000 --threads 3
 HDLPDES_NBAGATE=auto python3 tools/gsplit.py bench ot_eg inst:designs/specs/ot_eg_cry3e0.json --threads 3
+# the current best: cry3n, gated, compiled with another Verilator (built in ot_eg_cry3n_inst_v5055_gated)
+export HDLPDES_VERILATOR=~/opt/verilator-master/bin/verilator
+HDLPDES_NBAGATE=1 python3 tools/gsplit.py xcheck ot_eg inst:designs/specs/ot_eg_cry3n.json 150000 --threads 3
+HDLPDES_NBAGATE=1 build/gsplit/ot_eg/ot_eg_cry3n_inst_v5055_gated/Vsplit 1000000 1 - 3 1
 ```
 
 `HDLPDES_VTHREADS=1,1,2` with 3 runtime threads needs 4 free cores. Both the runtime and
@@ -365,8 +454,9 @@ Most options are environment variables, read when the split is generated or when
 
 | variable | effect |
 |---|---|
+| `HDLPDES_VERILATOR=path` | the `verilator` executable to compile with (build time; default the one on the path). Builds go in directories of their own, suffix `_v<version>` |
 | `HDLPDES_VTHREADS=a,b,…` | Verilator threads per partition (build time) |
-| `HDLPDES_ICOGATE=0` | disable change-gated ico (on by default) |
+| `HDLPDES_ICOGATE=0` | disable change-gated ico (on by default with 5.032, off with 5.050 and later) |
 | `HDLPDES_NBAGATE=1` (or `a,b,…`, `auto`) | change-gated functions. At build time: a separate `_gated` build whose single-threaded partitions get both evaluation paths. At run time: gated or not, for all partitions or per partition; `auto` is the choice `profile` saved |
 | `HDLPDES_PROF=1` | per-partition eval cost, evals per cycle, idle time, per-channel message and change counts |
 | `HDLPDES_PROCS=a,b,…` | map partitions to processes connected over TCP |

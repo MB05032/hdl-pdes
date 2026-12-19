@@ -1111,9 +1111,56 @@ results compared at the transaction level.
       Upstream has since added change-gated ico (5.050), cheaper evals without waking
       workers (5.054) and instance grouping (`threads_group`, 5.055-devel), so the
       monolithic baseline should be re-measured on a current Verilator.
+  - *Re-baselined against current Verilator* (2026-12-18/19). Verilator 5.054 and master
+    (3dd6e3d, 5.055-devel) built from source match 5.032 cycle for cycle on Earl Grey and
+    Rocket, and run them 2–3.6× faster. Master's generated Earl Grey code is about half the
+    size (1.02M lines against 2.33M; no act-region logic, 706 nba_comb functions against
+    3,712). Best Verilator on Earl Grey: master 4T with `threads_group` on the large IP blocks
+    (16.4–17.5k cycles/s steady; 1T 6.0k; 4T 15.4k; PGO 16.6k; cry3e0-like worker pinning
+    13.3k). On Rocket: master 4T with `threads_group` on `RocketTile`, 169.1k. Every SoC win
+    above was against 5.032 and was gone: cry3e0 gated 0.50–0.59× (idle 2.19×), Rocket 0.85×.
+  - *Partitions compiled with current Verilator* (2026-12-19). `HDLPDES_VERILATOR` picks the
+    verilator; builds get a `_v<version>` directory. Two runtime fixes for 5.050+ code:
+    falling-edge skips must update every previous-value variable of a clock (one per region)
+    and tolerate those of non-clock input ports (ico change detection keeps one per port;
+    without this the Rocket split ran every fall: 452M TSC per 200k cycles on p0). icogate is
+    off on 5.050+ (built in). nbagate has a second code shape: ports flattened out of
+    `__VprimaryPorts`, the gate entered from `eval_sample` and `eval_body__{ico,act,nba}`,
+    guards on trigger arrays, act triggers ungated, `-fno-inline-cfuncs` (costs the ungated
+    path about 5% on Rocket).
+    - *Rocket* (steady 300k–1.5M): split compiled with master 137.5k, with 5.032 142.8k,
+      Verilator master + group 169.1k (0.81–0.84×). Four tiles and the L2 (about 1.85G TSC
+      per 200k cycles each with master) on four partitions: one holds two. Gated it is 1.6×
+      slower (1–9% of function runs change nothing).
+    - *Earl Grey, cry3e0 with master* (base, 150k–400k): ungated 1 + 1 + 2 threads 0.93×,
+      gated 0.80×, gated build with the gate off 0.68×. Gated, p0/p1 cost 12k/17k TSC per
+      cycle (131k/115k ungated) and idle half the time; p2 (CPU, crossbars, peripherals,
+      memories, clock managers) costs 204k gated, 185k ungated on 2 threads.
+    - *Rebalanced for gating:* `cry3m` moves flash control and the I/O peripherals (pinmux,
+      GPIO, I2C ×3, UART ×4, SPI host ×2, SPI device, USB, pattgen, PWM, ADC, sysrst) to the
+      crypto partitions: 1.21× on base. `cry3n` also moves the PLIC, debug module, aon timer,
+      sensor control and retention SRAM: per cycle p0 14k, p1 50k, p2 121k (ungated 166k,
+      196k, 115k). Exact over 1M cycles on all five workloads.
+    - *Full benchmark* (150k and 1M cycles, 3 reps, one exclusive lease per workload, quiet,
+      spreads 0.3–3.9%), steady state against master 4T + groups:
+
+      | workload | best Verilator | 5.054 4T | ungated cry3e0 (master) | **gated cry3n (master)** |
+      |---|---|---|---|---|
+      | crypto | 16,622/s | 0.78× | 0.98× | **1.32×** |
+      | periph | 16,423/s | 0.79× | 0.97× | **1.36×** |
+      | cpu | 16,618/s | 0.78× | 0.97× | **1.34×** |
+      | idle | 17,519/s | 0.76× | 1.09× | **5.54×** |
+      | base | 16,575/s | 0.78× | 0.96× | **1.32×** |
+
+      On one core, gated cry3n runs base at 12.7k, 2.11× master 1T (6.0k).
+    - *Synthetic designs:* master is slower than 5.032 on clksoc_c8 and mdsoc_4x2 (both
+      picorv32-based; 1T 71k vs 90k, 171k vs 214k) and 2.8× faster on systolic16. Best split
+      against best Verilator of either version: clksoc_c8 1.79×, mdsoc_4x2 4.47×, systolic16
+      1.29× (best splits compiled with 5.032 in all three).
   - *Next.*
-    - Rebalance Earl Grey for gated costs. p1 now carries half the eval time, so moving
-      work off it and using the fourth core are the obvious steps.
+    - Move more off cry3n's CPU partition (p2 is still 2.4× p1). The fourth core is unused:
+      p2 on 2 Verilator threads ungated (115k on one thread) with p0/p1 gated is a candidate.
+    - Why master's clksoc_c8 and mdsoc_4x2 models are slower than 5.032's.
     - Optimistic run-ahead. Gated partitions are much cheaper per cycle, so they wait
       more. At 4 partitions, the prototype's model gives optimistic execution 1.8–2.1×
       over one gated partition (1–3 µs per rollback), against 1.6–1.7× for conservative.
