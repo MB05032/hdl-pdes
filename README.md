@@ -22,15 +22,15 @@ narrow until change-gated functions (opt-in), which skip logic whose inputs have
 | Rocket Chip, 4 tiles (`rocket_s4`) | 129.3k cycles/s | 80.3k (4 threads) | **1.61×** |
 | Rocket Chip, 8 tiles (`rocket_s8`)¹ | 62.3k cycles/s | 47.1k (4 threads) | **1.32×** |
 | OpenTitan Earl Grey, 5 workloads (`ot_eg`) | 5.1k–6.4k cycles/s | 4.6k–5.8k (4 threads) | **1.07–1.10×** |
-| Earl Grey, change-gated functions² | 9.2k–22.0k cycles/s | 4.8k–5.7k (4 threads) | **1.91–3.87×** |
+| Earl Grey, change-gated functions² | 8.5k–37.8k cycles/s | 4.6k–5.9k (4 threads) | **1.86–6.41×** |
 | `clksoc_c8`: 4 dies on gated, divided, DFS and muxed clocks | 134k cycles/s | 104k (2 threads) | **1.29×** |
 | `mdsoc_4x2`: 4 dies × 2 picorv32, equal clocks | 5.0× Verilator 1T | 1.14× Verilator 1T | **4.4×** |
 | `systolic16`: 16×16 MAC array, row bands | 3.6× Verilator 1T | 1.68× Verilator 1T | **2.1×** |
 
 ¹ Measured before change-gated ico (below), which added 5.6% on `rocket_s4`.
-² `HDLPDES_NBAGATE`: the same split with three single-threaded partitions, on 3 of the 4 cores; 150k
-cycles. Most of the gain is the gating itself: on one core the gated split already runs 1.27–2.38×
-Verilator 4T.
+² `HDLPDES_NBAGATE`: the same split with three single-threaded partitions, on 3 of the 4 cores. Rates
+are steady state, cycles 150k–1M, after boot (the CPU starts at ~50k cycles). Most of the gain is
+the gating itself: on one core the gated split already runs 1.24–3.81× Verilator 4T.
 
 All measurements ran on a 4-core Intel i5-3450 (Ivy Bridge, no SMT, 1 MiB L2 total, 6 MiB L3) with
 16 GB of RAM, under an exclusive CPU lease, using Verilator 5.032. Ratios are medians of 3–7 runs,
@@ -225,21 +225,28 @@ runtime change:
 | need sets: phases wait only on channels they actually sample | 1.00–1.05× |
 | change-gated ico | 1.05–1.09× |
 | rebalanced with gated costs (`cry3e0`) | **1.07–1.10×** |
-| change-gated functions, single-threaded partitions (opt-in) | **1.91–3.87×** |
+| change-gated functions, single-threaded partitions (opt-in) | **1.86–6.41×** |
 
-**Change-gated functions** (`HDLPDES_NBAGATE`, `tools/nbagate.py`). These runs were 150k cycles,
-median of 3, under an exclusive lease, with Verilator 4T in the same session. The gated split is
-cry3e0 with every partition on one Verilator thread, on 3 runtime threads. The profile chose gating
-for all three partitions. All five workloads are exact against Verilator over 150k cycles.
+**Change-gated functions** (`HDLPDES_NBAGATE`, `tools/nbagate.py`). The gated split is cry3e0 with
+every partition on one Verilator thread, on 3 runtime threads. The profile chose gating for all
+three partitions. All five workloads are exact against Verilator over 1M cycles.
 
-| workload | Verilator 4T | cry3e0 ungated (1 + 1 + 2 Verilator threads) | **cry3e0 gated, 3 threads** | cry3e0 gated, 1 core |
-|---|---|---|---|---|
-| `crypto` | 31.2 s | 1.07× | **1.91×** | 1.27× |
-| `periph` | 29.6 s | 1.09× | **2.10×** | 1.54× |
-| `cpu` | 31.1 s | 1.12× | **2.02×** | 1.54× |
-| `idle` | 26.4 s | 1.11× | **3.87×** | 2.38× |
-| `base` | 31.0 s | 1.11× | **2.02×** | 1.52× |
+Each configuration ran for 150k and for 1M cycles, 3 times each, rotating the order, with one
+exclusive lease per workload and Verilator 4T in the same lease. The steady-state rate is
+850k / (median time for 1M − median time for 150k): cycles 150k–1M, by which point every workload
+is in its main loop (UART timeline: `crypto` finishes setup at 54k cycles, the first `base`
+iteration ends at 145k). Boot flatters gating slightly on the active workloads (first 150k cycles:
+1.99–2.15×) and understates it on `idle`, which sleeps more once it runs.
 
+| workload | Verilator 4T, steady | cry3e0 ungated (1 + 1 + 2 Verilator threads) | gated, 3 threads, first 150k | **gated, 3 threads, steady** | gated, 1 core, steady |
+|---|---|---|---|---|---|
+| `crypto` | 4.57k cycles/s | 1.08× | 1.99× | **1.86×** | 1.24× |
+| `periph` | 4.98k | 1.08× | 2.15× | **2.02×** | 1.59× |
+| `cpu` | 4.61k | 1.11× | 2.04× | **1.92×** | 1.58× |
+| `idle` | 5.91k | 1.10× | 3.89× | **6.41×** | 3.81× |
+| `base` | 4.78k | 1.09× | 2.04× | **1.96×** | 1.58× |
+
+Over whole 1M-cycle runs the gated split is 1.88–2.04× (`idle` 5.82×); spreads were 0.3–2.9%.
 The single-core column is one run per workload. Per partition (TSC per cycle on `base`, gated vs
 ungated): p0 50k vs 413k, p1 187k vs 352k, p2 116k vs 592k. Between 34% and 63% of the function runs
 that remain still change nothing. p1 (AES, KMAC, CSRNG, keymgr) now has 53% of the eval time, so the

@@ -1047,7 +1047,7 @@ results compared at the transaction level.
       (`HDLPDES_OPT=1`, with real rollbacks, e.g. 52 on one clksoc partition) on gated
       clksoc, mdsoc_4x2 and mdsoc_4u builds, with 1 and 4 threads;
     - Earl Grey cry3e0, gated, on all five workloads over 150k cycles with 3 threads, and
-      on `base` with 1 thread;
+      on `base` with 1 thread; with `auto`, on all five over 1M cycles (2026-12-18);
     - Rocket `s4_008`, gated, over 30k cycles with 1 and 4 threads.
   - *Per-partition profile* (TSC per cycle over 20k cycles, gated vs ungated):
     - Earl Grey on `base`, 3 threads: p0 50k vs 413k, p1 187k vs 352k, p2 116k vs 592k.
@@ -1082,6 +1082,35 @@ results compared at the transaction level.
       against 4.57 s on 1 core.
     - One Verilator run on cpu took 40.1 s against 30.8 and 31.1 s for the others; the
       median is unaffected.
+  - *Re-measured past boot* (2026-12-18). The 150k-cycle runs were about one third boot. The
+    CPU starts at ~50k cycles, and the earlier Earl Grey benchmarks used 400k cycles for that
+    reason. Each configuration now ran for 150k and 1M cycles, 3 reps with rotating order,
+    in one exclusive lease per workload (all "quiet"). The steady state is cycles 150k–1M:
+    850k / (median t(1M) − median t(150k)). The UART timeline puts every workload in its main
+    loop by then: `crypto` setup done at 54k, `periph` lines every 9k from 56k, `idle`
+    wakeups every 40k from 90k, `base` and `cpu` iterations of 59k and 74k cycles.
+
+    | workload | Verilator 4T, steady | ungated split | gated 3T, first 150k | **gated 3T, steady** | gated 1 core, steady |
+    |---|---|---|---|---|---|
+    | crypto | 4,571/s | 1.08× | 1.99× | **1.86×** | 1.24× |
+    | periph | 4,978/s | 1.08× | 2.15× | **2.02×** | 1.59× |
+    | cpu | 4,612/s | 1.11× | 2.04× | **1.92×** | 1.58× |
+    | idle | 5,907/s | 1.10× | 3.89× | **6.41×** | 3.81× |
+    | base | 4,783/s | 1.09× | 2.04× | **1.96×** | 1.58× |
+
+    - Boot flatters gating by 4–7% on the active workloads. Verilator's rate barely changes
+      after boot (4.78k → 4.61k on cpu), while the gated split's drops more (9.75k → 8.88k).
+      On `idle` it is the other way: after boot the CPU sleeps most of the time, so gating
+      gains more (3.89× → 6.41×).
+    - Gated function runs per cycle on `base` (first 150k → steady): p0 12.7 → 13.9,
+      p1 7.4 → 4.0, p2 119 → 126; the share that changed nothing stays at 32–36%, 39–40%
+      and 49–50%. The activity profile after boot is close to that of boot, slightly busier.
+    - Spreads were 0.2–2.9% over the 1M-cycle runs. One Verilator 4T run of the first 150k
+      cycles on crypto took 72.5 s against 31.4–31.5 s; the medians are unaffected.
+    - Still against Debian's Verilator 5.032 for both the baseline and the partitions.
+      Upstream has since added change-gated ico (5.050), cheaper evals without waking
+      workers (5.054) and instance grouping (`threads_group`, 5.055-devel), so the
+      monolithic baseline should be re-measured on a current Verilator.
   - *Next.*
     - Rebalance Earl Grey for gated costs. p1 now carries half the eval time, so moving
       work off it and using the fourth core are the obvious steps.
