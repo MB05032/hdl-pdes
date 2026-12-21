@@ -2460,20 +2460,51 @@ class Split:
                     sup |= self._clockitems(m, con["WR_CLK"][w], pol)
             nrd = int(par["RD_PORTS"], 2)
             abits = int(par["ABITS"], 2)
+            own = con["RD_DATA"].index(x) // int(par["WIDTH"], 2)
             for rd in range(nrd):
                 if (int(par["RD_CLK_ENABLE"], 2) >> rd) & 1:
                     pol = (int(par["RD_CLK_POLARITY"], 2) >> rd) & 1
                     if not r:
                         sup |= self._clockitems(m, con["RD_CLK"][rd], pol)
-                else:
+                elif rd == own:                      # a read port depends on its own address only
                     kids += [(y, r) for y in con["RD_ADDR"][rd * abits:(rd + 1) * abits] if isinstance(y, int)]
             return sup, kids
         if t.startswith("$") and any(k in t for k in ("dff", "dlatch", "sr")) and t not in ("$dlatch",):
             sys.exit(f"{m}: unsupported sequential cell {t} ({cn})")
-        for pn, d in c.get("port_directions", {}).items():   # combinational (and latches)
-            if d == "input":
-                kids += [(y, r) for y in con[pn] if isinstance(y, int)]
+        k = self._bitkids(m, cn, opn, x)                     # combinational (and latches)
+        if k is None:
+            k = [y for pn, d in c.get("port_directions", {}).items() if d == "input" for y in con[pn]]
+        kids += [(y, r) for y in k if isinstance(y, int)]
         return sup, kids
+
+    def _bitkids(self, m, cn, opn, x):
+        """The input bits that bit x of output opn of combinational cell cn depends on, for cells whose output
+        bits do not all depend on every input bit; None for the others. Without it, a word-wide mux ties all bits
+        of a bus together: signals that share the bus look like same-cycle loops between partitions."""
+        c = self._modinfo(m)[0]["cells"][cn]
+        t, con, par = c["type"], c["connections"], c.get("parameters", {})
+        bitwise = t in ("$and", "$or", "$xor", "$xnor", "$not", "$pos", "$buf")
+        if not (bitwise or t in ("$add", "$sub", "$neg", "$mux", "$pmux", "$bwmux", "$dlatch")):
+            return None
+        index = self._minfo.setdefault("~index", {}).setdefault((m, cn, opn), {})   # output bit -> position
+        if not index:
+            index.update((b, i) for i, b in enumerate(con[opn]))
+        i = index[x]
+
+        def bit(pn):                                         # bit i of an operand, sign-extended if signed
+            v = con.get(pn, [])
+            return v[i:i + 1] or (v[-1:] if int(par.get(pn + "_SIGNED", "0"), 2) else [])
+        if bitwise:
+            return bit("A") + bit("B")
+        if t in ("$add", "$sub", "$neg"):                    # carries only go up
+            return con["A"][:i + 1] + con.get("B", [])[:i + 1] + bit("A") + bit("B")
+        if t == "$mux":
+            return [con["A"][i], con["B"][i]] + con["S"]
+        if t == "$bwmux":
+            return [con["A"][i], con["B"][i], con["S"][i]]
+        if t == "$pmux":
+            return [con["A"][i]] + con["B"][i::len(con[opn])] + con["S"]
+        return [con["D"][i]] + con["EN"]                     # $dlatch
 
     def _bitsup(self, m, x0, ck):
         """Support of net bit x0 of module m (as _trace(m, [x0], ck)), memoized per net
@@ -3798,6 +3829,9 @@ class Split:
         return out
 
     def build(self):
+        if self.comb_through:                    # (the runtime would silently drop a dependency)
+            sys.exit(f"{self.design} [{os.path.basename(self.dir)}]: not runnable conservatively, combinational cycle "
+                     f"between partitions: {self.comb_through[0][2][1]}")
         exe = os.path.join(self.dir, "Vsplit")
         deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.sources(self.design) + \
             ([os.path.abspath(nbagate.__file__)] if NBAGATE else [])

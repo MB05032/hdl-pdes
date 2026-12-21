@@ -97,9 +97,10 @@ cores), with a different objective and synchronization at each level:
 | level | cut objective | synchronization |
 |---|---|---|
 | between machines | very low bandwidth, very high lookahead (die boundaries, clock-domain crossings, NoC links) | conservative, framed messages (latency tolerant) |
-| between cores of one machine | balance and moderate bandwidth | optimistic (cheap shared-memory rollback) |
+| between cores of one machine | balance and moderate bandwidth | conservative (phases and need sets) |
 
-This hybrid avoids optimism's main weakness, its sensitivity to network latency.
+An earlier version of this table had optimistic execution between cores and conservative between
+machines. The December 2026 prototype found the opposite (Progress, *Optimism on gated splits*).
 
 ## Communication across boundaries
 
@@ -980,9 +981,10 @@ results compared at the transaction level.
     chooses which partitions share a process. It keeps combinational channels inside
     a process (each crossing adds a round trip per cycle), minimizes header and value
     traffic, and balances busy time. On Earl Grey, every 2-process mapping of
-    cry4r/bal4b crosses at least two combinational channels. At partition granularity
-    Earl Grey has no network-friendly cut. Machine boundaries belong at die or link
-    interfaces, as the plan says.
+    cry4r/bal4b crosses at least two combinational channels. (Later: with the values that
+    cross predicted, x4ap runs at 29.6k cycles/s across an emulated 50 µs link, see
+    *Optimism on gated splits*. Without prediction, machine boundaries belong at die or
+    link interfaces, as the plan says.)
   - *Schedule replay* (phase 1; `tools/gsplit.py predict`, `replay_schedule`).
     - *What it does.* `_schedule` now builds each partition's phase list and per-phase
       wait sets, shared by the runtime generator, so the prediction replays the
@@ -1161,9 +1163,32 @@ results compared at the transaction level.
       picorv32-based; 1T 71k vs 90k, 171k vs 214k) and 2.8× faster on systolic16. Best split
       against best Verilator of either version: clksoc_c8 1.79×, mdsoc_4x2 4.47×, systolic16
       1.29× (best splits compiled with 5.032 in all three).
+  - *Per-bit dependencies and the CPU / bus cut* (2026-12-21). `_edges` let every output bit of a
+    word-wide cell depend on every input bit, and every asynchronous memory read port on every
+    address. On Earl Grey that made 506M dependencies out of 15.9M and tied signals that only share
+    a bus into loops, so every cut between the CPU and the crossbar looked impossible. `_bitkids`
+    now follows single bits through bitwise logic, adders (carries only go up), muxes and latches.
+    The result is always a subset of the old one (checked net by net), and it leaves every other
+    split in the regression list unchanged.
+    - `x4cp` = cry3n with the main Ibex core alone in p3 and its lockstep shadow in p0:
+      2.40× / 2.69× / 1.89× / 2.37× / 5.25× best Verilator on base / cpu / crypto / periph / idle
+      (cycles 150k–400k, 3 runs, `HDLPDES_NBAGATE=1,1,0,0`, `1` on idle). Exact over 400k cycles
+      on all five.
+    - A split built from the coarse trace by a script that skipped the loop check lost one
+      dependency and diverged only at cycle 53,595. `Split.build()` now refuses a split with a
+      loop, and splits are checked over at least 400k cycles.
+  - *Optimism on gated splits* (2026-12-21, prototype in `build/experiments/`, not in the tool).
+    Time Warp over the same partitions, with checkpoints of the changed blocks only and values
+    predicted from their history.
+    - On one machine it loses: on x4cp the conservative runtime is 10–39% faster on every
+      workload. Waiting inside a cycle is too short to win back the cost of checkpoints.
+    - Between machines it wins, if only the messages that cross the link are predicted. On two
+      emulated machines (x4ap, `base`) conservative / hybrid run at 13.7k / 30.6k cycles/s with no
+      added delay, 4.8k / 29.6k at 50 µs and 0.3k / 25.5k at 1 ms. Putting the CPU and the bus on
+      different machines costs the hybrid 29–44%.
+    - So the synchronization to use is conservative between cores and optimistic on the link. This
+      has run only on an emulated link, never on two computers.
   - *Next.*
-    - Move more off cry3n's CPU partition (p2 is still 2.4× p1). The fourth core is unused:
-      p2 on 2 Verilator threads ungated (115k on one thread) with p0/p1 gated is a candidate.
     - Gate per function or switch at run time by measured idleness, so that one setting
       serves both busy and sleeping workloads.
     - Why master's clksoc_c8 and mdsoc_4x2 models are slower than 5.032's.
@@ -1235,8 +1260,7 @@ optimistic within, topology-aware mapping.
 *Status:* done on one machine.
 - *Done:* TCP transport across processes (`HDLPDES_PROCS`; loopback, exact on mdsoc and
   Earl Grey), changed-only encoding, transaction-level die links (cycle-identical to
-  pin level), topology-aware mapping (`procmap`). Optimism never sends speculative
-  values, so "conservative between, optimistic within" holds by construction.
+  pin level), topology-aware mapping (`procmap`).
 - *Frames batched to the lookahead:* declared sender-side lookahead (link pipeline
   stages) publishes messages up to L−1 cycles early. Over TCP, frames per process drop
   12× and wall time 8.4× with L = 16.
