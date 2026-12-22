@@ -25,6 +25,7 @@
 #include <cstring>
 #include <unistd.h>
 #include <map>
+#include <numeric>
 #include <random>
 #include <set>
 #include <string>
@@ -84,7 +85,6 @@ struct Param {
   double step = 60;                              // per time step: finding out what is due
   double fix = 500, cin = 9.5;                   // an eval that does nothing; per input of the partition (looking for changes)
   double pi = 25;                                // per word of a primary input: making its values (at the falling edge)
-  double fuse = 1.0;                             // scale of the summed work of a partition's units
   int K = 4;
 };
 
@@ -107,8 +107,8 @@ struct Engine {
   vector<vector<double>> pub, rcv;               // [P][k]: cost of publishing, of receiving
   vector<Ev> evs;
   int stamp = 0, nmsg = 0, maxn = 0;
-  vector<float> Cw, Cx; vector<u8> has;
-  Engine(const Trace& t, const Param& a) : T(t), A(a), ph(t.nP), cross(t.nP), seen(t.nP, 0), ridx(t.nR), rstep(t.nR), lastR(t.nU, -1), firstI(t.nU) {}
+  vector<float> Cw, Cx; vector<u8> has, rclk;     // rclk: the record's work follows a clock edge in the fused partition
+  Engine(const Trace& t, const Param& a) : T(t), A(a), ph(t.nP), cross(t.nP), seen(t.nP, 0), ridx(t.nR), rstep(t.nR), lastR(t.nU, -1), firstI(t.nU), rclk(t.nR) {}
 
   static int kOf(const vector<int>& v, int p) { return 1 + int(std::lower_bound(v.begin(), v.end(), p) - v.begin()); }
 
@@ -242,12 +242,12 @@ struct Engine {
         const int l = lastR[u];
         double g = T.rC[r];
         // Verilator settles the logic behind changed inputs before the clock edge, and evaluates what of it follows
-        // registers too again after the edge. If the driver is in the same partition, at the edge, only the latter remains
-        // (and the logic that follows nothing but inputs, which moves there).
-        if (T.rCi[r] > 0) { double sh = 0;
-          for (int i = T.rO[r]; i < T.rO[r + 1]; i++) { const int x = T.rP[i], d = T.rD[i];
-            if (part[T.src[x]] == P && (d < 0 || (ridx[d] == 0 && T.rK[d] == 0))) sh += T.rW[i] * (1 - T.rS[i]); }
-          g -= sh * T.rCi[r]; }
+        // registers too again after the edge. If the input's driver is in the same partition and follows the clock edge
+        // itself, only the latter remains (and the logic that follows nothing but inputs, which moves there).
+        double sh = 0; bool ck = kind == 0 || kind == 2;
+        for (int i = T.rO[r]; i < T.rO[r + 1]; i++) { const int x = T.rP[i], d = T.rD[i];
+          if (part[T.src[x]] == P && (d < 0 || (ridx[d] == 0 && rclk[d]))) { ck = true; sh += T.rW[i] * (1 - T.rS[i]); } }
+        rclk[r] = ck; g -= sh * T.rCi[r];
         if (l >= T.step[s] && rstep[l] == hs && ridx[l] == idx) {
           g = std::max(g - (firstI[u] == idx ? T.rCc[r] : T.rCp[r]), 0.0);
         }
@@ -263,7 +263,7 @@ struct Engine {
     double total = 0;
     auto cost = [&](size_t at, int P, int k, bool pubs) {
       double c = Cx[at] + (pubs ? pub[P][k] + rcv[P][k] : 0.0) + (k == 0 ? A.step + (pubs ? 0.0 : pi[P]) : 0.0);
-      if (has[at]) { const double e = fx[P] + A.fuse * Cw[at]; c += e; R.evals_t[P] += e; R.nev[P]++; }
+      if (has[at]) { const double e = fx[P] + Cw[at]; c += e; R.evals_t[P] += e; R.nev[P]++; }
       return c; };
     si = 0;
     for (int w = 0; w < T.nW; w += stride) {
@@ -302,6 +302,51 @@ struct Engine {
   }
 };
 
+// A first assignment without replays: annealing on the largest load plus a price for every word that crosses, for every pair of
+// partitions that talk, and for every value that crosses within a time step (which takes a phase of its own).
+struct Quick {
+  const Trace& T; const vector<double>& w; const int K; const double word, pair, comb;
+  vector<vector<int>> out, in; vector<int> p, cnt, prs; vector<double> load; double S = 0;
+  Quick(const Trace& t, const vector<double>& work, int k, double a, double b, double c)
+      : T(t), w(work), K(k), word(a), pair(b), comb(c), out(t.nU), in(t.nU), p(t.nU, 0), cnt((size_t)t.nP * k, 0), prs(k * k, 0), load(k, 0.0) {
+    for (int x = 0; x < T.nP; x++) { bool ext = false;
+      for (int i = T.rdO[x]; i < T.rdO[x + 1]; i++) if (T.rd[i] != T.src[x]) { in[T.rd[i]].push_back(x); cnt[(size_t)x * K]++; ext = true; }
+      if (ext) out[T.src[x]].push_back(x); }
+    for (double x : w) load[0] += x;
+  }
+  void cross(int x, int s, int k, int d) {       // port x, driven in partition s, begins (d = 1) or ceases (-1) to be read in k
+    S += d * (word * T.words[x] + (T.depO[x + 1] > T.depO[x] ? comb : 0.0));
+    int& n = prs[s * K + k]; if (d > 0 ? n++ == 0 : --n == 0) S += d * pair;
+  }
+  void move(int u, int b) {
+    const int a = p[u]; if (a == b) return;
+    for (int x : out[u]) for (int k = 0; k < K; k++) if (cnt[(size_t)x * K + k]) { if (k != a) cross(x, a, k, -1); if (k != b) cross(x, b, k, 1); }
+    for (int x : in[u]) { const int s = p[T.src[x]]; int* c = &cnt[(size_t)x * K];
+      if (--c[a] == 0 && a != s) cross(x, s, a, -1);
+      if (c[b]++ == 0 && b != s) cross(x, s, b, 1); }
+    load[a] -= w[u]; load[b] += w[u]; p[u] = b;
+  }
+  double J() const { return *std::max_element(load.begin(), load.end()) + S; }
+  void anneal(std::mt19937_64& g, int n) {
+    auto U = [&](double a) { return std::uniform_real_distribution<double>(0, a)(g); };
+    const double mean = std::accumulate(w.begin(), w.end(), 0.0) / K + 1;
+    vector<int> fr; for (int u = 0; u < T.nU; u++) { if (T.fix[u] >= 0) move(u, T.fix[u]); else { fr.push_back(u); move(u, g() % K); } }
+    if (fr.empty()) return;
+    double cur = J(), bj = cur; vector<int> bp = p;
+    for (int i = 0; i < n; i++) {
+      const double temp = mean * 0.1 * pow(0.003, double(i) / n);
+      const int u = fr[g() % fr.size()], a = p[u]; int v = -1, b = g() % K;
+      if (U(1) < 0.3) { v = fr[g() % fr.size()]; b = p[v]; }
+      if (a == b) continue;
+      move(u, b); if (v >= 0) move(v, a);
+      const double j = J();
+      if (j <= cur || U(1) < exp((cur - j) / temp)) { cur = j; if (j < bj) { bj = j; bp = p; } }
+      else { if (v >= 0) move(v, b); move(u, a); }
+    }
+    p = bp;
+  }
+};
+
 static double objective(const Result& r) { return r.wall + 0.05 * r.bal; }
 
 static void canon(vector<int>& p, const vector<int>& fix) {
@@ -319,7 +364,7 @@ int main(int argc, char** argv) {
     const size_t e = a.find('='); if (e == std::string::npos) return;
     const std::string k = a.substr(0, e); const double v = atof(a.c_str() + e + 1);
     if (k == "lat") A.lat = v; else if (k == "msg") A.msg = v; else if (k == "word") A.word = v; else if (k == "app") A.app = v;
-    else if (k == "appw") A.appw = v; else if (k == "step") A.step = v; else if (k == "fix") A.fix = v; else if (k == "cin") A.cin = v; else if (k == "pi") A.pi = v; else if (k == "fuse") A.fuse = v;
+    else if (k == "appw") A.appw = v; else if (k == "step") A.step = v; else if (k == "fix") A.fix = v; else if (k == "cin") A.cin = v; else if (k == "pi") A.pi = v;
     else if (k == "K") A.K = v; else if (k == "threads") threads = v; else if (k == "stride") stride = v;
     else if (k == "secs") secs = v; else if (k == "seed") seed = v; else if (k == "keep") keep = v; else if (k == "starts") starts = v;
     else { fprintf(stderr, "unknown parameter %s\n", k.c_str()); exit(2); }
@@ -355,14 +400,15 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-  // search: simulated annealing from greedy and random starts, one chain per start
-  vector<double> work(T.nU, 0);                        // work per unit, for balanced starts
+  // search: simulated annealing on replays, one chain per start (a given assignment, or a quick first one)
+  vector<double> work(T.nU, 0);
   for (int r = 0; r < T.nR; r++) work[T.rU[r]] += T.rC[r];
   double cycs = 0; for (int w : T.wcyc) cycs += w;
-  for (int u = 0; u < T.nU; u++) work[u] = work[u] / cycs + 20;
+  for (int u = 0; u < T.nU; u++) work[u] = work[u] / cycs + 1;
   vector<vector<int>> nb(T.nU);                        // connected units
   for (int x = 0; x < T.nP; x++) for (int i = T.rdO[x]; i < T.rdO[x + 1]; i++) if (T.rd[i] != T.src[x]) { nb[T.src[x]].push_back(T.rd[i]); nb[T.rd[i]].push_back(T.src[x]); }
   vector<int> freeU; for (int u = 0; u < T.nU; u++) if (T.fix[u] < 0) freeU.push_back(u);
+  vector<double> cum; for (int u : freeU) cum.push_back((cum.empty() ? 0.0 : cum.back()) + work[u]);
   vector<vector<int>> seeds; { vector<int> p(T.nU); int c = 0; bool ok = !isatty(0); while (ok) { ok = scanf("%d", &p[c]) == 1; if (ok && ++c == T.nU) { seeds.push_back(p); c = 0; } } }
   struct Best { double j; vector<int> p; };
   vector<vector<Best>> tops(starts);
@@ -375,21 +421,9 @@ int main(int argc, char** argv) {
     vector<int> p(T.nU);
     if (s < (int)seeds.size()) p = seeds[s];
     else {
-      // greedy: heaviest first to the least loaded partition, preferring connected ones; noise per start
-      vector<int> o(T.nU); for (int i = 0; i < T.nU; i++) o[i] = i;
-      vector<double> w(T.nU); for (int i = 0; i < T.nU; i++) w[i] = work[i] * exp(U(1.0) - 0.5);
-      std::sort(o.begin(), o.end(), [&](int a, int b) { return w[a] > w[b]; });
-      vector<double> ld(A.K, 0); double tot = 0; for (double x : w) tot += x;
-      std::fill(p.begin(), p.end(), -1);
-      for (int u : o) {
-        vector<int> cn(A.K, 0); for (int v : nb[u]) if (p[v] >= 0) cn[p[v]]++;
-        int bp = 0; double bs = -1e300;
-        for (int P = 0; P < A.K; P++) {
-          const double sc = -ld[P] / tot * (2 + U(6)) + log1p(cn[P]) * 0.1 * U(2);
-          if (sc > bs) { bs = sc; bp = P; }
-        }
-        p[u] = bp; ld[bp] += w[u];
-      }
+      auto L = [&](double a, double b) { return a * pow(b / a, U(1)); };
+      Quick q(T, work, A.K, L(A.word, 10 * A.word), L(A.msg + A.app, 4 * (A.msg + A.app)), L(0.05 * A.fix, 2 * A.fix));
+      q.anneal(g, 200000); p = q.p;
     }
     for (int u = 0; u < T.nU; u++) if (T.fix[u] >= 0) p[u] = T.fix[u];
     const auto t0 = std::chrono::steady_clock::now();
@@ -400,19 +434,21 @@ int main(int argc, char** argv) {
       vector<int> c = q; canon(c, T.fix); top.emplace(c, j);
       if ((int)top.size() > 4 * keep) { vector<std::pair<double, vector<int>>> v; for (auto& t : top) v.push_back({t.second, t.first}); std::sort(v.begin(), v.end()); top.clear(); for (int i = 0; i < 2 * keep; i++) top.emplace(v[i].second, v[i].first); } };
     note(p, cur);
-    const double T0 = s < (int)seeds.size() ? 0.01 : 0.06, T1 = 0.0008;
+    const double T0 = s < (int)seeds.size() ? 0.01 : 0.03, T1 = 0.0008;
     double e = 0;
     while (freeU.size() && (e = el()) < tsec) {
       const double temp = T0 * pow(T1 / T0, e / tsec) * bj;
       vector<int> q = p;
       const double m = U(1);
-      const int u = freeU[g() % freeU.size()];
+      // (half of the time a unit with work to do: moving idle ones rarely matters)
+      auto pick = [&] { return freeU[U(1) < 0.5 ? g() % freeU.size() : std::min<size_t>(std::upper_bound(cum.begin(), cum.end(), U(cum.back())) - cum.begin(), freeU.size() - 1)]; };
+      const int u = pick();
       if (m < 0.45) {                                  // one unit, to a neighbour's partition or any
         int to = nb[u].size() && U(1) < 0.7 ? p[nb[u][g() % nb[u].size()]] : int(g() % A.K);
         if (to == q[u]) to = g() % A.K;
         q[u] = to;
       } else if (m < 0.75) {                           // swap two units
-        const int v = freeU[g() % freeU.size()];
+        const int v = pick();
         std::swap(q[u], q[v]);
       } else {                                         // a unit with some of its neighbours
         const int to = g() % A.K; q[u] = to; int n = 1 + g() % 4;
@@ -431,14 +467,14 @@ int main(int argc, char** argv) {
   vector<std::thread> th;
   for (int i = 0; i < threads; i++) th.emplace_back([&] { for (int s; (s = next++) < starts;) chain(s); });
   for (auto& t : th) t.join();
-  // the best of all chains, evaluated on every window
-  std::map<vector<int>, double> all; for (auto& v : tops) for (auto& b : v) all.emplace(b.p, b.j);
-  Engine E(T, A); vector<std::pair<double, vector<int>>> v;
-  for (auto& a : all) v.push_back({a.second, a.first});
-  std::sort(v.begin(), v.end()); if ((int)v.size() > 4 * keep) v.resize(4 * keep);
-  for (auto& a : v) a.first = objective(E.run(a.second));
-  std::sort(v.begin(), v.end());
-  for (int i = 0; i < (int)v.size() && i < keep; i++) show(v[i].second, E.run(v[i].second, 1, true));
+  // the best of every chain, evaluated on all windows
+  std::map<vector<int>, double> all; for (auto& v : tops) for (auto& b : v) all.emplace(b.p, 0.0);
+  vector<std::pair<const vector<int>*, Result>> v; for (auto& a : all) v.push_back({&a.first, {}});
+  std::atomic<size_t> at{0}; th.clear();
+  for (int i = 0; i < threads; i++) th.emplace_back([&] { Engine E(T, A); for (size_t j; (j = at++) < v.size();) v[j].second = E.run(*v[j].first, 1, true); });
+  for (auto& t : th) t.join();
+  std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return objective(a.second) < objective(b.second); });
+  for (auto& a : v) show(*a.first, a.second);
   fprintf(stderr, "%llu evaluations\n", (unsigned long long)nev.load());
   return 0;
 }

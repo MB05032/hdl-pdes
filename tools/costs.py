@@ -58,18 +58,16 @@ class Tree:
         return (a.get("hdlname") or m).split(" ")[-1].lstrip("\\")
 
 
+def cell_cost(c):
+    return TYPE_COST.get(c["type"], 1) * (1 + max([len(v) for v in c["connections"].values()] + [1]) // 32)
+
+
 def static_costs(tree):
     memo = {}
 
     def local(m):
         if m not in memo:
-            n = 0.0
-            for c in tree.H[m]["cells"].values():
-                if c["type"] in tree.H:
-                    continue
-                w = max([len(v) for v in c["connections"].values()] + [1])
-                n += TYPE_COST.get(c["type"], 1) * (1 + w // 32)
-            memo[m] = n
+            memo[m] = float(sum(cell_cost(c) for c in tree.H[m]["cells"].values() if c["type"] not in tree.H))
         return memo[m]
     return {P: local(m) for P, m in tree.mod.items()}
 

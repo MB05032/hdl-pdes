@@ -49,6 +49,7 @@ tools/partan.py, e.g. partan:metis:4 or 'partan:band:row\\[(\\d+)\\]:4'), `hier:
 import argparse
 import collections
 import concurrent.futures
+import gzip
 import hashlib
 import json
 import os
@@ -98,7 +99,7 @@ def vthreads(p):
 # is the choice `profile` saved in the split's nbagate.txt (1 everywhere until then), also
 # when the built binary runs without the variable
 NBAGATE = os.environ.get("HDLPDES_NBAGATE", "0") not in ("", "0")
-GATESRC = [os.path.abspath(nbagate.__file__)] if NBAGATE else []
+GATESRC = [os.path.join(os.path.dirname(os.path.abspath(nbagate.__file__)), x) for x in ("nbagate.py", "regroup.py")] if NBAGATE else []
 _T0 = __import__("time").time()
 
 
@@ -715,7 +716,8 @@ class Split:
         """inst:FILE (JSON {"units": {instance path: partition}}) or ipart:ALGO:K.
         Optional keys (tools/autosplit.py writes them): "glue" {cell or @instance path: partition} places the
         flip-flops and memories of flattened instances, "expand" {instance: partition} flattens further instances,
-        "dup" [instance] copies clock-making instances into every partition that uses them."""
+        "dup" [instance] copies clock-making instances into every partition that uses them, "rates" FILE (relative to
+        the spec) says how often the signals change, for the change gate (see _rates)."""
         if spec.startswith("ipart:"):
             algo, _, k = spec[6:].rpartition(":")
             spec = "inst:" + ipart_partition(design, algo, int(k))
@@ -723,6 +725,7 @@ class Split:
         sj = json.load(open(f))
         units = {P: int(q) for P, q in sj["units"].items()}
         self.la_decl = sj.get("lookahead", [])
+        self.ratefile = os.path.join(os.path.dirname(os.path.abspath(f)), sj["rates"]) if sj.get("rates") else None
         self.glue_spec = {P: int(q) for P, q in sj.get("glue", {}).items()}
         tag = tag or re.sub(r"[^A-Za-z0-9_]+", "_", os.path.basename(f).replace(".json", ""))
         self.dir = os.path.join(BUILD, design, f"{tag}_inst" + (f"_d{round(100 * self.dup_max, 2):g}"
@@ -1142,8 +1145,8 @@ class Split:
                 if units[cn][1] is not None:
                     assign[cn] = units[cn][1]
                 continue
-            if glue_spec and c["type"] in SEQ_TYPES:
-                q = glue_spec.get(cn, glue_spec.get("@" + cell_path(cn)))
+            if glue_spec and c["type"] in SEQ_TYPES:   # (also under its name in its own module, after the instance path)
+                q = glue_spec.get(cn, glue_spec.get(cn.replace("$flatten", "").replace("\\", ""), glue_spec.get("@" + cell_path(cn))))
                 if q is not None:
                     assign[cn] = q
                     continue
@@ -2810,7 +2813,10 @@ class Split:
         self.nunits = units
         # canonical names (ports bp<i>, wires n<i>, cells c<i>) so that structurally
         # identical partitions produce identical Verilog and share one compiled model
-        self.pname, self.netbits = {}, {}
+        self.pname, self.netbits, self.nets = {}, {}, {}
+        # the instance behind each cell c<i> of the partitions' Verilog
+        self.cells = {p: {i: cn for i, (cn, c) in enumerate(self.post["modules"][mn]["cells"].items()) if c["type"] in self.post["modules"]}
+                      for p, mn in self.mods.items()}
         for p, mn in self.mods.items():
             m = post["modules"][mn]
             order = list(m["ports"])
@@ -2818,6 +2824,7 @@ class Split:
             for pn in order:
                 self.pname[(p, pn)] = pren[pn]
             nn = {}
+            self.nets[p] = {i: nm for i, nm in enumerate(m["netnames"]) if nm not in pren}
             for i, (nm, v) in enumerate(m["netnames"].items()):
                 nn[pren.get(nm, f"n{i}")] = {"bits": v["bits"], "hide_name": 0, "attributes": {}}
             self.netbits[p] = {k: v["bits"] for k, v in nn.items()}
@@ -2934,7 +2941,9 @@ class Split:
             '  while (done < n) { unsigned b = lo + done, s = b & 31, take = 32 - s < n - done ? 32 - s : n - done;',
             '    uint32_t m = (uint32_t)(msk(take) << s); v[b >> 5] = (v[b >> 5] & ~m) | ((uint32_t)((x >> done) << s) & m);',
             '    done += take; } }',
-            '// n bits of a port from bit lo, both known at compile time',
+            '// n bits of a port (of W bits) from bit lo, all known at compile time',
+            'template <unsigned lo, unsigned n, unsigned W, class T> static inline void wrc(T& v, uint64_t x) {',
+            '  if constexpr (lo == 0 && n == W && W <= 64) v = (T)x; else wr(v, lo, n, x); }',
             'template <unsigned lo, unsigned n, class T> static inline uint64_t rdc(const T& v) { return ((uint64_t)v >> lo) & msk(n); }',
             'template <unsigned lo, unsigned n, std::size_t N> static inline uint64_t rdc(const VlWide<N>& v) {',
             '  constexpr unsigned k = lo >> 5, s = lo & 31; uint64_t r = (uint64_t)v[k] >> s;',
@@ -2996,7 +3005,7 @@ class Split:
             '  std::vector<uint64_t> imsg, ichg, ich;   // per input channel: messages, messages changing a value',
             '  virtual void ckpt(uint64_t& bytes, double& save, double& restore) { bytes = 0; save = restore = 0; }',
             '  virtual void optStats(uint64_t& a, uint64_t& b, uint64_t& c) { a = b = c = 0; }',
-            '  virtual void ngStats(uint64_t& runs, uint64_t& idle) { runs = idle = 0; }',
+            '  virtual uint64_t ngRuns() { return 0; }',
             '  virtual void ngDump(FILE*) {} virtual void ngClear() {}' +
             (' virtual void trDump(int) {} uint64_t stc = 0, stn = 0, trc = 0; int64_t trw = -1; };' if self.trace else ' };'),
             '// change gating per partition (HDLPDES_NBAGATE, see gsplit.py); called while the worker',
@@ -3016,9 +3025,11 @@ class Split:
             '                   else top.eval(); } while (0)']
         if self.trace:
             # HDLPDES_TRACE=FILE:START:LEN:PERIOD:COUNT (cycles): COUNT windows of LEN cycles, one every PERIOD cycles.
-            # Each partition writes FILE.<p>: per eval {time, kind | phase index << 8 | timed << 16, TSC, TSC settling
-            # inputs (Verilator's ico region), changed inputs, bitmap words, ...} (see _stepper). Functions are timed in every second window only (timed = 1): the
-            # evals of the others are not slowed down by it
+            # They serve four purposes in turn, so that no measurement disturbs another: the evals are recorded; every
+            # function of the gated models is timed; the changes of every variable are counted; the evals are logged and
+            # run again at the end of the window, this partition alone, with every function timed. Each partition writes
+            # FILE.<p>: function times and runs in the second and the fourth kind of window, change counts, and per recorded
+            # eval {time, kind | phase index << 8, TSC, TSC settling inputs, changed inputs, bitmap words, ...} (see _stepper)
             L += ['static std::string trf; static int64_t trs = 0, trl = 0, trp = 1, trn = 0;',
                   'static int64_t trWin(int64_t c) { c -= trs; return c >= 0 && c / trp < trn && c % trp < trl ? c / trp : -1; }',
                   'static void trInit() { const char* e = getenv("HDLPDES_TRACE"); if (!e) return; std::string s = e; size_t i = s.find(\':\');',
@@ -3130,10 +3141,10 @@ class Split:
               '    printf("]}\\n");',
               '    printf("{\\"prof2\\": [");',
               f'    for (int p = 0; p < {k}; p++) {{',
-              '      uint64_t by; double sv, rs; P[p]->ckpt(by, sv, rs); uint64_t gr, gi; P[p]->ngStats(gr, gi);',
+              '      uint64_t by; double sv, rs; P[p]->ckpt(by, sv, rs);',
               '      printf("%s{\\"idle\\": %llu, \\"state_bytes\\": %llu, \\"save_tsc\\": %.0f, \\"restore_tsc\\": %.0f, "',
-              '             "\\"ng_runs\\": %llu, \\"ng_idle\\": %llu, \\"in\\": [", p ? ", " : "", (unsigned long long)P[p]->idle,',
-              '             (unsigned long long)by, sv, rs, (unsigned long long)gr, (unsigned long long)gi);',
+              '             "\\"ng_runs\\": %llu, \\"in\\": [", p ? ", " : "", (unsigned long long)P[p]->idle,',
+              '             (unsigned long long)by, sv, rs, (unsigned long long)P[p]->ngRuns());',
               '      for (size_t i = 0; i < P[p]->ich.size(); i++) printf("%s[%llu, %llu, %llu]", i ? ", " : "",',
               '        (unsigned long long)P[p]->ich[i], (unsigned long long)P[p]->imsg[i], (unsigned long long)P[p]->ichg[i]);',
               '      printf("]}"); }',
@@ -3694,20 +3705,42 @@ class Split:
         if self.trace:
             gt = self.cls[p] in getattr(self, "gated", ())
             nw = self._ngwords(self.cls[p]) if gt else 0
+            fall = getattr(self, "skipfall", {}).get(p)
             L += ['  std::vector<uint32_t> tb; std::vector<uint32_t> chg;',
-                  '  void trEv(int k) {',
-                  '    const uint64_t b_ = __rdtsc(); trw = trf.empty() ? -1 : trWin(t / (2 * r[0])); const bool on = trw >= 0;'] + \
-                ([f'    uint64_t bm[{max(1, nw)}] = {{}}; if (on) {{ top.rootp->__VgTr = bm; top.rootp->__VgTm = trw & 1; top.rootp->__VgIco = 0; }}'] if gt else []) + \
+                  '  void trFall() {' + "".join(f" top.rootp->__Vtrigprevexpr___TOP__{v} = top.{c};" for v, c in fall or ()) + ' }'] + \
+                (['  // the log of a window: the model before it, the input ports and the kind (1: a skipped falling edge) of each eval',
+                  '  std::vector<char> rs, re, rl, rk; int64_t rw = -1; std::vector<uint64_t> ht; std::vector<uint32_t> hn; int nagain = 0, nbad = 0;',
+                  '  void trLog(int64_t w, char kind) {',
+                  '    auto& R = *top.rootp; const size_t n = sizeof R.__VgShadow;',
+                  '    if (w >= 0 && w % 4 != 3) w = -1;',
+                  '    if (w != rw) { if (rw >= 0) trAgain(); rw = w; rl.clear(); rk.clear(); if (w >= 0) rs.assign((char*)&R, (char*)(&R + 1)); }',
+                  '    if (w >= 0) { rl.insert(rl.end(), R.__VgPorts(), R.__VgPorts() + n); rk.push_back(kind); } }',
+                  '  void trAgain() {                           // run them again, and time the functions (once the caches are warm)',
+                  '    auto& R = *top.rootp; const size_t n = sizeof R.__VgShadow, ns = std::size(R.__VgAt);',
+                  '    re.assign((char*)&R, (char*)(&R + 1)); memcpy((void*)&R, rs.data(), rs.size());',
+                  '    ht.resize(ns); hn.resize(ns); R.__VgRt = 0; for (auto& x : R.__VgAt) x = 0; for (auto& x : R.__VgAn) x = 0;',
+                  '    for (size_t i = 0; i < rk.size(); i++) { memcpy(R.__VgPorts(), rl.data() + i * n, n);',
+                  '      R.__VgTime = 8 * i >= rk.size(); if (rk[i]) trFall(); else top.eval(); }',
+                  '    for (size_t i = 0; i < ns; i++) { ht[i] += R.__VgAt[i]; hn[i] += R.__VgAn[i]; }',
+                  '    nagain++; nbad += memcmp(R.__VgPorts() + n, re.data() + (R.__VgPorts() + n - (char*)&R), R.__VgArea - n) != 0;   // (the ports: already those of the next eval)',
+                  '    memcpy((void*)&R, re.data(), re.size()); }'] if gt else ['  void trLog(int64_t, char) {}']) + \
+                ['  void trEv(int k) {',
+                  '    const uint64_t b_ = __rdtsc(); trw = trf.empty() ? -1 : trWin(t / (2 * r[0])); trLog(trw, 0);',
+                  '    const int w_ = trw < 0 ? -1 : trw % 4; const bool on = w_ == 0; if (!on) trw = -1;'] + \
+                ([f'    uint64_t bm[{max(1, nw)}] = {{}}; top.rootp->__VgTr = bm; top.rootp->__VgTime = on ? 2 : w_ == 1; top.rootp->__VgRt = w_ == 2; top.rootp->__VgIn = 0;'] if gt else []) + \
                 ['    const uint64_t a_ = __rdtsc(); top.eval(); const uint64_t d_ = __rdtsc() - a_;',
-                 '    if (on) { tb.push_back(t); tb.push_back(k | ph << 8 | (trw & 1) << 16); tb.push_back(d_); ' +
-                 f'tb.push_back({"top.rootp->__VgIco" if gt else "0"}); tb.push_back(chg.size());',
+                 '    if (on) { tb.push_back(t); tb.push_back(k | ph << 8); tb.push_back(d_); ' +
+                 f'tb.push_back({"top.rootp->__VgIn" if gt else "0"}); tb.push_back(chg.size());',
                  f'      tb.push_back({2 * nw if gt else 0}); tb.insert(tb.end(), chg.begin(), chg.end());'] + \
-                ([f'      top.rootp->__VgTr = nullptr; top.rootp->__VgTm = 0; tb.insert(tb.end(), (uint32_t*)bm, (uint32_t*)(bm + {nw}));'] if gt else []) + \
+                ([f'      tb.insert(tb.end(), (uint32_t*)bm, (uint32_t*)(bm + {nw}));'] if gt else []) + \
                 ['    }', '    chg.clear(); if (on) trc += __rdtsc() - b_; }',
                  '  void trDump(int p) override {',
+                 *(['    if (nbad) fprintf(stderr, "partition %d: %d of %d windows ended in another state when run again\\n", p, nbad, nagain);'] if gt else []),
                  '    FILE* f = fopen((trf + "." + std::to_string(p)).c_str(), "wb"); if (!f) return;'] + \
-                ([f'    const uint32_t ns = {64 * nw}; fwrite(&ns, 4, 1, f); fwrite(top.rootp->__VgFt, 8, ns, f); fwrite(top.rootp->__VgFn, 8, ns, f);']
-                 if gt else ['    const uint32_t ns = 0; fwrite(&ns, 4, 1, f);']) + \
+                (['    const auto& R = *top.rootp; const uint32_t ns = std::size(R.__VgAt), nr = std::size(R.__VgCh); fwrite(&ns, 4, 1, f); fwrite(&nr, 4, 1, f);',
+                  '    fwrite(R.__VgAt, 8, ns, f); fwrite(R.__VgAn, 4, ns, f); ht.resize(ns); hn.resize(ns);',
+                  '    fwrite(ht.data(), 8, ns, f); fwrite(hn.data(), 4, ns, f); fwrite(R.__VgCh, 4, nr, f);']
+                 if gt else ['    const uint32_t ns[2] = {0, 0}; fwrite(ns, 4, 2, f);']) + \
                 ['    const uint64_t h_[4] = {stc, stn, trc, 0}; fwrite(h_, 8, 4, f);',
                  '    fwrite(tb.data(), 4, tb.size(), f); fclose(f); }']
         # init: constants, settle, publish c = -1
@@ -3720,7 +3753,7 @@ class Split:
                 n = min(64, r[3] - lo)
                 L.append(f'    wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, {"~0ull" if r[4] else "0"});')
         if self.cls[p] in getattr(self, "gated", ()):
-            L.append(f'    top.rootp->__VgOn = ngOn({p}); top.rootp->__VgStat = getenv("HDLPDES_FNSTAT") != nullptr;')
+            L.append(f'    top.rootp->__VgOn = {"ngOn(%d) ? 4 : 0" % p if self.trace else "ngOn(%d)" % p}; top.rootp->__VgStat = getenv("HDLPDES_FNSTAT") != nullptr;')
         L += ['    top.eval();']
         for j, (ci, ch) in enumerate(outs):
             L.append(f'    publish{j}(-1);')
@@ -3730,9 +3763,10 @@ class Split:
         if opt:
             L.append('  void optStats(uint64_t& a, uint64_t& b, uint64_t& c) override { a = nspec; b = nroll; c = npred; }')
         if self.cls[p] in getattr(self, "gated", ()):
-            L.append('  void ngStats(uint64_t& a, uint64_t& b) override { a = top.rootp->__VgRuns; b = top.rootp->__VgIdle; }')
+            L.append('  uint64_t ngRuns() override { return top.rootp->__VgRuns; }')
             L.append(f'  void ngDump(FILE* f) override {{ V{self.cls[p]}___024root___ng_dump(top.rootp, f); }}')
-            L.append('  void ngClear() override { if (!top.rootp->__VgStat) return; top.rootp->__VgSmp = 0; for (float& x : top.rootp->__VgSum) x = 0; }')
+            L.append('  void ngClear() override { auto& R = *top.rootp; if (!R.__VgStat) return; R.__VgSmp = 0; R.__VgAe = 0;')
+            L.append('    for (auto& x : R.__VgSum) x = 0; for (auto& x : R.__VgAt) x = 0; for (auto& x : R.__VgAn) x = 0; }')
         # publish
         for j, (ci, ch) in enumerate(outs):
             nw_ = max(1, (ch["bits"] + 63) // 64)
@@ -3759,7 +3793,7 @@ class Split:
                     L.append(f'    {{ const uint64_t a = {" | ".join(xs)}; df |= a ^ last{j}[{k_}]; last{j}[{k_}] = a; }}')
                 L += [f'    uint64_t* s = chan[{ci}].slot(pr[{j}]); const bool d = c < 0 || df != 0;',
                       f'    s[0] = (uint64_t)c; s[1] = (uint64_t)(c == t ? {nxt(ci)} : nxt{ci}(c)); s[2] = d;',
-                      f'    if (d) memcpy(s + 3, last{j}, {8 * nw_});',
+                      f'    {"" if nw_ <= 4 else "if (d) "}memcpy(s + 3, last{j}, {8 * nw_});',   # (up to 4 words: the same cache line)
                       f'    chan[{ci}].pub(pr[{j}]++);', '  }',
                       f'  uint64_t last{j}[{nw_}] = {{}};']
                 continue
@@ -3813,7 +3847,19 @@ class Split:
                     n = min(64, r[3] - lo)
                     runs[((off + lo) >> 6, (off + lo + n - 1) >> 6)].append(
                         f'v = get(w, {off + lo}, {n}); if (rd(top.{pn_(r[1])}, {r[2] + lo}, {n}) != v) '
-                        f'{{ wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, v); c = true;{note} }}')
+                        f'{{ wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, v); c = true;{note} }}' if opt or self.trace else
+                        f'wrc<{r[2] + lo}, {n}, {self.width[(p, r[1])]}>(top.{pn_(r[1])}, get(w, {off + lo}, {n}));')
+            if not (opt or self.trace):                      # (a changed word means that a signal changed: no need to look which)
+                if nw == 1:
+                    L += [f'  bool apply{i}(const uint64_t* w) {{'] + ['    ' + x for xs in runs.values() for x in xs] + ['    return true;', '  }']
+                    continue
+                L += [f'  uint64_t li{i}[{nw}] = {{}}; bool lv{i} = false;   // the last message applied',
+                      f'  bool apply{i}(const uint64_t* w) {{', f'    const bool all = !lv{i}; bool c = all; lv{i} = true;']
+                for (a_, b_), xs in sorted(runs.items()):
+                    L.append(f'    if (all || w[{a_}] != li{i}[{a_}]' + (f' || w[{b_}] != li{i}[{b_}]' if b_ != a_ else '') + ') {')
+                    L += ['      ' + x for x in xs] + ['      c = true;', '    }']
+                L += [f'    memcpy(li{i}, w, {8 * nw});', '    return c;', '  }']
+                continue
             if opt or nw == 1:                               # (a rollback would have to restore the words)
                 L += [f'  bool apply{i}(const uint64_t* w) {{', '    bool c = false; uint64_t v;']
                 L += ['    ' + x for xs in runs.values() for x in xs] + ['    return c;', '  }']
@@ -3966,8 +4012,9 @@ class Split:
                 # nothing changed but the clocks falling: update the clocks' previous values
                 # instead of running eval() (see _skip_fall)
                 L += ['      if (e && !up && !pend && !d) {'] + \
-                    [f'        top.rootp->__Vtrigprevexpr___TOP__{v} = top.{c};' for v, c in skip] + \
-                    ['        if (prof) evn[3]++;', '      } else if (e && !up) { EV(3); pend = d = false; }']
+                    (['        trLog(trf.empty() ? -1 : trWin(t / (2 * r[0])), 1); trFall();'] if self.trace else
+                     [f'        top.rootp->__Vtrigprevexpr___TOP__{v} = top.{c};' for v, c in skip]) + \
+                    ['      } else if (e && !up) { EV(3); pend = d = false; }']
             else:
                 L += ['      if (e && !up) { EV(3); pend = d = false; }']
         L.append('      if (d) pend = true;')
@@ -4004,6 +4051,48 @@ class Split:
         return L
 
     # -----------------------------------------------------------------------------------
+    def signal_names(self, p):
+        """A function from the member names of partition p's Verilated model to names that are the same in every split of
+        the design: instance path and signal (None: something without a stable name)."""
+        top = self.cls[p] + "__DOT__"
+        cells, nets = self.cells[p], self.nets[p]
+        ports = {b: pn for (q, pn), b in self.pname.items() if q == p}
+
+        def plain(nm):                           # (Yosys numbers the names it makes up differently in every run)
+            return nm if nm and "$" not in nm else None
+
+        def name(x):
+            i = x.find(top)
+            if i < 0:
+                return plain(ports.get(x))
+            pre, x = x[:i], x[i + len(top):]
+            m = re.match(r"(__Vcell(?:inp|out)__)?c(\d+)__(DOT__)?", x)
+            if m and int(m.group(2)) in cells and (m.group(1) or m.group(3)):
+                return pre + (m.group(1) or "") + cells[int(m.group(2))] + "." + x[m.end():].replace("__DOT__", ".")
+            nm = plain(ports.get(x) or (nets.get(int(x[1:])) if re.fullmatch(r"n\d+", x) else None))
+            return nm and pre + nm
+        return name
+
+    def _rates(self, mn):
+        """How often the signals of a partition model change, for the change gate: a function from the model's member names
+        to {name: changes per cycle, one value per workload}. They come from the spec's "rates" file (JSON {"workloads":
+        [name], "rates": {signal name (signal_names): [changes per cycle]}}, gzipped), which tools/autosplit.py makes
+        from a trace of the unit-level split."""
+        if not getattr(self, "ratefile", None):
+            return None
+        if not hasattr(self, "ratetab"):
+            self.ratetab = json.loads(gzip.open(self.ratefile).read())["rates"]
+        fs = [self.signal_names(p) for p in range(self.k) if self.cls[p] == mn]
+
+        def of(names):
+            out = {}
+            for x in names:
+                rs = [self.ratetab[y] for y in (f(x) for f in fs) if y in self.ratetab]
+                if rs:                           # (partitions that share a model: the largest)
+                    out[x] = tuple(map(max, zip(*rs)))
+            return out
+        return of
+
     def _gated(self):
         """Partition models built with change gating."""
         out = set()
@@ -4019,47 +4108,18 @@ class Split:
         m = re.search(r"uint64_t __VgDirty\[(\d+)\];", h)
         return int(m.group(1)) if m else 0
 
-    def _trace_gate(self, mn):
-        """Trace builds: record which functions run (one bit per slot in __VgTr) and the time they take, with the
-        gate's own work for them (none for those the split would call directly)."""
-        md = os.path.join(self.dir, f"obj_{mn}")
-        hp, cp = os.path.join(md, f"V{mn}___024root.h"), os.path.join(md, f"V{mn}___024root__nbagate.cpp")
-        h, c = open(hp).read(), open(cp).read()
-        nw = self._ngwords(mn)
-        for t, old, new in (
-                ("h", "    CData __VgOn = 1;", f"    uint64_t* __VgTr = nullptr;\n    uint64_t __VgIco = 0;\n    CData __VgTm = 0;\n    uint64_t __VgFt[{64 * nw}] = {{}};\n"
-                 f"    uint64_t __VgFn[{64 * nw}] = {{}};\n    CData __VgOn = 1;"),
-                ("c", "{ return r->__VgFast[f >> 6] >> (f & 63) & 1; }", "{ return false; }"),
-                ("c", "constexpr bool NG_PLAIN = true;", "constexpr bool NG_PLAIN = false;"),
-                ("c", "void ng_run(Root* r, uint32_t f) {\n", "void ng_run(Root* r, uint32_t f) {\n  uint64_t t_ = r->__VgTm ? __rdtsc() : 0;\n"
-                 "  const bool plain = r->__VgFast[f >> 6] >> (f & 63) & 1;\n"),
-                ("c", "  F.fn(r);\n", "  if (plain && r->__VgTm) t_ = __rdtsc();\n  F.fn(r);\n  const uint64_t t1_ = plain && r->__VgTm ? __rdtsc() : 0;\n"),
-                ("c", "  r->__VgIdle += !ch;\n", "  r->__VgIdle += !ch;\n"
-                 "  if (r->__VgTr) { r->__VgTr[f >> 6] |= 1ull << (f & 63); if (r->__VgTm) { r->__VgFt[f] += (plain ? t1_ : __rdtsc()) - t_; r->__VgFn[f]++; } }\n")):
-            text = h if t == "h" else c
-            if text.count(old) != 1:
-                sys.exit(f"{mn}: cannot instrument the gate ({old.strip()[:40]})")
-            text = text.replace(old, new)
-            h, c = (text, c) if t == "h" else (h, text)
-        open(hp, "w").write(h)
-        open(cp, "w").write(c)
-        vp = os.path.join(md, f"V{mn}.cpp")
-        v = open(vp).read()
-        call = f"    return V{mn}___024root___eval_ico(&(vlSymsp->vlInst.TOP), firstIteration);"
-        if v.count(call) == 1:                   # time of the ico region (inputs settling before the clock edge)
-            v = "#include <x86intrin.h>\n" + v.replace(call, "    const uint64_t a_ = __rdtsc(); const bool r_ = " + call.strip()[7:] +
-                                                       " vlSymsp->vlInst.TOP.__VgIco += __rdtsc() - a_; return r_;")
-            open(vp, "w").write(v)
-
     def build(self):
         if self.comb_through:                    # (the runtime would silently drop a dependency)
             sys.exit(f"{self.design} [{os.path.basename(self.dir)}]: not runnable conservatively, combinational cycle "
                      f"between partitions: {self.comb_through[0][2][1]}")
         exe = os.path.join(self.dir, "Vsplit")
-        deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.sources(self.design) + GATESRC
+        rf = getattr(self, "ratefile", None) if NBAGATE else None
+        deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.sources(self.design) + GATESRC + [rf] * bool(rf)
         if fresh(exe, deps) and os.path.exists(exe):
             self.gated = self._gated()
             return exe
+        rsum = hashlib.sha1(open(rf, "rb").read()).hexdigest()[:12] if rf else ""
+
         def one(mn, vf, jobs):
             """Verilate and compile one partition class; returns (model directory, library)."""
             md = os.path.join(self.dir, f"obj_{mn}")
@@ -4078,7 +4138,7 @@ class Split:
                 cmd.insert(cmd.index("-O3") + 1, "-fno-inline-cfuncs")
             key = " ".join(cmd) + (" +icogate" if icog else "") + \
                 (" +nbagate:" + hashlib.sha1(b"".join(open(x, "rb").read() for x in GATESRC)).hexdigest()[:12] if ng else "") + \
-                (" +trace4" if self.trace else "") + "\n" + open(vf).read()
+                (" +trace6" if self.trace else "") + (" +rates:" + rsum if ng and rf else "") + "\n" + open(vf).read()
             if os.path.exists(lib) and fresh(lib, srcs[1:]) and os.path.exists(stamp) and open(stamp).read() == key:
                 return md, lib                   # unchanged partition: keep its build
             shutil.rmtree(md, ignore_errors=True)
@@ -4095,12 +4155,10 @@ class Split:
             if icog:                             # change-gated ico region (tools/icogate.py)
                 log(f"{mn}: " + icogate.transform(md))
             if ng:                               # change-gated logic functions (tools/nbagate.py)
-                msg = nbagate.transform(md)
+                msg = nbagate.transform(md, count=self.trace, rates=self._rates(mn))
                 log(f"{mn}: " + msg)
                 if "skipped" in msg:
                     print(f"{mn}: {msg}", file=sys.stderr)
-                elif self.trace:
-                    self._trace_gate(mn)
             sh(["make", "-s", "-C", md, "-f", f"V{mn}.mk", "-j", str(jobs), f"V{mn}__ALL.a"])
             open(stamp, "w").write(key)
             return md, lib
@@ -4157,7 +4215,7 @@ def profile(sp, cycles, ratios, threads=1, env=None):
                      "evals_per_cycle": (r[1] + r[3] + r[5] + r[7]) / cycles,
                      "idle": p2[p]["idle"] / cycles if threads >= sp.k else None,
                      "state_bytes": p2[p]["state_bytes"], "save_tsc": p2[p]["save_tsc"],
-                     "restore_tsc": p2[p]["restore_tsc"], "ng_runs": p2[p]["ng_runs"], "ng_idle": p2[p]["ng_idle"],
+                     "restore_tsc": p2[p]["restore_tsc"], "ng_runs": p2[p]["ng_runs"],
                      # per input channel: [channel, messages, messages that changed a value]
                      "inputs_activity": p2[p]["in"]})
     if getattr(sp, "unit_part", None):
@@ -4271,9 +4329,8 @@ def main():
                 if sp.cls[x["p"]] not in sp.gated:
                     print(f"  p{x['p']}: {y['tsc_per_cycle']:>10,.0f} TSC/cycle, not gated (multithreaded or not recognised)")
                     continue
-                runs, idle = x["ng_runs"] / a.cycles, 100 * x["ng_idle"] / max(1, x["ng_runs"])
                 print(f"  p{x['p']}: gated {x['tsc_per_cycle']:>10,.0f} TSC/cycle, ungated {y['tsc_per_cycle']:>10,.0f}: "
-                      f"{'gated' if c else 'ungated'} ({runs:,.1f} function runs/cycle, {idle:.0f}% changed nothing)")
+                      f"{'gated' if c else 'ungated'} ({x['ng_runs'] / a.cycles:,.1f} function runs/cycle)")
             choice = ",".join(map(str, pick))
             open(os.path.join(sp.dir, "nbagate.txt"), "w").write(choice + "\n")
             print(f"HDLPDES_NBAGATE={choice} (saved for HDLPDES_NBAGATE=auto in {os.path.join(sp.dir, 'nbagate.txt')})")
