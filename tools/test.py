@@ -62,11 +62,14 @@ GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threa
     ("clksoc", "inst:designs/specs/clksoc_dom4.json", 3000, "1,4", "clk=1,clk_aon=7"),
     ("clksoc", "inst:designs/specs/clksoc_mix3.json", 3000, "4", "clk=3,clk_aon=2"),
     ("clksoc", "inst:designs/specs/clksoc_gen5.json", 3000, "4", "clk=2,clk_aon=3"),
+    ("regbank", "inst:designs/specs/regbank_2.json", 5000, "1,2", ""),        # decoders and memories, mostly idle (for the gate)
 ]
 AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock ratios, partitions)
     ("mdsoc_2x2", "2000:12000", "", "3"),
     ("clksoc", "2000:12000", "clk=1,clk_aon=7", "4"),
     ("systolic8", "2000:12000", "", "2"),               # no instances: units are clusters of flip-flops
+    ("picorv32_rand", "2000:12000", "", "3"),           # one instance that is mostly its own logic
+    ("regbank", "2000:12000", "", "2"),
 ]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
@@ -137,7 +140,7 @@ def main():
     if "--auto" in sys.argv:
         for d, w, r, k in AUTO:
             out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "autosplit.py"), "run", d, "--window", w, "--parts", k, "--tag", "_test",
-                                  "--rounds", "2", "--secs", "4", "--top", "1", "--reps", "1"] + (["--clock-ratio", r] if r else []),
+                                  "--rounds", "2", "--effort", "10", "--top", "1", "--reps", "1"] + (["--clock-ratio", r] if r else []),
                                  capture_output=True, text=True)
             lines = [l for l in out.stdout.splitlines() if "monolithic" in l]
             for line in lines or [f"{d}: {(out.stdout + out.stderr).strip().splitlines()[-1:]}"]:

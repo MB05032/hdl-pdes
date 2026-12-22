@@ -680,12 +680,21 @@ def replay_schedule(st, vt, R, mono=1.36e6, comb_act=0.2, cycles=60, fb=None):
     return (ends[-1] - ends[h]) / (cycles - 1 - h) + autopart.SYNC, busy
 
 
+class Unsupported(SystemExit):
+    """A split that the runtime cannot run. parts: the partitions of the spec that would have to be one."""
+
+    def __init__(self, text, parts):
+        super().__init__(text)
+        self.parts = parts
+
+
 class Split:
     """Partitioned design: modules, ports, channels, stimulus and output maps."""
 
     def __init__(self, design, spec, tag=None, mode="auto", replicate=True, expand_comb=False, dup_max=0.02,
-                 trace=False):
+                 trace=False, seed=None):
         self.design, self.mode, self.replicate, self.expand_comb = design, mode, replicate, expand_comb
+        self.seed = seed or os.environ.get("HDLPDES_SEED_FROM")
         self.trace = trace                       # record every eval (tools/autosplit.py)
         self.dup_max = dup_max
         self.notes = []
@@ -760,32 +769,40 @@ class Split:
             shutil.copy(os.path.join(ungated, "rounds.json"), seedf)   # (used below if its key matches)
         seedkey = [[units, self.glue_spec, sj.get("expand", {}), sj.get("dup", [])] if len(set(sj) & {"glue", "expand", "dup"})
                    else units, self.expand_comb, self.dup_max, [os.path.getmtime(x) for x in vr.sources(design)]]
-        # HDLPDES_SEED_FROM=<build dir of another spec of the same design>: start from its
-        # sets (a related spec: the same clock managers expand the same way), with each
-        # expanded instance in the partition of its nearest unit ancestor in this spec
-        alt = os.environ.get("HDLPDES_SEED_FROM")
-        if not os.path.exists(seedf) and alt and os.path.exists(os.path.join(alt, "rounds.json")):
-            sd = json.load(open(os.path.join(alt, "rounds.json")))
-            if sd.get("key", [None] * 4)[1:] == seedkey[1:]:
-                def part_of(P, old):
-                    while P:
-                        if P in units:
-                            return units[P]
-                        P = P.rpartition(".")[0]
-                    return old
-                expand = {P: part_of(P, q) for P, q in dict(sd["expand"]).items()}
-                dup, keep = set(sd["dup"]), set(sd["keep"])
-                self.clock_dup = set(sd["clock_dup"])
-                self.cascade_expanded = set(sd["cascade_expanded"])
-                log(f"seeded from {alt}/rounds.json (another spec): {len(expand)} expanded, {len(dup)} duplicated")
-        if os.path.exists(seedf) and not os.environ.get("HDLPDES_NO_SEED"):
-            sd = json.load(open(seedf))
-            if sd.get("key") == seedkey:
-                expand, dup, keep = dict(sd["expand"]), set(sd["dup"]), set(sd["keep"])
-                self.clock_dup = set(sd["clock_dup"])
-                self.cascade_expanded = set(sd["cascade_expanded"])
-                self.bitsplit = sd.get("bitsplit", {})
-                log(f"seeded from {seedf}: {len(expand)} expanded, {len(dup)} duplicated")
+        # seed (or HDLPDES_SEED_FROM) is the build directory of another spec of the same design. Its sets are a start too, since
+        # the same clock managers expand and the same ports split; each expanded instance goes to the partition of its
+        # nearest unit in this spec. So are those of other units (tools/autosplit.py merges some, or chooses them again)
+        def related(sd, src):
+            nonlocal expand, dup, keep
+            if (sd.get("key") or [None] * 4)[1:] != seedkey[1:]:
+                return log(f"not seeded from {src}: made from other sources or with other options")
+
+            def part_of(P, old):
+                while P:
+                    if P in units:
+                        return units[P]
+                    P = P.rpartition(".")[0]
+                return old if old in units.values() and not self.trace else None
+            more = {P: part_of(P, q) for P, q in dict(sd["expand"]).items()}
+            expand = {**{P: q for P, q in more.items() if q is not None}, **expand}
+            dup, keep = dup | set(sd["dup"]), set(sd["keep"])
+            self.clock_dup = set(sd["clock_dup"]) | getattr(self, "clock_dup", set())
+            self.cascade_expanded = {P for P in sd["cascade_expanded"] if P in expand} | getattr(self, "cascade_expanded", set())
+            self.bitsplit = sd.get("bitsplit", {})
+            log(f"seeded from {src} (another spec): {len(expand)} expanded, {len(dup)} duplicated")
+        sd = json.load(open(seedf)) if os.path.exists(seedf) else {}
+        if os.environ.get("HDLPDES_NO_SEED"):
+            pass
+        elif sd.get("key") == seedkey:
+            expand, dup, keep = dict(sd["expand"]), set(sd["dup"]), set(sd["keep"])
+            self.clock_dup = set(sd["clock_dup"])
+            self.cascade_expanded = set(sd["cascade_expanded"])
+            self.bitsplit = sd.get("bitsplit", {})
+            log(f"seeded from {seedf}: {len(expand)} expanded, {len(dup)} duplicated")
+        elif sd and self.trace:
+            related(sd, seedf)
+        elif self.seed and os.path.exists(os.path.join(self.seed, "rounds.json")):
+            related(json.load(open(os.path.join(self.seed, "rounds.json"))), self.seed + "/rounds.json")
         own = tot = None
         while True:
             self.notes = []
@@ -1107,13 +1124,17 @@ class Split:
         unit_types = {t for t, _ in units.values()}
         fj = os.path.join(self.dir, "flat.json")
         ys = os.path.join(self.dir, "flat.ys")
-        HJ = json.load(open(hj))
-        for t in unit_types:
-            HJ["modules"][t].setdefault("attributes", {})["keep_hierarchy"] = "1"
-        kj = os.path.join(self.dir, "keep.json")
-        open(kj, "w").write(json.dumps(HJ))   # (dumps: the C encoder)
-        open(ys, "w").write(f"read_json {kj}\nhierarchy -top {design}\nflatten\nopt_clean\nwrite_json {fj}\n")
-        sh(["yosys", "-q", "-s", ys])
+        key = (hj, os.path.getmtime(hj), frozenset(unit_types))
+        if getattr(self, "flatkey", None) != key:    # (a later round often flattens the same instances)
+            HJ = json.load(open(hj))
+            for t in unit_types:
+                HJ["modules"][t].setdefault("attributes", {})["keep_hierarchy"] = "1"
+            kj = os.path.join(self.dir, "keep.json")
+            open(kj, "w").write(json.dumps(HJ))   # (dumps: the C encoder)
+            del HJ
+            open(ys, "w").write(f"read_json {kj}\nhierarchy -top {design}\nflatten\nopt_clean\nwrite_json {fj}\n")
+            sh(["yosys", "-q", "-s", ys])
+            self.flatkey = key
         F = json.load(open(fj))
         top = F["modules"][design]
         nbyp = bypass_feedthroughs(H, top, units)
@@ -1132,6 +1153,9 @@ class Split:
             return c.get("port_directions", {})
         assign, obits, ibits = {}, {}, {}
         glue_spec = getattr(self, "glue_spec", {})
+        home = collections.defaultdict(set)      # instances whose flip-flops lie in several partitions have none themselves
+        for cn, q in glue_spec.items():
+            home[cn[1:] if cn.startswith("@") else cell_path(cn)].add(q)
         drv_of, rd_of = {}, collections.defaultdict(list)
         for cn, c in top["cells"].items():
             d = cdirs(c)
@@ -1158,7 +1182,7 @@ class Split:
                 q = cell_path(cn)
                 while q not in glue_hint and q:
                     q = q.rpartition(".")[0]
-                if q in glue_hint:
+                if q in glue_hint and len(home.get(q, ())) < 2:
                     assign[cn] = glue_hint[q]
         missing = [P for P in units if P not in top["cells"]]
         if missing:
@@ -1210,6 +1234,25 @@ class Split:
                 if votes and cn not in glue_spec and "@" + cell_path(cn) not in glue_spec:
                     assign[cn] = votes.most_common(1)[0][0]
         seq = {cn: assign[cn] for cn, c in top["cells"].items() if cn not in units and c["type"] in SEQ_TYPES}
+        # logic that a primary output follows goes with most of the state that it reads (replicate() leaves it in place)
+        pos = {x for q in top["ports"].values() if q["direction"] == "output" for x in q["bits"] if isinstance(x, int)}
+        for cn in top["cells"]:
+            if cn in units or cn in seq or pos.isdisjoint(obits[cn]):
+                continue
+            votes, seen, todo = collections.Counter(), {cn}, [cn]
+            while todo:
+                for x in ibits[todo.pop()]:
+                    d = drv_of.get(x)
+                    if x in seen or d is None:
+                        continue
+                    seen.add(x)
+                    if d in units or d in seq:
+                        votes[assign[d]] += 1
+                    elif d not in seen:
+                        seen.add(d)
+                        todo.append(d)
+            if votes:
+                assign[cn] = min(votes, key=lambda q: (-votes[q], q))
         if self.replicate:
             nrep = replicate(F, design, assign, set(units), set(dup))
             if nrep:
@@ -1361,12 +1404,27 @@ class Split:
             out.append(f"bit {x}: names {nm}, driver {dd}")
         return "; ".join(out)
 
+    def _unsupported(self, text, parts):
+        spec = {p: q for q, p in getattr(self, "unit_of", {}).items()}
+        return Unsupported(text, sorted({spec.get(p, p) for p in parts}))
+
     def _check_mixed(self):
         if getattr(self, "mixedck", None):
             a, pn, b = self.mixedck[0]
-            sys.exit(f"partition {b}: clock input p{a}.{pn} changes at several levels of a time step (e.g. a "
-                     f"clock mux or gate whose control changes with the clock); place that clock logic with its users"
-                     f"\n  phase {self.port_phase.get((a, pn))}, lmin {self.port_lmin.get((a, pn))}; {self._netdesc(a, pn)}")
+            raise self._unsupported(
+                f"partition {b}: clock input p{a}.{pn} changes at several levels of a time step (e.g. a "
+                f"clock mux or gate whose control changes with the clock); place that clock logic with its users"
+                f"\n  phase {self.port_phase.get((a, pn))}, lmin {self.port_lmin.get((a, pn))}; {self._netdesc(a, pn)}", (a, b))
+
+    def conflicts(self):
+        """What the runtime cannot do in this split: a list of Unsupported."""
+        out = []
+        for p in range(self.k):
+            try:
+                self._schedule(p)
+            except Unsupported as e:
+                out.append(e)
+        return out
 
     def _cascade_units(self):
         """Unit instances that clock some of their own logic with clocks derived inside
@@ -2914,7 +2972,7 @@ class Split:
             L.append(f'#include "V{mn}.h"')
             L.append(f'#include "V{mn}___024root.h"')
             if mn in getattr(self, "gated", ()):
-                L.append(f'void V{mn}___024root___ng_dump(V{mn}___024root*, FILE*);')
+                L.append(f'void V{mn}___024root___ng_dump(V{mn}___024root*, FILE*); bool V{mn}___024root___ng_owes(const V{mn}___024root*, uint32_t);')
         L += [
             'static inline uint64_t mix64(uint64_t x) {',
             '  x += 0x9e3779b97f4a7c15ull; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;',
@@ -3532,30 +3590,62 @@ class Split:
         L.append('  }')
         return L
 
+    def _phases(self, p):
+        """The phases after (0, 0) at which partition p has work in a time step: {phase: {"outs": [(index among its output
+        channels, channel, its description)] to publish, "ck": [channels] that clock flops now, "latch": [channels] that
+        changed a latch input before, to settle it}}."""
+        Z, extra = (0, 0), collections.defaultdict(lambda: {"outs": [], "ck": [], "latch": []})
+        for j, (ci, ch) in enumerate((ci, ch) for ci, ch in enumerate(self.chans) if ch["src"] == p):
+            if ch["phase"] > Z:
+                extra[ch["phase"]]["outs"].append((j, ci, ch))
+        eck = {ci: (self.chans[ci]["phase"][0] + lo, 0) for ci, (lo, hi) in self.ckin[p].items()}  # first eval
+        for ci, P in eck.items():
+            if P > Z:
+                extra[P]["ck"].append(ci)
+        for ci in self.latchin[p]:
+            P = (self.chans[ci]["phase"][0], self.chans[ci]["phase"][1] + 1)
+            if ci in eck and eck[ci] > P:
+                continue      # it also clocks logic here: applied (to the latch too) at that phase
+            if P > Z:
+                extra[P]["latch"].append(ci)
+        return extra
+
+    def _asks(self, mn):
+        """For the change gate (nbagate.transform): the output ports of a partition with this model that it publishes after
+        an eval that runs no clocked logic, per phase, and the ports it publishes after the others. self.ask gets the
+        numbers of the lists: {(partition, phase or None: the others): number, from 1 on}."""
+        comb, edge = [], set()
+        for p in range(self.k):
+            if self.cls[p] != mn:
+                continue
+            ph = self._phases(p)
+            quiet = {P for P, x in ph.items() if x["outs"] and not x["ck"] and not x["latch"]}
+            by = collections.defaultdict(set)
+            for ch in self.chans:
+                if ch["src"] == p:
+                    (by[ch["phase"]] if ch["phase"] in quiet else edge).update(self.pname[(p, pn)] for pn in ch["ports"])
+            for ci, (_, _, fm) in self._lookahead().items():
+                if self.chans[ci]["src"] == p:
+                    edge.update(self.pname[(p, pn)] for v in fm.values() for pn, _ in v)
+            for P, ports in sorted(by.items()):
+                if sorted(ports) not in comb:
+                    comb.append(sorted(ports))
+                self.ask[(p, P)] = comb.index(sorted(ports)) + 1
+        for p in range(self.k):
+            if self.cls[p] == mn:
+                self.ask[(p, None)] = len(comb) + 1
+        return {"comb": comb, "edge": sorted(edge)}
+
     def _schedule(self, p):
         """The phases after (0, 0) at which partition p evaluates in a time step, and for
         each the input channels (indices into this partition's input list) that must be
         applied first: [(phase, "ck" | "comb", [input index])]. Shared by the runtime
         generator (_stepper) and the schedule replay (predict)."""
         ins = [(ci, ch) for ci, ch in enumerate(self.chans) if ch["dst"] == p]
-        outs = [(ci, ch) for ci, ch in enumerate(self.chans) if ch["src"] == p]
         Z = (0, 0)
         iidx = {ci: i for i, (ci, _) in enumerate(ins)}
-        ckin, latchin = self.ckin[p], self.latchin[p]
-        eck = {ci: (self.chans[ci]["phase"][0] + lo, 0) for ci, (lo, hi) in ckin.items()}
-        extra = collections.defaultdict(lambda: {"outs": [], "ck": [], "latch": []})
-        for j, (ci, ch) in enumerate(outs):
-            if ch["phase"] > Z:
-                extra[ch["phase"]]["outs"].append((j, ci, ch))
-        for ci, P in eck.items():
-            if P > Z:
-                extra[P]["ck"].append(ci)
-        for ci in latchin:
-            P = (self.chans[ci]["phase"][0], self.chans[ci]["phase"][1] + 1)
-            if ci in eck and eck[ci] > P:
-                continue
-            if P > Z:
-                extra[P]["latch"].append(ci)
+        eck = {ci: (self.chans[ci]["phase"][0] + lo, 0) for ci, (lo, hi) in self.ckin[p].items()}
+        extra = self._phases(p)
         levels = sorted(extra)
         out = []
         for P in levels:
@@ -3585,9 +3675,10 @@ class Split:
                                                if ch["phase"] < P and eck.get(ci, Z) <= P})
                     early = []
                 if early:
-                    sys.exit(f"partition {p}: an output at phase {P} depends combinationally on input(s) from "
-                             f"p{', p'.join(str(self.chans[c]['src']) for c in early)} that also clock logic here "
-                             f"one level later; not supported")
+                    src = sorted({self.chans[c]["src"] for c in early})
+                    raise self._unsupported(f"partition {p}: an output at phase {P} depends combinationally on input(s) from "
+                                            f"p{', p'.join(map(str, src))} that also clock logic here one level later; not "
+                                            "supported", [p] + src)
             out.append((P, "ck" if x["ck"] else "comb", need))
         return out
 
@@ -3641,23 +3732,7 @@ class Split:
         Z = (0, 0)
         iidx = {ci: i for i, (ci, _) in enumerate(ins)}
         ckin, latchin = self.ckin[p], self.latchin[p]
-        eck = {ci: (self.chans[ci]["phase"][0] + lo, 0) for ci, (lo, hi) in ckin.items()}  # first eval
-        # phases after (0, 0) at which this partition has work in a time step: publishing
-        # outputs of that phase, evaluating flops clocked by a clock input, or settling
-        # latches after a latch input changed
-        extra = collections.defaultdict(lambda: {"outs": [], "ck": [], "latch": []})
-        for j, (ci, ch) in enumerate(outs):
-            if ch["phase"] > Z:
-                extra[ch["phase"]]["outs"].append((j, ci, ch))
-        for ci, P in eck.items():
-            if P > Z:
-                extra[P]["ck"].append(ci)
-        for ci in latchin:
-            P = (self.chans[ci]["phase"][0], self.chans[ci]["phase"][1] + 1)
-            if ci in eck and eck[ci] > P:
-                continue      # it also clocks logic here: applied (to the latch too) at that phase
-            if P > Z:
-                extra[P]["latch"].append(ci)
+        extra = self._phases(p)
         plain = [(j, ci, ch) for j, (ci, ch) in enumerate(outs) if ch["phase"] <= Z]
         levels = sorted(extra)
         # inputs a falling-edge eval need not wait for: they change only at rising edges,
@@ -3708,7 +3783,7 @@ class Split:
             fall = getattr(self, "skipfall", {}).get(p)
             L += ['  std::vector<uint32_t> tb; std::vector<uint32_t> chg;',
                   '  void trFall() {' + "".join(f" top.rootp->__Vtrigprevexpr___TOP__{v} = top.{c};" for v, c in fall or ()) + ' }'] + \
-                (['  // the log of a window: the model before it, the input ports and the kind (1: a skipped falling edge) of each eval',
+                (['  // the log of a window: the model before it, the input ports and the kind (1: a skipped falling edge, else 2 * __VgAsk) of each eval',
                   '  std::vector<char> rs, re, rl, rk; int64_t rw = -1; std::vector<uint64_t> ht; std::vector<uint32_t> hn; int nagain = 0, nbad = 0;',
                   '  void trLog(int64_t w, char kind) {',
                   '    auto& R = *top.rootp; const size_t n = sizeof R.__VgShadow;',
@@ -3720,12 +3795,12 @@ class Split:
                   '    re.assign((char*)&R, (char*)(&R + 1)); memcpy((void*)&R, rs.data(), rs.size());',
                   '    ht.resize(ns); hn.resize(ns); R.__VgRt = 0; for (auto& x : R.__VgAt) x = 0; for (auto& x : R.__VgAn) x = 0;',
                   '    for (size_t i = 0; i < rk.size(); i++) { memcpy(R.__VgPorts(), rl.data() + i * n, n);',
-                  '      R.__VgTime = 8 * i >= rk.size(); if (rk[i]) trFall(); else top.eval(); }',
+                  '      R.__VgTime = 8 * i >= rk.size(); R.__VgAsk = rk[i] >> 1; if (rk[i] & 1) trFall(); else top.eval(); }',
                   '    for (size_t i = 0; i < ns; i++) { ht[i] += R.__VgAt[i]; hn[i] += R.__VgAn[i]; }',
                   '    nagain++; nbad += memcmp(R.__VgPorts() + n, re.data() + (R.__VgPorts() + n - (char*)&R), R.__VgArea - n) != 0;   // (the ports: already those of the next eval)',
                   '    memcpy((void*)&R, re.data(), re.size()); }'] if gt else ['  void trLog(int64_t, char) {}']) + \
                 ['  void trEv(int k) {',
-                  '    const uint64_t b_ = __rdtsc(); trw = trf.empty() ? -1 : trWin(t / (2 * r[0])); trLog(trw, 0);',
+                  '    const uint64_t b_ = __rdtsc(); trw = trf.empty() ? -1 : trWin(t / (2 * r[0])); trLog(trw, ' + ("char(2 * top.rootp->__VgAsk)" if gt else "0") + ');',
                   '    const int w_ = trw < 0 ? -1 : trw % 4; const bool on = w_ == 0; if (!on) trw = -1;'] + \
                 ([f'    uint64_t bm[{max(1, nw)}] = {{}}; top.rootp->__VgTr = bm; top.rootp->__VgTime = on ? 2 : w_ == 1; top.rootp->__VgRt = w_ == 2; top.rootp->__VgIn = 0;'] if gt else []) + \
                 ['    const uint64_t a_ = __rdtsc(); top.eval(); const uint64_t d_ = __rdtsc() - a_;',
@@ -3763,6 +3838,9 @@ class Split:
         if opt:
             L.append('  void optStats(uint64_t& a, uint64_t& b, uint64_t& c) override { a = nspec; b = nroll; c = npred; }')
         if self.cls[p] in getattr(self, "gated", ()):
+            # Evals of the phases without clocked logic settle only what their outputs need (see _asks). owes: was
+            # something put off that is needed now?
+            L.append(f'  bool owes(uint32_t a) const {{ return V{self.cls[p]}___024root___ng_owes(top.rootp, a); }}')
             L.append('  uint64_t ngRuns() override { return top.rootp->__VgRuns; }')
             L.append(f'  void ngDump(FILE* f) override {{ V{self.cls[p]}___024root___ng_dump(top.rootp, f); }}')
             L.append('  void ngClear() override { auto& R = *top.rootp; if (!R.__VgStat) return; R.__VgSmp = 0; R.__VgAe = 0;')
@@ -3929,6 +4007,8 @@ class Split:
             x = extra[P]
             return chg([ci for _, ci, _ in x["outs"]] + x["ck"] + x["latch"])
         sched = dict((P, need) for P, kind, need in self._schedule(p))
+        ask = self.ask if self.cls[p] in getattr(self, "gated", ()) else {}
+        owes = f" || owes({ask[p, None]})" if ask else ""
         for li, P in enumerate(levels):
             x = extra[P]
             need = sched[P]
@@ -3936,7 +4016,10 @@ class Split:
             L.append(f'        if ({active(P)}) {{')
             for i in need:
                 L += poll(i, True, '          ')
-            L.append('          if (pend) { EV(1); pend = false; }')
+            if (p, P) in ask:
+                L.append(f'          if (pend || owes({ask[p, P]})) {{ top.rootp->__VgAsk = {ask[p, P]}; EV(1); top.rootp->__VgAsk = 0; pend = false; }}')
+            else:
+                L.append(f'          if (pend{owes}) {{ EV(1); pend = false; }}')
             for j, ci, ch in x["outs"]:
                 L.append(f'          if ({chg([ci])}) publish{j}(t);')
             L.append('        }')
@@ -3964,7 +4047,7 @@ class Split:
         # falling-edge sensitive, this time's primary-input changes share the clock-edge
         # eval. Inputs that change without a local clock edge stay pending until the next
         # eval, unless outputs must be published now.
-        L += ['      if (dump && (ev & 1) && rect != t) { if (pend) { EV(2); pend = false; } record(); rect = t; }',
+        L += ['      if (dump && (ev & 1) && rect != t) { ' + ("while (pend || owes(0))" if ask else "if (pend)") + ' { EV(2); pend = false; } record(); rect = t; }',
               '      bool e = false, d = false, up = false;']
         # inputs of a phase below (0, 0), gated clocks, are needed at t itself, in the
         # same eval() as the primary clocks' edges (after the outputs are recorded)
@@ -4019,7 +4102,7 @@ class Split:
                 L += ['      if (e && !up) { EV(3); pend = d = false; }']
         L.append('      if (d) pend = true;')
         if plain:
-            L.append(f'      if (pend && ({chg([ci for _, ci, _ in plain])})) {{ EV(2); pend = false; }}')
+            L.append(f'      if ({"(" + "pend" + owes + ")" if owes else "pend"} && ({chg([ci for _, ci, _ in plain])})) {{ EV(2); pend = false; }}')
         for j, ci, ch in plain:
             if ci in la:
                 Lk, ck_, _ = la[ci]
@@ -4112,6 +4195,8 @@ class Split:
         if self.comb_through:                    # (the runtime would silently drop a dependency)
             sys.exit(f"{self.design} [{os.path.basename(self.dir)}]: not runnable conservatively, combinational cycle "
                      f"between partitions: {self.comb_through[0][2][1]}")
+        for e in self.conflicts():               # (before hours of compiling)
+            raise e
         exe = os.path.join(self.dir, "Vsplit")
         rf = getattr(self, "ratefile", None) if NBAGATE else None
         deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.sources(self.design) + GATESRC + [rf] * bool(rf)
@@ -4119,6 +4204,8 @@ class Split:
             self.gated = self._gated()
             return exe
         rsum = hashlib.sha1(open(rf, "rb").read()).hexdigest()[:12] if rf else ""
+        self.ask = {}
+        asks = {mn: self._asks(mn) if NBAGATE else None for mn in self.vfiles}
 
         def one(mn, vf, jobs):
             """Verilate and compile one partition class; returns (model directory, library)."""
@@ -4138,7 +4225,8 @@ class Split:
                 cmd.insert(cmd.index("-O3") + 1, "-fno-inline-cfuncs")
             key = " ".join(cmd) + (" +icogate" if icog else "") + \
                 (" +nbagate:" + hashlib.sha1(b"".join(open(x, "rb").read() for x in GATESRC)).hexdigest()[:12] if ng else "") + \
-                (" +trace6" if self.trace else "") + (" +rates:" + rsum if ng and rf else "") + "\n" + open(vf).read()
+                (" +trace6" if self.trace else "") + (" +rates:" + rsum if ng and rf else "") + \
+                (" +asks:" + hashlib.sha1(json.dumps(asks[mn]).encode()).hexdigest()[:12] if ng else "") + "\n" + open(vf).read()
             if os.path.exists(lib) and fresh(lib, srcs[1:]) and os.path.exists(stamp) and open(stamp).read() == key:
                 return md, lib                   # unchanged partition: keep its build
             shutil.rmtree(md, ignore_errors=True)
@@ -4155,7 +4243,7 @@ class Split:
             if icog:                             # change-gated ico region (tools/icogate.py)
                 log(f"{mn}: " + icogate.transform(md))
             if ng:                               # change-gated logic functions (tools/nbagate.py)
-                msg = nbagate.transform(md, count=self.trace, rates=self._rates(mn))
+                msg = nbagate.transform(md, count=self.trace, rates=self._rates(mn), asks=asks[mn])
                 log(f"{mn}: " + msg)
                 if "skipped" in msg:
                     print(f"{mn}: {msg}", file=sys.stderr)

@@ -14,13 +14,20 @@ rewrite makes a function run only when it might change something:
     compares. A changed member marks its readers (logic functions and act-trigger groups)
     and its other writers dirty. Input ports are compared with a copy taken at the
     previous eval. Memories over BIGMEM bytes, and arrays over SMALLMEM bytes that are only
-    written under a condition, are not compared: their write statements set a flag instead.
+    written under a condition, are not compared as a whole: a statement that writes one marks
+    their readers if it changes the element. A table with a single one, which Verilator makes to
+    decode a value, stands for that value: the value is compared.
   * The tracked members are laid out by writer: members with the same set of writing
     functions are contiguous and 8-byte aligned, input ports first. A function's outputs
     are then a few runs of memory, saved and compared in 32-byte blocks.
   * The act and nba regions are scanned through a dirty bitmap in Verilator's call order;
     a dirty function runs if one of its triggers fired (the guard of its call). The
     triggers themselves are computed by Verilator's function, in every eval.
+  * A partition evaluates several times per clock cycle, because the inputs arrive in phases
+    and other partitions wait for outputs. gsplit.py says which outputs it publishes after
+    which eval (`asks`), and an eval between two clock edges runs only the functions behind
+    the inputs that those outputs, or the clocks, depend on. The others stay dirty, until an
+    eval asks for what they write or clocked logic is about to run (`__VgAsk`, ng_owes).
   * The bookkeeping only pays for functions that are often idle. So the model measures
     itself: now and then (64 evals of 8,192, later of 65,536) every function is gated,
     counted and timed. From that, the functions that ran in nearly every eval they were
@@ -31,7 +38,8 @@ rewrite makes a function run only when it might change something:
     Verilator, idle logic nothing, and both kinds can share a partition.
 
 Exactness: a skipped function's inputs equal those of its last run and its outputs hold
-what that run wrote, so running it would change nothing. A function that calls anything
+what that run wrote, so running it would change nothing. A function that is put off runs
+before anything reads what it writes. A function that calls anything
 not known to be pure (system tasks, DPI, time, random) runs whenever triggered; one that
 reads a member written outside the gated functions likewise. Going back to Verilator's code,
 the gate settles the changed inputs once more: Verilator finds them by comparing with their
@@ -89,6 +97,8 @@ DECL = re.compile(r"(?:CData|SData|IData|QData|EData|VlWide<\d+>|VlUnpacked<.*>|
 IFP = re.compile(r"if\s*\(")
 DOP = re.compile(r"\s*(do|struct)\b")
 ELSEP = re.compile(r"\s*else\b\s*")
+ONEHOT = re.compile(r"\b__Vdfg_BinToOneHot_(?:Tab|Pre)_")
+CLEAR = re.compile(r"vlSelfRef\.(__Vdfg_BinToOneHot_Tab_\w+)\[vlSelfRef\.(__Vdfg_BinToOneHot_Pre_\w+)\]=0U;")
 
 
 def _verilated_outputs():
@@ -220,6 +230,11 @@ def match(s, i):
     raise ValueError("unbalanced brackets")
 
 
+def writes_args(t):
+    "Whether a piece of code calls a helper of Verilator that writes through an argument (or one that is not known)."
+    return any(OUT.get(x) is None or OUT[x] for x in re.findall(r"\b(VL_\w+)\(", t))
+
+
 def _split_args(s):
     out, d, st = [], 0, 0
     for i, c in enumerate(s):
@@ -323,6 +338,27 @@ def effects(s):
                 W.add(y)
                 R.append((y, None))
         return R, K, W
+    m = re.match(r"(do|while|for)\s*(?=[({])", s)
+    if m:                                               # a loop: whatever its parts read and write, in any order
+        s += "" if s.endswith("}") else ";"
+        src, i, lv = Src(s), m.end(), []
+        e = src.match(i)
+        if m.group(1) == "do":
+            src.leaves(i, e + 1, True, lv)
+            rd(s[e + 1:])
+        else:
+            for x in s[i + 1:e].split(";") if m.group(1) == "for" else ():
+                r, _, w = effects(x)
+                R += r
+                W |= w
+            rd(s[i:e + 1])
+            for x, y in src.statements(e + 1, len(s)):
+                src.leaves(x, y, True, lv)
+        for x, y, _, _ in lv:
+            r, _, w = effects(s[x:y])
+            R += r
+            W |= w
+        return [(x, None) for x, _ in R], [], W
     for y in MEMB.findall(s):                           # anything else: reads and writes all it names
         W.add(y)
         R.append((y, None))
@@ -486,8 +522,12 @@ class Model:
         # arrays of words, and the ports are members of a struct __VprimaryPorts (flattened
         # here into plain members of the root, in every file that names them)
         self.new = "// TOP LEVEL PORTS\n" in raw
-        self.nba, self.replaced = None, set()            # regrouped nba calls and guards; the functions they replace
+        self.regrouped, self.replaced = {}, set()        # per region the regrouped calls and their guards; the functions they replace
         self.busy = set()                                # regrouped functions that run in nearly every cycle
+        self.twins = set()                               # regrouped nba functions the ico region has a copy of
+        self.asks = None                                 # output ports to settle in the evals of the phases (see transform)
+        self.parts = {}                                  # regrouped ico functions: (reads, writes, keeps a value) of their statements
+        self.lazy = {}                                   # ... the variables whose changes in the nba region they have to hear about
         self.rates = {}                                  # changes per cycle of the members, as far as known
         self.h = self.read(self.hdr)
         self._members()
@@ -517,9 +557,49 @@ class Model:
                 if need not in self.F:
                     raise ValueError("no " + need)
         self.actfn = "eval_act" if self.new else "eval_phase__act"   # act triggers, into the nba triggers; act logic
+        self.tabs = self.onehot()
         if "__Vm_threadPoolp" in self.F.get(self.regfn["eval_nba"], {"body": ""})["body"] or "__Vm_mtaskstate" in self.h or \
                 "threadPoolp" in self.h:
             raise ValueError("multithreaded model")
+
+    def onehot(self):
+        """{table: the member that says where its one is}: Verilator (5.050+) looks a value up in a table if it is compared
+        with many constants, and keeps the table with `tab[pre] = 0; tab[x] = 1; pre = x;`."""
+        out, bad = {}, set()
+        for fn, f in self.F.items():
+            b = f["body"]
+            if not ONEHOT.search(b):
+                continue
+            lv, src = [], Src(b)
+            for x, y in src.statements(0, len(b)):
+                src.leaves(x, y, False, lv)
+            st = [re.sub(r"/\*.*?\*/|\s+", "", b[x:y], flags=re.S) for x, y, _, _ in lv]
+            i = 0
+            while i < len(st):
+                m = CLEAR.fullmatch(st[i])
+                if m and i + 2 < len(st) and out.get(m.group(1), m.group(2)) == m.group(2):
+                    t, p = f"vlSelfRef.{m.group(1)}[", f"vlSelfRef.{m.group(2)}="
+                    if st[i + 1].startswith(t) and st[i + 1].endswith("]=1U;") and st[i + 2] == p + st[i + 1][len(t):-5] + ";" and \
+                            not (lv[i][2] or lv[i + 1][2] or lv[i + 2][2]):
+                        out[m.group(1)] = m.group(2)
+                        i += 3
+                        continue
+                bad |= effects(st[i])[2]                 # (written in some other way)
+                i += 1
+        pre = collections.Counter(out.values())
+        return {t: p for t, p in out.items() if t not in bad and p not in bad and pre[p] == 1}
+
+    def effects(self, s):
+        """As effects(). A table with a single one is the same as the value it decodes; the old value, whose one is cleared
+        first, is no input."""
+        if self.tabs and ONEHOT.search(s):
+            m = CLEAR.fullmatch(re.sub(r"\s+", "", s))
+            if m and self.tabs.get(m.group(1)) == m.group(2):
+                return [], [], {m.group(2)}
+            R, K, W = effects(s)
+            return [(self.tabs[x], None) if x in self.tabs else (x, i) for x, i in R], [(x, i) for x, i in K if x not in self.tabs], \
+                {self.tabs.get(x, x) for x in W}
+        return effects(s)
 
     def read(self, path):
         """A generated file, with the ports of a Verilator 5.050+ model as plain root members."""
@@ -587,7 +667,7 @@ class Model:
             src.leaves(x, y, False, lv)
         killed, kw, ue, wr, wl = set(), collections.defaultdict(set), set(), set(), []
         for x, y, guarded, cond in lv:
-            R_, K, W = effects(b[x:y])
+            R_, K, W = self.effects(b[x:y])
             for m, i in R_:
                 if m not in killed and not (i and i in kw[m]):
                     ue.add(m)
@@ -643,8 +723,8 @@ class Model:
                     guards.append(g)
             ok = reg is not None and all(g is not None for g in guards)
             out[r] = [calls, guards if ok else None, b]
-        if self.nba:                                     # logic cut into other functions (tools/regroup.py)
-            out["eval_nba"][:2] = self.nba
+        for r, (calls, guards) in self.regrouped.items():   # logic cut into other functions (tools/regroup.py)
+            out[r][:2] = calls, guards if r == "eval_nba" else None
         return out
 
     def check(self):
@@ -660,6 +740,38 @@ class Model:
             x = sorted(q for q in x if q not in self.mem or self.mem[q]["port"] != "IN")
             if x:
                 raise ValueError("inputs settle in a loop through " + x[0])
+
+    def always(self, L):
+        """The variables that have to be settled in every eval: what the code outside the gated functions reads (the clocks)."""
+        gated, out = {fn for r in REGIONS for fn in L[r][0]} | self.replaced, set()
+        for fn, f in self.F.items():
+            if fn not in gated and fn not in self.regfn.values() and not re.fullmatch(r"eval_(body__)?(ico|act|nba)(__\d+)?", fn):
+                out |= {self.tabs.get(x, x) for x in MEMB.findall(f["body"])}
+        return out & set(self.mem)
+
+    def phased(self, L):
+        """Whether evals may put off logic (with logic in the act region they settle everything)."""
+        return bool(self.asks and L["eval_ico"][0] and not L["eval_act"][0])
+
+    def cone(self, L, A, ports, must):
+        """The functions of the ico region that have to run so that these output ports are settled, and the triggers."""
+        need, out = set(ports) | must, set()
+        for fn in reversed(L["eval_ico"][0]):
+            ue, wr, bad, _ = A[fn]
+            parts = self.parts.get(fn) or [(ue, wr, True)]
+            got = [bool(bad) or not w.isdisjoint(need) for _, w, _ in parts]
+            if not any(got):
+                continue
+            out.add(fn)
+            while True:                                  # (what keeps a value must not run while its inputs are not settled)
+                for (r, _, keeps), g in zip(parts, got):
+                    if g or keeps:
+                        need |= r
+                now = [g or not w.isdisjoint(need) for g, (_, w, _) in zip(got, parts)]
+                if now == got:
+                    break
+                got = now
+        return out
 
     def idle(self, fn):
         """Whether a scheduling function does nothing: no statement but `return 0`."""
@@ -700,7 +812,7 @@ class Model:
             if fn in fi or fn in self.replaced or fn in ("eval_ico", "eval_act", "eval_nba") or \
                     fn in self.regfn.values() or re.fullmatch(r"eval_(body__)?(ico|act|nba)__\d+", fn):
                 continue
-            volatile |= rough_writes(f["body"])
+            volatile |= {self.tabs.get(x, x) for x in rough_writes(f["body"])}
         readers, writers = collections.defaultdict(set), collections.defaultdict(set)   # slots; function indices
         for fn in order:
             ue, wr, bad, wl = A[fn]
@@ -708,6 +820,9 @@ class Model:
                 readers[x].update(fslots[fn])
             for x in wr:
                 writers[x].add(fi[fn])
+        for fn, xs in self.lazy.items():                 # (-1 - slot: hears of changes in the act and nba regions)
+            for x in xs:
+                readers[x].update(-1 - n for n in fslots[fn])
         ins = {x for x, v in self.mem.items() if v["port"] == "IN"}
         for x in ins:
             if writers.get(x):
@@ -741,21 +856,44 @@ class Model:
         busy = slots_of(fi[fn] for fn in self.busy if fn in fi)
         sig, quiet = collections.defaultdict(list), collections.Counter()
 
-        def hears(ws, rs, i=None):
-            return rs | slots_of(ws - {i})
+        # When an eval ends, all combinational logic has settled. The logic behind the input ports (ico region) then has to run
+        # only for what changes before it runs, which is input ports and what that region itself writes, in its order. (Verilator
+        # relies on the same: it runs that logic if an input port has changed, not if a register has.)
+        icos = {}                                        # per function called there: its last slot of that region
+        for n, fn in zip(slots["eval_ico"], L["eval_ico"][0]):
+            icos[fi[fn]] = n
+
+        # That does not hold for a variable that has several values in one pass (one of a procedural block that is used in
+        # between, or that several functions write): what works with an earlier value has to run again after a later one.
+        several = set()
+        for x, ws in writers.items():
+            at = sorted(icos[i] for i in ws if i in icos)
+            if len(at) > 1 or at and any(0 <= n < at[0] for n in readers.get(x, ())):
+                several.add(x)
+
+        # The nba functions that repeat logic of the ico region in turn need not know what changed in that region. Logic that
+        # was taken out of the nba region because the ico region has it (Model.lazy) hears of the changes there.
+        twins, nico = slots_of(fi[fn] for fn in self.twins), len(slots["eval_ico"])
+
+        def hears(ws, rs, i, again):
+            """Who has to know that function i changed a member with the writers ws and the readers rs (again: one of `several`)."""
+            d = rs | slots_of(ws - {i})
+            if i in icos:
+                return {n for n in d if n >= 0 and (again or n > icos[i])} - twins
+            return {n for n in d if n >= nico} | {-1 - n for n in rs if n < 0}
         for x in sorted(tracked - ins, key=lambda x: (self.rates.get(x, 0.0), x)):
             ws, rs = writers[x], readers.get(x, set())
-            d = hears(ws, rs, next(iter(ws)) if len(ws) == 1 else None)
+            d = set().union(*(hears(ws, rs, i, x in several) for i in ws))
             c = 3 if not d else 2 if not d - busy else 1
             if c == 1 and len(ws) == 1:                  # as long as they change in few runs together
                 quiet[min(ws)] += self.rates.get(x, 0.0)
                 c = quiet[min(ws)] > QUIET
-            sig[(tuple(sorted(ws)), int(c), tuple(sorted(rs)))].append(x)
+            sig[(tuple(sorted(ws)), int(c), tuple(sorted(rs)), x in several)].append(x)
         if ins & tracked:
-            sig[((-1,), 0, ())] = sorted(ins & tracked)
+            sig[((-1,), 0, (), False)] = sorted(ins & tracked)
         # A run of members with the same key is a list of anonymous structs of at most 64 members, sorted by alignment.
         lay, off, groups, last = {}, 0, [], None
-        for gi, k in enumerate(sorted(sig, key=lambda k: (k[0], k[1], -max(size[x][1] for x in sig[k]), k[2]))):
+        for gi, k in enumerate(sorted(sig, key=lambda k: (k[0], k[1], -max(size[x][1] for x in sig[k]), k[2], k[3]))):
             xs = sorted(sig[k], key=lambda x: (-size[x][1], -size[x][0], sorted(readers.get(x, ())) if x in ins else 0, x))
             chunks = [xs[i:i + 64] for i in range(0, len(xs), 64)]
             g0, als = None, []
@@ -790,7 +928,7 @@ class Model:
         word = collections.defaultdict(list)
         for x in ins & tracked:
             o, n = lay[x], size[x][0]
-            d = deps(readers.get(x, ()))
+            d = deps({n for n in readers.get(x, ()) if n >= 0} - twins)
             for w in range(o // 8, (o + n - 1) // 8 + 1):
                 lo_, hi_ = max(o - 8 * w, 0), min(o + n - 8 * w, 8)
                 word[w].append(((((1 << (8 * (hi_ - lo_))) - 1) << (8 * lo_)), d))
@@ -811,14 +949,16 @@ class Model:
         OG, MW, after = {}, {}, {}
         for i, fn in enumerate(order):
             by = [collections.defaultdict(list) for _ in range(4)]
-            for (ws, c, rs), g0, g1, ch, _ in cls_of[i]:
-                by[c][frozenset(hears(set(ws), set(rs), i))].append((g0, g1, [x for c_ in ch for x in c_]))
+            for (ws, c, rs, again), g0, g1, ch, _ in cls_of[i]:
+                d = frozenset(hears(set(ws), set(rs), i, again))
+                if d or rates:
+                    by[c][d].append((g0, g1, [x for c_ in ch for x in c_]))
             OG[fn] = [(deps(frozenset().union(*by[c])), [(deps(d), sorted(rs)) for d, rs in sorted(by[c].items(), key=lambda q: q[1][0][0])])
                       for c in range(4)]
-            MW[fn] = {x: deps(readers[x] | slots_of(writers[x] - {i})) for x in A[fn][1] & mems}
+            MW[fn] = {x: deps(hears(writers[x], readers[x], i, x in several)) for x in A[fn][1] & mems}
             xr = set()
             for x in A[fn][1] & opaque:
-                xr |= readers[x] | slots_of(writers[x] - {i})
+                xr |= hears(writers[x], readers[x], i, x in several)
             after[fn] = deps(xr)
         for x in ins:                                    # (a clock is an input port that changes at every edge)
             readers.setdefault(x, set())
@@ -830,9 +970,19 @@ class Model:
                 for n, g in zip(slots[r], guards):
                     d = GU[r].setdefault(tuple(g), collections.defaultdict(int))
                     d[n // 64] |= 1 << (n % 64)
-        return dict(est={fn: round(LOGIC * weight(self.F[fn]["body"])) for fn in order}, L=L, order=order, slots=slots, fslots=fslots, rng=rng, NW=nslot // 64, A=A, groups=groups, lay=lay, area=off,
+        # What an eval has to run of the ico region: everything, or what a set of output ports needs (`asks`: for the evals of
+        # the phases, then for the ports that are published after the other evals)
+        ni = rng["eval_ico"][1]
+        masks = [slots_of(range(len(order))) & set(range(nico))]
+        if self.phased(L):
+            must = self.always(L)
+            masks += [slots_of(fi[fn] for fn in self.cone(L, A, ps, must)) for ps in self.asks["comb"] + [self.asks["edge"]]]
+        ASK = [sum(1 << (n - 64 * w) for n in m if n // 64 == w) for m in masks for w in range(ni)]
+        lz = slots_of(fi[fn] for fn in self.lazy)
+        LZ = [sum(1 << (n - 64 * w) for n in lz if n // 64 == w) for w in range(ni)]
+        return dict(ni=ni, ASK=ASK, LZ=LZ, est={fn: round(LOGIC * weight(self.F[fn]["body"])) for fn in order}, L=L, order=order, slots=slots, fslots=fslots, rng=rng, NW=nslot // 64, A=A, groups=groups, lay=lay, area=off,
                     DL=DL, WI=WI, MK=MK, OG=OG, MW=MW, after=after, GU=GU, falways=falways, inb=inb, tracked=tracked, mems=mems,
-                    opaque=opaque, nslot=nslot, rates=sorted(tracked) if rates else [])
+                    opaque=opaque, nslot=nslot, several=several, rates=sorted(tracked) if rates else [])
 
     # --------------------------------------------------------------------- emit
     def header(self, P):
@@ -868,6 +1018,8 @@ class Model:
               "    CData __VgPhase = 0;",
               "    CData __VgFresh = 0;                 // the last eval was not gated",
               "    CData __VgLast = 0;                  // the last eval was gated, the next one is not",
+              "    CData __VgAsk = 0;                   // what the next eval has to settle: 0 everything, else see NG_ASK",
+              "    CData __VgOpen = 0;                  // logic behind the inputs has been put off: 1 what follows registers, 2 any",
               "    CData __VgPlain = 0;",
               "    CData __VgStat = 0;",
               "    CData __VgTime = 0;                  // 1: time every function, 2: record in __VgTr which ones run",
@@ -895,6 +1047,31 @@ class Model:
     def marks(self, P, d):
         "Statements that mark the dependents d dirty."
         return " ".join(f"vlSelfRef.__VgDirty[{w}] |= {m:#x}ULL;" for w, m in P["DL"][d[0]:d[1]])
+
+    def around(self, P, fn, s, ks):
+        """What goes before and after the statement s, which writes the memories ks, to mark their readers: if s assigns
+        one element, only if that changes."""
+        mk = " ".join(self.marks(P, P["MW"][fn][z]) for z in ks)
+        q = _top_assign(s)
+        m = re.match(r"\s*vlSelfRef\.(\w+)\s*(\[.*\])\s*$", s[:q[0]], re.S) if q and q[1] == "=" else None
+        if m and [m.group(1)] == list(ks):
+            t = re.sub(r"/\*.*?\*/|::|\s+", "", self.ctext(m.group(1)))
+            i, n = 0, 0
+            a = m.group(2)
+            while i < len(a):                            # (the number of indices)
+                if a[i] != "[":
+                    return "{ " + mk + " ", " }"
+                i, n = Src(a).match(i) + 1, n + 1
+                while i < len(a) and a[i].isspace():
+                    i += 1
+            for _ in range(n):
+                u = re.fullmatch(r"VlUnpacked<(.*),\d+>", t)
+                t = u.group(1) if u else "EData" if re.fullmatch(r"VlWide<\d+>", t) else ""
+            c = ctype(t) if t else None
+            if c and c[0] <= SMALLMEM:
+                return (f"{{ auto& vgr = {s[:q[0]].strip()}; const auto vgo = vgr; ",
+                        f" if (VL_UNLIKELY(std::memcmp(&vgo, &vgr, sizeof(vgo)))) {{ {mk} }} }}")
+        return "{ " + mk + " ", " }"
 
     def wrapper(self, P, fn):
         """The function a gated eval calls for fn: it saves the outputs somebody may have to be told about, runs fn, and
@@ -955,9 +1132,9 @@ class Model:
                 if ks:
                     if cond:
                         raise ValueError(f"memory written in a condition in {fn}")
-                    ed.append((x, y, " ".join(self.marks(P, P["MW"][fn][z]) for z in ks)))
-            for x, y, t in sorted(ed, reverse=True):
-                body = body[:x - i] + "{ " + t + " " + body[x - i:y - i] + " }" + body[y - i:]
+                    ed.append((x, y, *self.around(P, fn, b[x:y], ks)))
+            for x, y, pre, post in sorted(ed, reverse=True):
+                body = body[:x - i] + pre + body[x - i:y - i] + post + body[y - i:]
         need = f"vlSelfRef.__VgNeed[{f}]" + (" | -(uint64_t)vlSelfRef.__VgRt" if P["rates"] else "")
         clr = " ".join(f"vlSelfRef.__VgDirty[{w}] &= {~m & (1 << 64) - 1:#x}ULL;" for w, m in sorted(self.slotmask(P, fn).items()))
         return (f"void {R}___ng_f{f}({R}* vlSelf) {{\n{head}" +
@@ -1066,7 +1243,10 @@ class Model:
               arr("uint64_t", "NG_VALID", [f"{x:#x}ull" for x in valid], "0"),
               arr("uint64_t", "NG_ALWAYS", [f"{x:#x}ull" for x in alw], "0"),
               arr("uint32_t", "NG_LEN", [str(length.get(n, 0)) for n in range(N)], "0"),
-              f"constexpr uint32_t NG_NW = {P['NW']}, NG_IN4 = {P['inb'] // 32}, NG_NSLOT = {N};", RUNTIME]
+              arr("uint64_t", "NG_ASK", [f"{x:#x}ull" for x in P["ASK"]], "0"),
+              arr("uint64_t", "NG_LAZY", [f"{x:#x}ull" for x in P["LZ"]], "0"),
+              f"constexpr uint32_t NG_NW = {P['NW']}, NG_IN4 = {P['inb'] // 32}, NG_NSLOT = {N}, NG_NI = {P['ni']}, NG_NASK = {len(P['ASK']) // max(1, P['ni'])};",
+              f"constexpr CData NG_AFTER = {int(any(P['LZ']))};   // __VgOpen after clocked logic has run", RUNTIME]
         C += [self.region_code(P, r) for r in REGIONS]
         C += ["}  // namespace", self.entry(P), self._dump(P)]
         out[f"{R}__nbagate.cpp"] = "\n".join(C) + "\n"
@@ -1077,7 +1257,7 @@ class Model:
         w0, w1 = P["rng"][r]
         n, nm = w1 - w0, "ng_" + r[5:]
         if n == 0:
-            return f"inline void {nm}(Root*) {{}}"
+            return f"inline void {nm}(Root*{', uint32_t' if r == 'eval_ico' else ''}) {{}}"
         if r in P["GU"]:
             tv = "vlSelf->__V" + r[5:] + "Triggered"
             w = "[%d]" if self.new else ".word(%d)"
@@ -1087,7 +1267,7 @@ class Model:
                          " ".join(f"on[{i - w0}] |= {m:#x}ULL;" for i, m in sorted(ws.items())) + " }")
             return "\n".join(L + [f"    ng_scan(vlSelf, on, {w0}, {n});", "}"])
         if r == "eval_ico":                              # (every call depends on input ports that changed)
-            return f"void {nm}(Root* vlSelf) {{ ng_scan(vlSelf, NG_VALID + {w0}, {w0}, {n}); }}"
+            return f"void {nm}(Root* vlSelf, uint32_t ask) {{ ng_scan(vlSelf, NG_ASK + ask * NG_NI, {w0}, {n}); }}"
         it = iter(P["slots"][r])
         call = re.compile(re.escape(self.R) + r"___(\w+)\(vlSelf\);")
         return (f"void {nm}(Root* vlSelf) {{\n    auto& vlSelfRef = *vlSelf;\n    (void)vlSelfRef;\n" +
@@ -1402,8 +1582,9 @@ bool @R___ng_enter(@R* vlSelf) {
   if (VL_UNLIKELY(!vlSelf->__VgGo)) {
     if (vlSelf->__VgLast) {                  // The previous values in which Verilator's code sees that an input changed are as old
       ng_inputs(vlSelf);                     // as its last run. An input that has the value of that time again would go unnoticed:
-      ng_ico(vlSelf);                        // the gate settles the inputs once more.
+      ng_ico(vlSelf, 0);                     // the gate settles the inputs once more, and what it has put off.
       vlSelf->__VgLast = 0;
+      vlSelf->__VgOpen = 0;
     }
     vlSelf->__VgT0 = t0;
     return false;
@@ -1417,18 +1598,34 @@ bool @R___ng_enter(@R* vlSelf) {
   } else {
     ng_inputs(vlSelf);
   }
-  ng_ico(vlSelf);
+  const uint32_t ask = vlSelf->__VgAsk < NG_NASK ? vlSelf->__VgAsk : 0;
+  ng_ico(vlSelf, ask);
+  vlSelf->__VgOpen = ask ? 2 : 0;
   if (VL_UNLIKELY(ti)) vlSelf->__VgIn = __rdtsc() - ti;
   for (uint32_t i = 0;; i++) {
     while (@ACT) {}
-    if (!(@SOME)) break;
+    if (!(@SOME)) {
+      if (VL_UNLIKELY(ask && i)) ng_ico(vlSelf, ask);
+      break;
+    }
+    if (vlSelf->__VgOpen) ng_ico(vlSelf, 0);   // clocked logic must not see anything that is not settled
     ng_nba(vlSelf);
+    vlSelf->__VgOpen = NG_AFTER;
     @CLEAR
     if (VL_UNLIKELY(i == 10000)) VL_FATAL_MT(__FILE__, __LINE__, "", "evaluation did not converge");
   }
   if (tm && vlSelf->__VgWin <= NG_TRYEVALS) vlSelf->__VgTt[0] += __rdtsc() - t0;
   if (VL_UNLIKELY(--vlSelf->__VgWin == 0)) ng_next(vlSelf);
   return true;
+}
+// Has logic behind the inputs been put off that has to run for this (see __VgAsk)? Functions that are hot are not told of changes.
+bool @R___ng_owes(const @R* r, uint32_t ask) {
+  if (!r->__VgGo && !r->__VgLast) return false;
+  if (ask >= NG_NASK) ask = 0;
+  const uint64_t any = r->__VgOpen & 2 ? ~0ull : 0, lazy = r->__VgOpen ? ~0ull : 0;
+  uint64_t x = 0;
+  for (uint32_t w = 0; w < NG_NI; w++) x |= (r->__VgDirty[w] | (r->__VgHot[w] & (any | (lazy & NG_LAZY[w])))) & NG_ASK[ask * NG_NI + w];
+  return x != 0;
 }
 // ... and after Verilator's loop has run
 void @R___ng_leave(@R* vlSelf) {
@@ -1448,26 +1645,29 @@ def summary(P):
     ns = sum(map(len, P["slots"].values()))
     return (f"{len(P['order'])} functions in {ns} slots ({len(P['falways'])} always run); "
             f"{len(P['tracked'])} tracked members in {P['area']} bytes, output groups {' + '.join(str(sum(len(q[c][1]) for q in P['OG'].values())) for c in range(3))}; "
-            f"{len(P['mems'])} memories, {len(P['opaque'])} opaque; "
+            f"{len(P['mems'])} memories, {len(P['opaque'])} opaque, {len(P['several'])} with several values behind the inputs; "
             f"scan act {'yes' if 'eval_act' in P['GU'] else 'no'}, nba {'yes' if 'eval_nba' in P['GU'] else 'no'}")
 
 
-def transform(md, dry=False, count=False, rates=None):
+def transform(md, dry=False, count=False, rates=None, asks=None):
     """Rewrite a Verilator --Mdir in place (between verilator and make). rates: how often the members change (a function
     from member names to {name: changes per cycle in each workload}), to cut the logic into functions by activity
-    (tools/regroup.py). count: the model can count how often every member changes (for traces).
+    (tools/regroup.py). count: the model can count how often every member changes (for traces). asks: {"comb": [the
+    output ports that are published after an eval of a phase], "edge": the ports published after the other evals}: with
+    __VgAsk = 1 + the index of a phase, an eval settles only what it has to (len(comb) + 1: what the others need).
     Returns a one-line summary; leaves the directory unchanged if the code is not recognised."""
     note = ""
     try:
         m = Model(md)
         m.check()
+        m.asks = asks
         rt = rates(m.mem) if rates else {}
         if rt:
             import regroup
             g = regroup.Regroup(m, sys.modules[__name__], rt)
             if g.run():
                 note = f"; regrouped {g.stat['statements']} statements of {g.stat['functions']} functions into {g.stat['groups']}, " \
-                       f"{g.stat['promoted']} locals shared; {len(rt)} rates"
+                       f"{g.stat['twins']} repeat logic behind the inputs, {g.stat['promoted']} locals shared, {g.stat['lazy']} statements put off; {len(rt)} rates"
         P = m.plan(count)
         hb, src = m.header(P), m.sources(P)
         R, V = m.R, m.V
@@ -1482,7 +1682,7 @@ def transform(md, dry=False, count=False, rates=None):
                     continue
                 if cond:
                     raise ValueError(f"memory written in a condition in {fn}")
-                edits[F["file"]].append((F["bstart"] + x, F["bstart"] + y, "{ " + " ".join(m.marks(P, P["MW"][fn][z]) for z in ks) + " ", " }"))
+                edits[F["file"]].append((F["bstart"] + x, F["bstart"] + y, *m.around(P, fn, F["body"][x:y], ks)))
         mk = os.path.join(md, f"{V}_classes.mk")
         mkt = open(mk).read()
         if "VM_CLASSES_FAST += \\\n" not in mkt:
@@ -1533,7 +1733,7 @@ def transform(md, dry=False, count=False, rates=None):
     # for tools/autosplit.py: the instances each function works for; the words of the dirty bitmap of the ico region;
     # estimated time of the function in each slot; the members whose changes are counted
     est = {n: P["est"][fn] for fn in P["order"] for n in P["fslots"][fn]}
-    json.dump({"ico": P["rng"]["eval_ico"], "len": [est.get(n, 0) for n in range(P["nslot"])], "own": {fn: m.owners(fn, P["A"][fn][3]) for fn in P["order"]}, "rates": P["rates"]},
+    json.dump({"ico": P["rng"]["eval_ico"], "lazy": bool(m.lazy), "len": [est.get(n, 0) for n in range(P["nslot"])], "own": {fn: m.owners(fn, P["A"][fn][3]) for fn in P["order"]}, "rates": P["rates"]},
               open(os.path.join(md, f"{V}__gate.json"), "w"))
     own = "".join(f"\t{f[:-4]} \\\n" for f in src if f.endswith(".cpp"))
     open(mk, "w").write(mkt.replace("VM_CLASSES_FAST += \\\n", "VM_CLASSES_FAST += \\\n" + own, 1))

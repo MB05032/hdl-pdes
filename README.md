@@ -5,7 +5,8 @@
 **hdlpdes** is a research simulator that runs a hardware design as parallel discrete-event simulation
 (PDES). Its current form uses **Verilator as the code generator and hdlpdes as the runtime**:
 
-1. Partition a design at module instances.
+1. Partition a design at module instances, by hand or automatically: `tools/autosplit.py` needs a
+   design, a workload and a number of cores, and no knowledge of the design.
 2. Emit each partition as its own Verilog module and compile it with Verilator.
 3. Run the compiled partitions under a **conservative Chandy–Misra–Bryant runtime**, with lookahead
    taken from the clocking of every boundary signal.
@@ -101,7 +102,26 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
                     sets, channels)
 ```
 
-- **Partitions are module instances** (`inst:` specs, `tools/ipart.py`, `tools/autopart.py`). The
+- **Automatic partitioning** (`tools/autosplit.py`). Everything it needs to know about the design, it
+  measures:
+  1. *Units.* The instance tree is cut from the top down until no unit costs more than 6% of the design.
+     Where instances are too small (hundreds of siblings) or too large (one flat module), the logic is
+     read as a graph: what holds state, weighted by the logic it samples, with an edge for every bit that
+     one reads of another. Recursive bisection (METIS) of that graph gives units that exchange little and
+     that add up to larger pieces just as good. Units on a combinational cycle are merged.
+  2. *Trace.* Every unit becomes a partition of its own, all in one build, and the workload runs once. In
+     sampled windows the run records which functions every eval of every unit ran and which boundary
+     values changed, how long each function takes, and how often each signal changes.
+  3. *Search.* `tools/autosplit.cpp` replays the conservative runtime on that trace for any assignment of
+     units to partitions: which ports cross and in which phase, what each partition evaluates when, and
+     what it waits for. Simulated annealing on these replays looks for the least time per cycle. Nothing
+     is compiled for it.
+  4. *Check.* The best candidates are built, compared with monolithic Verilator over the whole measured
+     window, and timed. The time every unit takes where it now runs corrects the model, and the search
+     runs again. The trace run of step 2 is compared the same way: with every unit a partition, it is the
+     hardest split of the design there is.
+- **Partitions are module instances** (`inst:` specs; `tools/ipart.py` and `tools/autopart.py` are the
+  earlier partitioners). The
   coarsest instances that lie in one partition are compiled from the original Verilog. Only the glue
   above them is flattened, and combinational glue moves to the partitions of the registers it feeds,
   replicated when it feeds several.
@@ -129,7 +149,8 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   stay exact. On Earl Grey's OTBN partition this cut 494k to 333k TSC per cycle; on Rocket it added
   5.6%. Verilator 5.050 and later detect input changes per input themselves, so the pass is off
   for them.
-- **Change-gated functions** (`tools/nbagate.py`, `HDLPDES_NBAGATE`, off by default). Verilator
+- **Change-gated functions** (`tools/nbagate.py`, `HDLPDES_NBAGATE`, off by default, always on in automatic
+  splits). Verilator
   runs every logic function whose trigger fired, whether or not anything it reads has changed. On
   Earl Grey about 0.2% of the state words change in a cycle. The rewrite runs a function only if a
   value it reads changed since its last run, or another function overwrote a value it writes:
@@ -137,20 +158,27 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
     that calls anything not known to be pure runs whenever triggered.
   - A run saves what the function writes, calls it, compares, and marks the readers of what changed.
     Values are laid out by the set of functions that write them, so a function's outputs are a few
-    runs of 32-byte blocks. Writes to memories over 2 KB set a flag instead.
-  - Act triggers are evaluated per group that shares previous-value variables, and only for groups
-    whose inputs changed (5.032 only; on 5.050 and later all act triggers are evaluated).
-  - On 5.050 and later the evaluation loop is in Verilator's runtime library. The gate is entered
-    from the generated region functions, the ports are made plain members of the model, and the
-    partition is verilated with `-fno-inline-cfuncs` so that the logic stays in separate functions.
-  - Both evaluation paths are kept and chosen per partition at run time. `gsplit.py profile` with
-    the flag measures both and saves the cheaper one per partition. Small, busy partitions are
-    slower gated.
+    runs of 32-byte blocks. Writes to memories over 2 KB set a flag instead. The tables of one-hot
+    decoders, which Verilator 5.050 and later clear and set entry by entry, count as changed when their
+    index does.
+  - The model measures itself, a few evals out of thousands. What only functions that run in nearly
+    every eval read is not compared, they simply run again. If Verilator's own code is faster than
+    all that, the model goes back to it until the next look. So one setting serves busy and sleeping
+    workloads.
+  - *Phased evaluation.* A partition evaluates several times per clock cycle, because the values of its
+    neighbours arrive in phases, and Verilator evaluates all logic behind the inputs every time. The gate
+    knows which ports each eval is about to publish. Between two clock edges it runs only the functions
+    behind those. The rest stays marked and runs when an eval needs it, at the latest before the next edge.
   - The gate state lives in Verilator's root object, so checkpoints and shared partition classes
     carry it.
+- **Functions by activity** (`tools/regroup.py`, for specs with a `rates` key; the automatic ones have it).
+  Verilator emits the logic of a clock domain as a few long functions that mix all instances. Gating those,
+  one changed input can cost 10,000 statements, and a quiet block next to a busy one costs its full price. With
+  the change rates from the trace, this pass cuts the functions into statements and puts them together
+  again: the logic that runs nearly always, and clusters per instance for the rest.
 - **Exactness check.** `gsplit.py xcheck` compares every primary output of every cycle with
-  monolithic Verilator. Every feature on this list is on by default only after Rocket, Earl Grey and
-  the regression list matched. A split whose boundary signals form a combinational loop within one
+  monolithic Verilator, and `autosplit.py` does that for every split before it times it: a simulation that
+  has gone astray is often a fast one. A split whose boundary signals form a combinational loop within one
   phase cannot run conservatively, and the build refuses it.
 
 ## Cross-partition messaging
@@ -189,7 +217,7 @@ This section describes an ungated Earl Grey split, `ot_eg_cry3e0`, as a concrete
 - After the edge eval, a partition walks the step's phases in order. At each phase it waits only
   for its **need set**: the input channels that the logic evaluated in that phase can sample.
 - It then applies those channels' current messages, re-evaluates if anything changed, and publishes
-  that phase's outputs.
+  that phase's outputs. A gated partition evaluates only what those outputs need (phased evaluation, above).
 - This resolves combinational paths between partitions and same-step derived-clock sampling
   exactly, without rollback.
 
@@ -431,7 +459,7 @@ iverilog. Earl Grey also needs `riscv64-unknown-elf-gcc`;
 `tools/gen_ot.py` fetches OpenTitan, fusesoc (in a venv) and sv2v.
 
 ```sh
-sudo apt-get install -y g++ make python3 yosys iverilog verilator
+sudo apt-get install -y g++ make python3 python3-numpy yosys iverilog verilator metis
 make && make designs && make test       # interpreted kernels and their correctness sweep
 ```
 
@@ -443,6 +471,33 @@ python3 tools/gsplit.py xcheck mdsoc_2x2 partan:hier:4 2000 --threads 1,4
 python3 tools/gsplit.py bench  systolic16 'partan:band:row\[(\d+)\]:4' --threads 1,2,4
 python3 tools/test.py --split                                   # regression list
 ```
+
+**Partition a design automatically** (all of it: units, trace, search, build, check, measurements; the
+measurements need a quiet machine):
+
+```sh
+python3 tools/autosplit.py run mdsoc_4x2 --window 10000:210000            # result: build/auto/mdsoc_4x2/best.json
+HDLPDES_NBAGATE=1 python3 tools/gsplit.py bench mdsoc_4x2 inst:build/auto/mdsoc_4x2/best.json --threads 4
+python3 tools/autosplit.py calibrate                                      # machine constants, once some splits are measured
+# several workloads, for a machine with 4 free cores; the steps can also be run one by one (units, build, trace, ...)
+python3 tools/autosplit.py run ot_eg --parts 4 --window 150000:400000 --names base,cpu,crypto,periph,idle \
+    --prepare "python3 tools/ot_workload.py use {}"
+```
+
+`--window` is the part of the run that counts: choose it after reset and boot.
+
+**Your own design** needs a top module that can be synthesized (memories with their program inside, no
+test bench) and a file `designs/defs/TOP.json`, named after that module:
+
+```json
+{"sources": ["rtl/mychip.v", "rtl/rest.v"], "clocks": ["clk"], "reset": ["rst_n", 0]}
+```
+
+The first source holds the top module; `reset` names the reset input and its active value. All other inputs
+get random values every cycle, and the outputs are what the exactness check compares, so give the top module
+outputs that show whether it works (a signature of the retired instructions, the console).
+`tools/gen_rtlmeter.py` makes such a top module for two published CPUs. Then:
+`python3 tools/autosplit.py run mychip --window A:B`.
 
 **Rocket Chip:**
 
@@ -489,7 +544,8 @@ Most options are environment variables, read when the split is generated or when
 | `HDLPDES_VERILATOR=path` | the `verilator` executable to compile with (build time; default the one on the path). Builds go in directories of their own, suffix `_v<version>` |
 | `HDLPDES_VTHREADS=a,b,…` | Verilator threads per partition (build time) |
 | `HDLPDES_ICOGATE=0` | disable change-gated ico (on by default with 5.032, off with 5.050 and later) |
-| `HDLPDES_NBAGATE=1` (or `a,b,…`, `auto`) | change-gated functions. At build time: a separate `_gated` build whose single-threaded partitions get both evaluation paths. At run time: gated or not, for all partitions or per partition; `auto` is the choice `profile` saved |
+| `HDLPDES_NBAGATE=1` (or `a,b,…`, `auto`) | change-gated functions. At build time: a separate `_gated` build whose single-threaded partitions get both evaluation paths. At run time, for all partitions or per partition: 0 off, 1 adaptive, 2 and 3 every function ungated or gated, 4 adaptive without Verilator's own code, 5 a test that changes mode every few evals; `auto` is the choice `profile` saved |
+| `HDLPDES_FNSTAT=file` | gated builds: every partition writes `file.<p>`, the runs and the time of each function |
 | `HDLPDES_PROF=1` | per-partition eval cost, evals per cycle, idle time, per-channel message and change counts |
 | `HDLPDES_PROCS=a,b,…` | map partitions to processes connected over TCP |
 | `HDLPDES_OPT=1` (`_OPT_D`, `_OPT_MAXSTATE`) | optimistic execution with checkpoint and rollback |
@@ -497,7 +553,7 @@ Most options are environment variables, read when the split is generated or when
 | `HDLPDES_PRUNE_LOOPBACKS=1` | drop loopbacks that no same-step sampler needs (kept by default) |
 | `HDLPDES_FULL_NEED=1` | wait for every lower phase instead of need sets |
 | `HDLPDES_CKPT_TEST=N` | save, run ahead and restore every N cycles (rollback test) |
-| `HDLPDES_SEED_FROM=dir` | reuse a previous build's expansion rounds (cuts a build to about 15–40 min) |
+| `HDLPDES_SEED_FROM=dir`, `HDLPDES_NO_SEED=1` | a build starts from what the analysis of a related split of the same design has found (port splits, expansions), which it looks for itself; name another build, or switch that off |
 
 ## The interpreted Time Warp prototype
 
@@ -550,24 +606,30 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL simulati
 | `clksoc*` | `tools/gen_clksoc.py` + picorv32 | 4 dies on gated main, gated ÷2, DFS and muxed clocks, async links |
 | `mdsoc_DxC` | `tools/gen_mdsoc.py` + picorv32 | D dies × C cores, one clock per die, die-to-die links (async FIFOs, serializer, pipelined link); `--txn` and `--lookahead` variants |
 | `picorv32_mc4`, `picorv32_rand` | `designs/rtl` + picorv32 | four / one RV32IM cores running random valid instructions |
-| `systolic8`, `systolic16` | `designs/rtl` | output-stationary systolic MAC arrays |
+| `systolic8`, `systolic16` | `designs/rtl` | output-stationary systolic MAC arrays, one flat module |
+| `mesh16` | `designs/rtl` | `systolic16` with every processing element an instance: 256 equal small instances |
+| `regbank` | `designs/rtl` | register banks behind address decoders, for the regression: the one-hot tables of Verilator 5.050 and later |
+| `c910` | XuanTie C910 from RTLMeter (fetched) + `tools/gen_rtlmeter.py` | two out-of-order RV64GC cores, L2, PLIC, AXI, memory; one core runs CoreMark. Held out: no option or heuristic was chosen for it |
+| `c906` | XuanTie C906, likewise | one in-order RV64GCV core with caches, PLIC, AXI, memory, running CoreMark. Held out as well |
 | `mac4`, `fir16`, `crc_bank` | `designs/rtl` | arithmetic lanes, FIR tap chain, 32 independent CRC engines |
 | `s9234` … `s38584` | ISCAS'89 | classic parallel logic-simulation benchmarks (interpreted kernels only) |
 
 Third-party sources and licenses are listed in
-[designs/third_party/README.md](designs/third_party/README.md). OpenTitan and Rocket are fetched
-by script and are not stored in this repository.
+[designs/third_party/README.md](designs/third_party/README.md). OpenTitan, Rocket, the C910 and
+the C906 are fetched by script and are not stored in this repository.
 
 ## Repository layout
 
 ```
 src/              C++20 interpreted simulator: netlist, models, sequential and Time Warp kernels, partitioners, CLI
 tools/gsplit.py   partition analysis, per-partition Verilog, runtime generator, xcheck / bench / profile / predict
+tools/autosplit.py, autosplit.cpp   automatic partitioning: units, trace, search on replays, build, measure, calibrate
 tools/icogate.py  change-gated ico rewrite of Verilator's generated C++
 tools/nbagate.py  change-gated logic functions: rewrite of Verilator's generated C++
+tools/regroup.py  cuts Verilator's functions by activity and instance, for nbagate.py
 tools/            ipart.py, autopart.py, cdcmap.py, activity.py, costs.py, costmodel.py, costdata.py,
                   search.py, procmap.py (partitioning and cost models); gen_ot.py, ot_workload.py,
-                  gen_rocket.py, gen_mdsoc.py, gen_clksoc.py (designs); verilator_ref.py (monolithic
+                  gen_rocket.py, gen_rtlmeter.py, gen_mdsoc.py, gen_clksoc.py (designs); verilator_ref.py (monolithic
                   reference); split_run.py (hand-built die split); bench.py, report.py, test.py, xcheck_*.py
 designs/specs/    partition specs (instance → partition), including the best Earl Grey and Rocket splits
 designs/rtl/      benchmark RTL; designs/ot/sw/ Earl Grey ROM workloads

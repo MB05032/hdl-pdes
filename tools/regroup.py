@@ -5,7 +5,8 @@
 Verilator emits the logic of a clock domain as a few long functions, in an order that follows the data flow and mixes
 all instances of the partition; it also merges `if (reset)` statements of thousands of flip-flops into one. A gate that
 runs whole functions then evaluates 10,000 statements because one input of one of them changed. This pass cuts the
-functions of the nba region into statements and puts them together again:
+functions of the nba region (what follows a clock edge) and of the ico region (what follows the input ports) into
+statements and puts them together again:
 
   * Consecutive calls under the same trigger guard form one sequence of statements. An if/else that writes more than
     one variable is cut into one statement per statement of its branches (the condition is kept in a temporary if the
@@ -17,6 +18,14 @@ functions of the nba region into statements and puts them together again:
     to run nearly always. All of these go into the same functions, in Verilator's order (with several workloads: all
     that are busy in the same ones). The others belong to the instance of the variables they write; the instance tree is
     cut into clusters of bounded size.
+  * Combinational logic that depends on both input ports and registers is there twice, once in each region. If the caller
+    says which output ports are needed when (Model.asks), the copy in the nba region is only kept for what is needed right
+    after the clock edge. The rest is left to the copy in the ico region, which then runs once, when its inputs have arrived
+    and somebody waits for the result, or before the next clock edge (Model.lazy: the changes it has to hear of).
+    Otherwise the ico region has settled what the ports changed when a clock edge comes: the statements that are the same,
+    word for word, in both regions get functions of their own in the nba region (Model.twins), and changes in the ico region
+    do not wake them.
+  * Busy statements of the ico region are kept apart by the phases in which they are needed.
   * A list scheduler emits the statements in an order that the dependencies allow, in as few runs per cluster as it
     can. Every run becomes a function. Locals used by more than one become members.
 
@@ -34,15 +43,20 @@ LOCAL = re.compile(r"((?:::)?(?:VlWide<\d+>|VlUnpacked<.*>|[CSIQE]Data|double|fl
 IDENT = re.compile(r"(?<![\w.])[A-Za-z_]\w*")
 TEMP = re.compile(r"vlSelfRef\.(__Vgl(?:c\d+|\d+__\w+))\b")
 PURE_CALL = re.compile(r"\b(?!VL_)(\w+)\(")
+# a write of some bits of a word: x = ((mask & x) | value)
+SOME = re.compile(r"(vlSelfRef\.(\w+)(?:\[((?:0x)?[0-9a-fA-F]+)U?\])?)=\(\((0x[0-9a-fA-F]+|\d+)U(?:LL)?&(?:\((?:::)?IData\)\(\1\)|\1)\)\|(.*)\);", re.S)
+BITS = {"CData": 8, "SData": 16, "IData": 32, "EData": 32, "QData": 64}
 HOT = "hot"
 
 
 class Item:
-    __slots__ = ("conds", "text", "R", "W", "w")         # conditions ((text, reads, value)), reads, writes, size
+    __slots__ = ("conds", "text", "R", "W", "w",         # conditions ((text, reads, value)), reads, writes, size
+                 "K", "M", "old",                        # what it writes in every case, in some case, what it reads: see writes()
+                 "need", "id")                           # phases that need it (bits); see key()
 
 
 class Node:
-    __slots__ = ("its", "R", "W", "w", "cl", "succ", "npred", "rate", "path")   # statements that stay together
+    __slots__ = ("its", "R", "W", "w", "cl", "succ", "npred", "rate", "path", "twin", "need", "lazy")   # statements that stay together
 
 
 class Regroup:
@@ -51,8 +65,10 @@ class Regroup:
         self.m, self.N, self.rates, self.busy, self.maxw, self.minw = m, N, rates, busy, maxw, minw
         self.zero = (0.0,) * len(next(iter(rates.values())))
         self.est = dict(rates)                   # ... and estimates for the other members
-        self.ntemp = 0
+        self.ntemp, self.cdef = 0, {}            # conditions kept in a temporary
+        self.settled = set()                     # the statements of the ico region
         self.decl = {}                           # promoted-local candidates: name -> C++ type
+        self.shapes = {}
         self.top = m.V[1:] + "__DOT__"           # (hierarchical names start with the top module's)
         self.stat = collections.Counter()
 
@@ -96,10 +112,62 @@ class Regroup:
         lv, R, W = [], set(), set()
         src.leaves(x, y, False, lv)
         for a, b, guarded, cond in lv:
-            r, k, w = self.N.effects(src.s[a:b])
+            r, k, w = self.m.effects(src.s[a:b])
             R.update(q for q, _ in r)
             W |= w
         return R, W
+
+    def writes(self, src, x, y):
+        """Of the statement s[x:y]: what it writes in every case and what it writes in some case, each as {(member, constant index
+        or None: all of it, mask or None: all bits)}, and what it reads: {(member, constant index or None)}. A write of some
+        bits of a word leaves the others alone; it does not count as reading them."""
+        N, s = self.N, src.s
+
+        def words(ks):
+            return {(a, i and int(i.strip("[]U"), 0)) for a, i in ks}
+        q = N.IFP.match(s, x, y)
+        if not q:
+            if s[x] == "{":
+                rs = [self.writes(src, a, b) for a, b in src.statements(x + 1, src.match(x))]
+                return tuple(set().union(*(r[i] for r in rs)) for i in range(3))
+            t = s[x:y]
+            p = SOME.fullmatch(re.sub(r"/\*.*?\*/|\s+", "", t, flags=re.S))
+            if p and p.group(2) not in N.MEMB.findall(p.group(5)) and self.balanced(p.group(5)) and not N.writes_args(p.group(5)):
+                k = {(p.group(2), p.group(3) and int(p.group(3), 0), ~int(p.group(4), 0))}
+                return k, k, words(self.m.effects("(" + p.group(5) + ")")[0])
+            R, K, W = self.m.effects(t)
+            k = {(a, i, None) for a, i in words(K)}
+            m = {(a, None, None) for a in W if N.writes_args(t) or a not in {b for b, _, _ in k}}
+            return k, k | m, words(R)
+        e = src.match(q.end() - 1)
+        c = words(self.m.effects(s[q.end() - 1:e + 1])[0])
+        j = N.LEAD.match(s, e + 1, y).end()
+        if s[j] == "{":
+            k = src.match(j) + 1
+        else:
+            j, k = src.statements(j, y)[0]
+        q = N.ELSEP.match(s, k, y)
+        a, b = self.writes(src, j, k), self.writes(src, q.end(), y) if q else (set(), set(), set())
+        return a[0] & b[0], a[1] | b[1], a[2] | b[2] | c
+
+    @staticmethod
+    def balanced(t):
+        "Whether the parentheses of an expression match."
+        d = 0
+        for c in t:
+            d += (c == "(") - (c == ")")
+            if d < 0:
+                return False
+        return not d
+
+    def shape(self, x):
+        """Of a variable: the number of its words or elements (0: it has none), and the bits of one (None: not known)."""
+        if x not in self.shapes:
+            t = re.sub(r"/\*.*?\*/|::|\s+", "", self.decl[x] if x in self.decl else self.m.ctext(x) if x in self.m.mem else "")
+            q = re.fullmatch(r"VlWide<(\d+)>", t)
+            u = re.fullmatch(r"VlUnpacked<(\w+),(\d+)>", t)
+            self.shapes[x] = (int(q.group(1)), 32) if q else (int(u.group(2)), BITS.get(u.group(1))) if u else (0, BITS.get(t))
+        return self.shapes[x]
 
     def cut(self, src, x, y, conds, out):
         """Append the items of the statement s[x:y] under `conds` ((text, reads, value), outermost first)."""
@@ -109,25 +177,29 @@ class Regroup:
         if not q or len(W) <= 1 or len(conds) > 6:
             it = Item()
             it.conds, it.text, it.w = conds, s[x:y], N.weight(s[x:y])
-            it.R, it.W = R, W
+            it.R, it.W, it.need, it.id = R, W, 0, None
+            it.K, it.M, it.old = self.writes(src, x, y)
             for c in conds:
-                it.R = it.R | c[1]
+                it.R, it.old = it.R | c[1], it.old | {(a, None) for a in c[1]}
             out.append(it)
             return
         e = src.match(q.end() - 1)
         cond = " ".join(s[q.end():e].split())
-        creads = {a for a, _ in N.effects("(" + cond + ")")[0]}
+        creads = {a for a, _ in self.m.effects("(" + cond + ")")[0]}
         if PURE_CALL.search(re.sub(r"::\w+", "", cond)):
             creads = None
         if creads is None or creads & W or N.weight(cond) > 24:
             self.ntemp += 1
             t = f"__Vglc{self.ntemp}"
             self.decl[t] = "::CData"
+            self.cdef[t] = self.norm(cond)
             it = Item()
             it.conds, it.text, it.w = conds, f"vlSelfRef.{t} = (({cond}) ? 1U : 0U);", N.weight(cond)
-            it.R, it.W = {a for a, _ in N.effects("(" + cond + ")")[0]}, {t}
+            it.R, it.W, it.need, it.id = {a for a, _ in self.m.effects("(" + cond + ")")[0]}, {t}, 0, None
+            it.K = it.M = {(t, None, None)}
             for c in conds:
                 it.R = it.R | c[1]
+            it.old = {(a, None) for a in it.R}
             out.append(it)
             cond, creads = f"vlSelfRef.{t}", {t}
         j = N.LEAD.match(s, e + 1, y).end()
@@ -149,6 +221,69 @@ class Regroup:
                     self.cut(src, c, d, neg, out)
             else:
                 self.cut(src, a, y, neg, out)
+
+    def norm(self, t):
+        """Code without what differs between the copies of a statement: the names of temporaries, white space."""
+        t = re.sub(r"vlSelfRef\.(__Vglc\d+)\b", lambda q: f"[{self.cdef[q.group(1)]}]", t)
+        return re.sub(r"/\*.*?\*/|\s+", "", re.sub(r"\b__Vgl\d+__", "__Vgl__", t), flags=re.S)
+
+    def key(self, it):
+        if it.id is None:
+            it.id = tuple((self.norm(c), v) for c, _, v in it.conds) + (self.norm(it.text),)
+        return it.id
+
+    def back(self, seq, need, bit):
+        """Marks the statements of a region that settle the variables `need` (Item.need)."""
+        for fn, _, its in reversed(seq):
+            if its is None:
+                ue, wr, bad, _ = self.m.analyse(fn)
+                if bad or not wr.isdisjoint(need):
+                    need |= ue
+                continue
+            for it in reversed(its):
+                if not it.W.isdisjoint(need):
+                    it.need |= bit
+                    need |= it.R
+
+    def keeps(self, v):
+        """Whether something that the node writes can keep its old value in some case (a latch), or the node works with an old value."""
+        def covered(paths):                              # do these conditions leave no case out?
+            if () in paths:
+                return True
+            if not paths:
+                return False
+            c = min(paths)[0][0]
+            return all(covered({q[1:] for q in paths if q[0] == (c, b)}) for b in (True, False))
+        at = collections.defaultdict(lambda: collections.defaultdict(set))   # variable -> (index, mask) -> when it is written
+        some, nth = set(), collections.Counter()
+
+        def sure(x, i, m):                               # are these bits written in every case?
+            return covered(set().union(*(p for (j, k), p in at[x].items() if j in (None, i) and (k is None or m is not None and not m & ~k))))
+
+        def whole(x, i=None):
+            if sure(x, i, None):
+                return True
+            n, b = self.shape(x)
+            if i is None and n:
+                return all(whole(x, j) for j in range(n))
+            m = 0
+            for j, k in list(at[x]):
+                if j == i and k is not None and sure(x, i, k):
+                    m |= k
+            return b is not None and not ~m & (1 << b) - 1
+        put = collections.defaultdict(set)               # the words that it writes in some case
+        for it in v.its:
+            for x, i, _ in it.M:
+                put[x].add(i)
+        for it in v.its:
+            if any(x in put and (i is None or not put[x].isdisjoint((i, None))) and not whole(x, i) for x, i in it.old):
+                return True
+            path = tuple(((c, tuple(sorted((x, nth[x]) for x in rs if x in nth))), b) for c, rs, b in it.conds)
+            for x, i, m in it.K:
+                at[x][i, m].add(path)
+            some |= it.M
+            nth.update(it.W)
+        return not all(whole(x, i) if m is None else sure(x, i, m) for x, i, m in some)
 
     # ---------------------------------------------------------------- statements that stay together
     @staticmethod
@@ -174,7 +309,7 @@ class Regroup:
                     rds[x].append(i)
         return pred
 
-    def nodes(self, its):
+    def nodes(self, its, twins):
         """Items that write the same variable form one node, unless something in between depends on one and is needed by the
         other: then they are different values of that variable."""
         n, pred = len(its), self.edges(its)
@@ -227,12 +362,43 @@ class Regroup:
             v.W = set().union(*(q.W for q in v.its))
             v.w = sum(q.w for q in v.its)
             v.succ, v.npred, v.cl, v.rate, v.path = set(), 0, None, 0.0, None
+            v.twin = twins and all(self.key(q) in self.settled for q in v.its)
+            v.need, v.lazy = 0, False
+            for q in v.its:
+                v.need |= q.need
             out.append(v)
         for r, to in succ.items():
             for a in to:
                 if ix[a] not in out[ix[r]].succ:
                     out[ix[r]].succ.add(ix[a])
                     out[ix[a]].npred += 1
+        return out
+
+    def drop(self, V, gone):
+        """Without the nodes of the nba region that the ico region has as well, unless they are needed right after the clock edge.
+        gone: collects the keys of their statements."""
+        for v in V:                              # (what only temporaries need goes with them)
+            v.lazy = not v.need and (v.twin or all(x.startswith("__Vgl") for x in v.W))
+        more = True
+        while more:
+            more = False
+            for v in reversed(V):
+                if v.lazy and any(x.startswith("__Vgl") for x in v.W) and not all(V[j].lazy for j in v.succ if V[j].R & v.W):
+                    v.lazy, more = False, True
+        ix, out = {}, []
+        for i, v in enumerate(V):
+            if v.lazy:
+                gone.update(map(self.key, v.its))
+                self.stat["lazy"] += len(v.its)
+            else:
+                ix[i] = len(out)
+                out.append(v)
+                v.npred = 0
+        for v in out:
+            v.succ = {ix[j] for j in v.succ if j in ix}
+        for v in out:
+            for j in v.succ:
+                out[j].npred += 1
         return out
 
     @staticmethod
@@ -286,9 +452,12 @@ class Regroup:
             for x in v.W:
                 if x not in self.rates:
                     self.est[x] = top([v.rate, self.est.get(x, self.zero)])
+        for v in reversed(V):                    # (a temporary goes with what reads it)
+            if v.twin and all(x.startswith("__Vgl") for x in v.W):
+                v.twin = all(V[j].twin for j in v.succ if V[j].R & v.W)
         for v in V:
             if max(v.rate) >= self.busy:
-                v.cl = (HOT, tuple(r >= self.busy for r in v.rate))
+                v.cl = (HOT, tuple(r >= self.busy for r in v.rate), v.twin, v.need)
                 continue
             ps = [p for p in map(self.path, v.W) if p is not None]
             if ps:
@@ -332,7 +501,7 @@ class Regroup:
                 q = v.path
                 while q not in root:
                     q = q[:-1]
-                v.cl = ("q",) + root[q]
+                v.cl = ("q", v.twin) + root[q]
 
     # ---------------------------------------------------------------- order
     def order(self, V):
@@ -433,40 +602,71 @@ class Regroup:
         return "\n".join(L) + "\n"
 
     def run(self):
-        """Regroup the nba region of the model; False if it is not a plain list of guarded calls."""
+        """Regroup the ico and nba regions of the model; False if there is nothing to regroup."""
         m, N = self.m, self.N
         L = m.lists()
-        calls, guards, _ = L["eval_nba"]
-        if guards is None or not calls:
-            return False
-        A = {}
-        for fn in dict.fromkeys(calls):
-            ue, wr, bad, _ = m.analyse(fn)
-            A[fn] = not bad and calls.count(fn) == 1 and fn not in L["eval_ico"][0] and fn not in L["eval_act"][0]
-        ncalls, nguards, texts, k = [], [], [], 0
-        i = 0
-        self.log = []
-        while i < len(calls):
-            if not A[calls[i]]:
-                ncalls.append(calls[i])
-                nguards.append(guards[i])
-                i += 1
+        every = collections.Counter(fn for r in N.REGIONS for fn in L[r][0])
+        self.log = []                            # per group: name, cluster, size, weight that runs per cycle
+        A, seqs, nf = {}, {}, 0
+        for r in ("eval_ico", "eval_nba"):       # [(None, guard, statements) or (function, guard, None)]
+            calls, guards, _ = L[r]
+            if r == "eval_ico":                  # (the gate runs what is behind the changed inputs, Verilator's guards or not)
+                guards = [None] * len(calls)
+            if guards is None or not calls:
                 continue
-            j, its = i, []
-            while j < len(calls) and A[calls[j]] and guards[j] == guards[i]:
-                its += self.items(calls[j], j)
-                j += 1
-            V = self.nodes(its)
-            self.cluster(V)
-            runs = self.order(V)
-            self.stat["statements"] += len(its)
-            for c, run, w in runs:
-                texts.append([x for q in run for x in V[q].its])
-                self.log.append((k, c, w, max(sum(V[q].w * min(1.0, V[q].rate[i]) for q in run) for i in range(len(self.zero)))))
-                ncalls.append(f"nba_group__{k}")
-                nguards.append(guards[i])
-                k += 1
-            i = j
+            for fn in dict.fromkeys(calls):
+                A[fn] = every[fn] == 1 and not m.analyse(fn)[2]
+            seqs[r], i = [], 0
+            while i < len(calls):
+                if not A[calls[i]]:
+                    seqs[r].append((calls[i], guards[i], None))
+                    i += 1
+                    continue
+                j, its = i, []
+                while j < len(calls) and A[calls[j]] and guards[j] == guards[i]:
+                    its += self.items(calls[j], nf)
+                    nf += 1
+                    j += 1
+                seqs[r].append((None, guards[i], its))
+                i = j
+        phased = m.phased(L)
+        if phased:
+            must = m.always(L)
+            for a, ports in enumerate(m.asks["comb"]):
+                self.back(seqs.get("eval_ico", ()), set(ports) | must, 1 << a)
+            self.back(seqs.get("eval_nba", ()), set(m.asks["edge"]) | must, 1)
+        texts, lists, twins, gone, ico = [], {}, {}, set(), []
+        for r, seq in seqs.items():
+            ncalls, nguards = [], []
+            for f0, guard, its in seq:
+                if its is None:
+                    ncalls.append(f0)
+                    nguards.append(guard)
+                    continue
+                V = self.nodes(its, r == "eval_nba")
+                self.stat["statements"] += len(its)
+                if r == "eval_ico":
+                    self.settled.update(map(self.key, its))
+                else:
+                    if phased:
+                        V = self.drop(V, gone)
+                    for v in V:
+                        v.need = 0
+                self.cluster(V)
+                for c, run, w in self.order(V):
+                    fn = f"{r[5:]}_group__{len(texts)}"
+                    texts.append([x for q in run for x in V[q].its])
+                    self.log.append((fn, c, w, max(sum(V[q].w * min(1.0, V[q].rate[i]) for q in run) for i in range(len(self.zero)))))
+                    if r == "eval_ico":
+                        ico.append(len(texts) - 1)
+                        m.parts[fn] = [(V[q].R, V[q].W, self.keeps(V[q])) for q in run]
+                    elif all(V[q].twin for q in run):
+                        twins[fn] = {x for q in run for x in V[q].W}
+                    ncalls.append(fn)
+                    nguards.append(guard)
+            lists[r] = (ncalls, nguards)
+        if not texts:
+            return False
         # temporaries of one function are locals again, the others become members
         used = collections.defaultdict(set)
         body = [self.emit(t) for t in texts]
@@ -492,12 +692,26 @@ class Regroup:
             if local[g]:
                 mine = set(local[g])
                 t = TEMP.sub(lambda q: q.group(1) if q.group(1) in mine else q.group(0), t)
-            m.F[f"nba_group__{g}"] = dict(file=None, ret="void", bstart=0, inline=True, body=(
+            m.F[self.log[g][0]] = dict(file=None, ret="void", bstart=0, inline=True, body=(
                 f"    {m.V}__Syms* const __restrict vlSymsp VL_ATTR_UNUSED = vlSelf->vlSymsp;\n    {PRO}" +
                 "".join(f"    {self.decl[x]} {x};\n" for x in sorted(local[g])) + t))
-        m.nba = (ncalls, nguards)
+        m.regrouped = lists
         m.replaced = {fn for fn in A if A[fn]}
-        m.busy = {f"nba_group__{g}" for g, (_, c, _, _) in enumerate(self.log) if c[0] == HOT}
+        m.busy = {fn for fn, c, _, _ in self.log if c[0] == HOT}
+        m.twins = {fn for fn, w in twins.items() if not w & set(shared)}     # (the ico region has temporaries of its own)
+        self.stat["twins"] = len(m.twins)
+        # Statements of the ico region that nothing in the nba region stands in for: those that were taken out there, and
+        # what computes a temporary for them or for other functions
+        late = set(shared)
+        for g in reversed(ico):
+            xs = set()
+            for it in reversed(texts[g]):
+                if self.key(it) in gone or not it.W.isdisjoint(late):
+                    xs |= it.R | it.W
+                    late |= {x for x in it.R if x.startswith("__Vgl")}
+            xs &= set(m.mem)
+            if xs:
+                m.lazy[self.log[g][0]] = xs
         m.rates = {x: max(r) for x, r in self.est.items()}
-        self.stat.update(functions=len(calls), groups=len(ncalls), promoted=len(shared))
+        self.stat.update(functions=sum(len(L[r][0]) for r in lists), groups=sum(len(c) for c, _ in lists.values()), promoted=len(shared))
         return True

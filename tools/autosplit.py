@@ -3,7 +3,7 @@
 
   1. units    The instance tree is cut into units: from the top down, an instance above --limit of the
               design's cost is opened as long as its own logic is a small part of it. Logic that has no
-              instances to open is cut into clusters of flip-flops that share signals.
+              instances to open, and hundreds of tiny instances, are cut as a graph of what holds state.
   2. trace    Every unit becomes a partition of its own (one compile, tools/gsplit.py), and the workload runs
               once. Sampled windows record every eval of every unit: its cost, the functions it ran and the
               boundary values that changed. Others count how often every signal changes: with that, the logic of
@@ -39,9 +39,11 @@ import math
 import os
 import pickle
 import re
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -120,78 +122,198 @@ def agglomerate(on, w, cap):
     return [find(i) for i in range(len(w))]
 
 
-def fill(groups, size, cap):
-    """Groups that nothing connects: together, in the order of the names, up to `cap`."""
-    out, n = [], math.inf
-    for g in groups:
-        x = size(g)
-        if n + x <= cap:
-            out[-1] += g
-            n += x
-        else:
-            out.append(list(g))
-            n = x
-    return out
-
-
-def clusters(tree, P, qs, tot, cap):
-    """The instances qs, children of P, in groups that cost at most `cap` each. P's own logic connects them."""
+def state_graph(tree, P):
+    """P's own logic as a graph of what holds state: (cells, costs, nets). A node is a flip-flop, a memory (with the cost of the
+    combinational logic that it samples; logic that several of them sample counts in equal parts) or a child instance (cost
+    0). Nodes without a cell are P's input ports and the logic behind its output ports: they keep together what they
+    connect. A net (driver, readers as a bit mask, bits): bits of a node that these nodes read, through combinational logic."""
     H, M = tree.H, tree.H[tree.mod[P]]
-    pre = P + "." if P else ""
-    node = {q[len(pre):]: i for i, q in enumerate(qs)}       # own logic: nodes without weight
-    w = [tot[q] for q in qs]
-    on = collections.defaultdict(set)
+    names, cost, node, comb = [], [], {}, []
     for cn, c in sorted(M["cells"].items()):
-        if c["type"] in H and cn not in node:
-            continue
-        if cn not in node:
-            node[cn] = len(w)
-            w.append(0.0)
-        for v in c["connections"].values():
+        if c["type"] in H or c["type"] in gsplit.SEQ_TYPES:
+            node[cn] = len(names)
+            names.append(cn)
+            cost.append(0.0 if c["type"] in H else float(costs.cell_cost(c)))
+        else:
+            comb.append(cn)
+    drives, readers = collections.defaultdict(list), collections.defaultdict(set)
+    for cn, c in M["cells"].items():
+        d = {pn: q["direction"] for pn, q in H[c["type"]]["ports"].items()} if c["type"] in H else c["port_directions"]
+        for pn, v in c["connections"].items():
             for x in v:
                 if isinstance(x, int):
-                    on[x].add(node[cn])
-    out = collections.defaultdict(list)
-    for q, r in zip(qs, agglomerate(on, w, cap)):
-        out[r].append(q)
-    return fill(out.values(), lambda g: sum(tot[q] for q in g), cap)
+                    if d[pn] == "output":
+                        drives[cn].append(x)
+                    else:
+                        readers[x].add(cn)
+    ports = collections.defaultdict(list)        # driver without a cell: an input port (the design's own inputs are free)
+    pos = set()
+    for pn, q in sorted(M["ports"].items()):
+        bs = [x for x in q["bits"] if isinstance(x, int)]
+        if q["direction"] == "output":
+            pos.update(bs)
+        elif P:
+            ports[pn] = bs
+    reach = {}                                   # combinational cell -> the nodes that follow it
+    for root in comb:
+        todo = [root]
+        while todo:
+            cn = todo[-1]
+            if cn not in reach:
+                reach[cn] = 0                    # (a loop of cells: cut here)
+                todo += [r for x in drives[cn] for r in readers[x] if r not in node and r not in reach]
+                continue
+            todo.pop()
+            if reach[cn]:
+                continue
+            m = 0
+            for x in drives[cn]:
+                for r in readers[x]:
+                    m |= 1 << node[r] if r in node else reach[r]
+            if not pos.isdisjoint(drives[cn]):   # an output is made here
+                m |= 1 << len(names)
+                names.append(None)
+                cost.append(0.0)
+            reach[cn] = m
+    for cn in comb:
+        to = bits(reach[cn])
+        for i in to:
+            cost[i] += costs.cell_cost(M["cells"][cn]) / len(to)
+    nets = collections.Counter()
+    for cn, xs in list(ports.items()) + [(cn, drives[cn]) for cn in node]:
+        if cn in ports:
+            i = len(names)
+            names.append(None)
+            cost.append(0.0)
+        else:
+            i = node[cn]
+        for x in xs:
+            m = 0
+            for r in readers[x]:
+                m |= 1 << node[r] if r in node else reach[r]
+            if m & ~(1 << i):
+                nets[(i, m & ~(1 << i))] += 1
+    return names, cost, [(i, m, n) for (i, m), n in nets.items()]
 
 
-def flat_units(tree, P, cost, cap):
-    """P's own logic (`cost` in total) in clusters of at most `cap`: the flip-flops of each, as names of cells in the flattened
+def nested_parts(cost, nets, n, most=200):
+    """Nodes in n parts of about the same cost, few bits between them: recursive bisection (METIS), so that the parts nest and
+    neighbouring parts add up to larger ones that are as good. Returns the part of every node."""
+    adj, heavy = [collections.Counter() for _ in cost], [None] * len(cost)
+    for i, m, w in nets:
+        to = bits(m)
+        j = max(to, key=lambda j: cost[j])
+        if heavy[i] is None or cost[j] > cost[heavy[i]]:
+            heavy[i] = j
+        if len(to) <= most:                      # (resets, enables and the like are cut anyway)
+            for j in to:                         # a net with many readers is cut once, not once per reader
+                adj[i][j] += w * min(1.0, 2.0 / len(to))
+                adj[j][i] += w * min(1.0, 2.0 / len(to))
+    # a pipeline register can be cut before or after with the same bits: always after it is less messages than now and then.
+    # So a node that costs little next to the heaviest one that reads it goes with that one, if nothing else ties it more
+    up, w = list(range(len(cost))), list(cost)
+
+    def find(i):
+        while up[i] != i:
+            up[i] = i = up[up[i]]
+        return i
+    for i in sorted(range(len(cost)), key=lambda i: cost[i]):
+        j = heavy[i]
+        if j is not None and cost[i] <= 0.25 * cost[j] and adj[i][j] >= 0.99 * max(adj[i].values(), default=0.0):
+            a, b = find(i), find(j)
+            if a != b and w[a] + w[b] <= 0.25 * sum(cost) / n:
+                up[a] = b
+                w[b] += w[a]
+    no = {r: k for k, r in enumerate(sorted({find(i) for i in up}))}
+    if len(no) <= n:
+        return [no[find(i)] for i in up]
+    G, W = [collections.Counter() for _ in no], [0.0] * len(no)
+    for i, a in enumerate(adj):
+        k = no[find(i)]
+        W[k] += cost[i]
+        for j, x in a.items():
+            if no[find(j)] != k:
+                G[k][no[find(j)]] += x
+    with tempfile.TemporaryDirectory() as td:
+        f, u = os.path.join(td, "g"), 1e6 / (sum(cost) or 1.0)
+        with open(f, "w") as o:
+            o.write(f"{len(W)} {sum(map(len, G)) // 2} 011\n")
+            for c, a in zip(W, G):
+                o.write(f"{round(c * u)} " + " ".join(f"{j + 1} {max(1, round(100 * x))}" for j, x in sorted(a.items())) + "\n")
+        gsplit.sh(["gpmetis", "-ptype=rb", "-ufactor=60", "-ncuts=20", "-niter=20", "-seed=1", f, str(n)])
+        part = [int(x) for x in open(f"{f}.part.{n}").read().split()]
+    return [part[no[find(i)]] for i in range(len(cost))]
+
+
+def cut(cost, nets, n):
+    """Nodes in about n parts with few bits between them."""
+    if shutil.which("gpmetis"):
+        return nested_parts(cost, nets, n)
+    cap = 1.2 * sum(cost) / n                    # without METIS: greedily; groups that nothing connects are filled up in order
+    group, size = agglomerate({k: {i, *bits(m)} for k, (i, m, _) in enumerate(nets)}, cost, cap), collections.Counter()
+    for i, g in enumerate(group):
+        size[g] += cost[i]
+    part, k, x = {}, -1, math.inf
+    for g in group:
+        if g not in part:
+            if x + size[g] > cap:
+                k, x = k + 1, 0.0
+            part[g] = k
+            x += size[g]
+    return [part[g] for g in group]
+
+
+def pieces(cost, cap, parts):
+    """How many units of about `cap`: beyond one per partition a multiple of that, since regular logic falls into regular
+    pieces then, the same number for every partition."""
+    n = math.ceil(cost / cap)
+    return parts * round(n / parts) if n > parts else n
+
+
+def flat_units(tree, P, cost, cap, parts):
+    """P's own logic (`cost` in total) in units of about `cap`: the flip-flops of each, as names of cells in the flattened
     design. The combinational logic goes with the flip-flops it feeds, a memory with the logic that reads it."""
-    H, M = tree.H, tree.H[tree.mod[P]]
-    names = [cn for cn, c in sorted(M["cells"].items()) if c["type"] not in H]
-    w = [costs.cell_cost(M["cells"][cn]) for cn in names]
-    on = collections.defaultdict(set)
-    for i, cn in enumerate(names):
-        for v in M["cells"][cn]["connections"].values():
-            for x in v:
-                if isinstance(x, int):
-                    on[x].add(i)
-    cap *= sum(w) / cost
-    out, size = collections.defaultdict(list), collections.Counter()
-    for i, r in enumerate(agglomerate(on, w, cap)):
-        size[r] += w[i]
-        if M["cells"][names[i]]["type"] in gsplit.SEQ_TYPES - {"$mem_v2"}:
-            out[r].append((P + "." if P else "") + names[i])
-    n = {id(g): size[r] for r, g in out.items()}
-    return fill(sorted(out.values(), key=lambda g: g[0]), lambda g: n[id(g)], cap)
+    cells, w, nets = state_graph(tree, P)
+    M = tree.H[tree.mod[P]]["cells"]
+    seq = [i for i, cn in enumerate(cells) if cn is not None and M[cn]["type"] not in tree.H and M[cn]["type"] != "$mem_v2"]
+    n = min(pieces(cost, cap, parts), len(seq))
+    if n < 2:
+        return []
+    part, out = cut(w, nets, n), collections.defaultdict(list)
+    for i in seq:
+        out[part[i]].append((P + "." if P else "") + cells[i])
+    return sorted(out.values())
 
 
-def frontier(tree, own, limit, thin=0.15, most=100, opened=()):
+def clusters(tree, P, qs, tot, cap, parts):
+    """The instances qs, children of P, in groups that cost about `cap` each: those that exchange most, directly or through P's
+    own logic, are together."""
+    cells, _, nets = state_graph(tree, P)
+    pre, want = P + "." if P else "", set(qs)
+    w = [tot[pre + cn] if cn is not None and pre + cn in want else 0.0 for cn in cells]
+    n = min(pieces(sum(w), cap, parts), len(qs))
+    if n < 2:
+        return [qs]
+    out = collections.defaultdict(list)
+    for cn, p in zip(cells, cut(w, nets, n)):
+        if cn is not None and pre + cn in want:
+            out[p].append(pre + cn)
+    return list(out.values())
+
+
+def frontier(tree, own, limit, parts, thin=0.15, most=100, opened=()):
     """The units: {instance: number of its unit}. Starting from the top, an instance that costs more than `limit` of the
-    design (or is one of `opened`) is opened if its own logic is a small part of it: logic of an opened instance is
-    compiled as flattened glue, which is slower than the source. Opening can leave hundreds of tiny instances. If
-    there are more than `most` units, the tiny ones of one parent form units of up to half the limit, or join its largest
-    one if they are tiny together."""
+    design (or is one of `opened`) is opened if its own logic is a small part of it (logic of an opened instance is
+    compiled as flattened glue, which is slower than the source), and in any case if it is clearly more than one of
+    `parts` equal partitions. Opening can leave hundreds of tiny instances. If there are more than `most` units, the tiny
+    ones of one parent form units of about half the limit, or join its largest one if they are tiny together."""
     tot = costs.subtree(tree, own)
     T = tot[""] or 1.0
     items, stack = [], list(tree.kids.get("", []))
     while stack:
         P = stack.pop()
         kids = tree.kids.get(P, [])
-        if kids and (P in opened or tot[P] > limit * T and own.get(P, 0.0) <= thin * tot[P]):
+        if kids and (P in opened or tot[P] > limit * T and (own.get(P, 0.0) <= thin * tot[P] or tot[P] > 1.3 / parts * T)):
             stack += kids
         else:
             items.append(P)
@@ -207,7 +329,7 @@ def frontier(tree, own, limit, thin=0.15, most=100, opened=()):
                 if tot[q] > tot.get(top.get(up[q]), -1.0):
                     top[up[q]] = q
         for P, qs in tiny.items():
-            for g in clusters(tree, P, qs, tot, 0.5 * limit * T):
+            for g in clusters(tree, P, qs, tot, 0.5 * limit * T, parts):
                 to = top[P] if P in top and sum(tot[q] for q in g) < floor * T else g[0]
                 unit.update((q, to) for q in g)
         if len(set(unit.values())) <= most:
@@ -229,7 +351,7 @@ def flat_parts(tree, own, tot, items, limit, parts):
                 continue
         elif own.get(P, 0.0) <= limit * T:
             continue
-        g = flat_units(tree, P, own[P], limit * T)
+        g = flat_units(tree, P, own[P], limit * T, parts)
         if len(g) > 1:
             glue.update((cn, n + i) for i, cns in enumerate(g) for cn in cns)
             n += len(g)
@@ -249,10 +371,17 @@ def lad(X, y, w=None, floor=20.0):
     return c
 
 
-def seconds(z, par):
-    """Work in TSC cycles from what it takes with warm caches (real part) and with cold ones (imaginary part): in a real
-    split it is something in between."""
-    return np.real(z) + par["cold"] * (np.imag(z) - np.real(z))
+def coldness(far, par):
+    """How far the work of a partition is on the way from warm to cold caches, if cold ones would cost it `far` per cycle on top
+    (autosplit.cpp has the same)."""
+    return par["cold"] + (par["cold1"] - par["cold"]) * far ** 2 / (far ** 2 + par["big"] ** 2)
+
+
+def in_split(z, par, parts=4):
+    """Work of the units, in TSC cycles per clock cycle, if `parts` equal partitions share it. z: with warm caches (real part)
+    and with cold ones (imaginary part)."""
+    far = np.imag(z) - np.real(z)
+    return np.real(z) + coldness(far.sum() / parts, par) * far
 
 
 def static_load(tree, own, sp):
@@ -267,9 +396,9 @@ def static_load(tree, own, sp):
     return st
 
 
-def measured_costs(tree, own, sp, A):
+def measured_costs(tree, own, sp, A, parts):
     """The static costs of all instances, scaled so that every unit of a traced split has the cost it had in the run."""
-    cost = seconds(A["cost"], machine())
+    cost = in_split(A["cost"], machine(), parts)
     st = static_load(tree, own, sp)
     f = {P: cost[u] / st[u] if st[u] else 0.0 for P, u in sp.unit_part.items()}
     mean = float(cost.sum()) / max(1e-9, st.sum())
@@ -308,8 +437,32 @@ class Light:
                 self.gate[mn] = json.load(open(f))
 
 
+class Together(Exception):
+    """Partitions of a spec that cannot be simulated apart. groups: [[partition]]."""
+
+    def __init__(self, text, groups):
+        super().__init__(text)
+        self.groups = groups
+
+
+def analyse(design, spec, trace):
+    units = None if trace else os.path.join(gsplit.BUILD, design, f"units_inst{vr.vtag()}_gated_trace")
+    try:
+        sp = gsplit.Split(design, "inst:" + spec, trace=trace, seed=units)
+        if sp.comb_through:
+            back = {p: q for q, p in sp.unit_of.items()}
+            raise Together(f"combinational cycle between partitions {sp.comb_through[0][2][1]}", [[back[p] for p in c] for c in sp.comb_cycles])
+        bad = sp.conflicts()
+    except gsplit.Unsupported as e:
+        bad = [e]
+    if bad:
+        raise Together(f"{bad[0]}", [e.parts for e in bad])
+    return sp
+
+
 def analysed(design, spec, trace=False):
-    """The built split of a spec file, from its cache if nothing it depends on has changed."""
+    """The built split of a spec file, from its cache if nothing it depends on has changed. If the runtime cannot run it:
+    None, but Together is raised if it is the unit-level split."""
     name = os.path.basename(spec).replace(".json", "")
     pk = os.path.join(os.path.dirname(spec), f"{name}{'_trace' if trace else ''}{vr.vtag()}.pkl")
     deps = [spec, gsplit.__file__] + gsplit.GATESRC + vr.sources(design)
@@ -320,11 +473,12 @@ def analysed(design, spec, trace=False):
                 return sp
         except (AttributeError, pickle.UnpicklingError, EOFError):
             pass                                 # written by another version of this file
-    sp = gsplit.Split(design, "inst:" + spec, trace=trace)
-    if sp.comb_through:
-        print(f"{design} {name}: not runnable, combinational cycle between partitions {sp.comb_through[0][2][1]}", flush=True)
+    try:
+        sp = analyse(design, spec, trace)
+    except Together as e:
         if trace:
-            return sp
+            raise
+        print(f"{design} {name}: not runnable, {e}", flush=True)
         pickle.dump(None, open(pk, "wb"))
         return None
     sp.exe = sp.build()
@@ -667,6 +821,7 @@ def assemble(sp, tg, windows, ratios):
     A = {k: [] for k in ("rU", "rK", "rPh", "rP", "rD", "rW", "rS")}
     work, rO = [], [0]
     wstart = [steps[win[i]] for i in range(len(win) - 1)]
+    once = [bool(sp.gate.get(sp.cls[p], {}).get("lazy")) for p in range(sp.k)]
     for i in order:
         s, ph, p, kind, chg, w4 = rows[i]
         t = steps[s]
@@ -677,9 +832,10 @@ def assemble(sp, tg, windows, ratios):
         w0 = wstart[bisect.bisect_right(win, s) - 1]
         cone = [G.cone.get((x, p), (0.0, 0.0)) for x in chg]
         wsum = sum(w for w, _ in cone)
-        # each changed input's share of the logic behind them, and the part of it that does not follow the unit's state
+        # each changed input's share of the logic behind them, and the part of it that does not follow the unit's state (or
+        # does, but is evaluated only once: see Model.lazy in tools/nbagate.py)
         A["rW"] += [w / wsum if wsum else 1.0 / len(chg) for w, _ in cone]
-        A["rS"] += [o / w if w else 0.0 for w, o in cone]
+        A["rS"] += [1.0 if once[p] else o / w if w else 0.0 for w, o in cone]
         for x in chg:
             a = G.src[x]
             tp = t if ph and G.uph[x] < ph and G.mask[x] & ev[s] else t - 1
@@ -708,7 +864,7 @@ def assemble(sp, tg, windows, ratios):
     return A
 
 
-def write_engine(sp, A, path, params, corr=None, fix=None):
+def write_engine(sp, A, path, corr=None, fix=None):
     """The engine's binary input; corr: factor of each unit's work, and work it does in every cycle on top (corrections)."""
     G = sp.G
     scale, add = corr if corr else (np.ones(sp.k), np.zeros(sp.k))
@@ -719,7 +875,9 @@ def write_engine(sp, A, path, params, corr=None, fix=None):
     rdC = [c for v in G.rdck for c in v]
     depO, dep = csr(G.deps)
     ckO, ckN = csr([c[3] for c in G.ck])
-    work = seconds(A["work"], params) * scale[A["rU"]][:, None]
+    scale = scale[A["rU"]]
+    work = np.real(A["work"]) * scale[:, None]   # with warm caches; far: how much more with cold ones
+    far = (np.imag(A["work"][:, 0]) - np.real(A["work"][:, 0])) * scale
     one = A["rK"] == 0                           # the evals at a rising edge
     n = np.maximum(np.bincount(A["rU"][one], minlength=sp.k), 1)
     work[one, 0] += (add * A["wcyc"].sum() / n)[A["rU"][one]]
@@ -734,12 +892,13 @@ def write_engine(sp, A, path, params, corr=None, fix=None):
         for v in (piO, piI, G.nofall, G.vis, G.src, G.base, G.words, G.mask, rdO, rd, depO, dep, G.order,
                   [c[0] for c in G.ck], [c[1] for c in G.ck], [c[2] for c in G.ck], ckO, ckN, A["rU"], A["rK"], A["rPh"]):
             wr(v)
-        for v in (work[:, 0], work[:, 1], work[:, 2], work[:, 3], A["rW"], A["rS"]):
+        for v in (work[:, 0], work[:, 1], work[:, 2], work[:, 3], far / np.maximum(work[:, 0], 1e-3), A["rW"], A["rS"]):
             wr(v, "<f4")
         for v in (A["rO"], A["rP"], A["rD"], A["step"], A["ev"], A["win"], A["wcyc"], fix if fix is not None else [-1] * sp.k,
                   [x for x, _ in G.latch], [u for _, u in G.latch], rdC):
             wr(v)
         wr([pis[pn] for pn in sorted(pis)])
+        wr([int(bool(sp.gate.get(sp.cls[p], {}).get("lazy"))) for p in range(sp.k)])
 
 
 # ------------------------------------------------------------------------------ replay, search
@@ -754,14 +913,14 @@ def engine():
 
 def machine(fitted=True):
     """Machine constants of the replay (TSC cycles); those of this machine, if there are any."""
-    p = {"lat": 150, "msg": 60, "word": 4, "app": 120, "appw": 12, "step": 60, "fix": 150, "cin": 5, "pi": 25, "cold": 0.3}
+    p = {"lat": 150, "msg": 60, "word": 4, "app": 120, "appw": 12, "step": 60, "fix": 150, "cin": 5, "pi": 25, "cold": 0.2, "cold1": 0.6, "big": 30000}
     if fitted and os.path.exists(MACHINE):
         p.update(json.load(open(MACHINE)))
     return p
 
 
 def pargs(params):
-    return [f"{k}={v}" for k, v in params.items() if k != "cold"]
+    return [f"{k}={v}" for k, v in params.items()]
 
 
 class Replay:
@@ -781,9 +940,9 @@ class Replay:
         self.p.wait()
 
 
-def search(trace, params, K, secs, threads, seeds=(), starts=None, keep=12, stride=1, seed=1):
-    out = subprocess.run([engine(), trace, "search", f"K={K}", f"secs={secs}", f"threads={threads}", f"keep={keep}", f"stride={stride}",
-                          f"seed={seed}", f"starts={starts or 4 * threads}"] + pargs(params),
+def search(trace, params, K, effort, secs, threads, seeds=(), starts=16, keep=12, stride=1, seed=1):
+    out = subprocess.run([engine(), trace, "search", f"K={K}", f"effort={effort}", f"secs={secs}", f"threads={threads}", f"keep={keep}",
+                          f"stride={stride}", f"seed={seed}", f"starts={starts}"] + pargs(params),
                          input="\n".join(" ".join(map(str, p)) for p in seeds) + "\n", capture_output=True, text=True, check=True)
     return [json.loads(x) for x in out.stdout.splitlines()], out.stderr.strip()
 
@@ -936,7 +1095,7 @@ def paths(design, tag=""):
     d = out_dir(design)
     return {"dir": d, "units": os.path.join(d, "units.json"), "bin": os.path.join(d, f"replay{tag}.bin"),
             "cand": os.path.join(d, f"cand{tag}.json"), "built": os.path.join(d, f"built{tag}.json"),
-            "meas": os.path.join(d, f"measured{tag}.jsonl")}
+            "meas": os.path.join(d, f"measured{tag}.jsonl"), "bad": os.path.join(d, f"bad{tag}.json")}
 
 
 def trace_file(design, name):
@@ -980,6 +1139,11 @@ def shares(sp, part, q, files, replayed):
         own = q.gate.get(q.cls[p], {}).get("own", {})
         w, any_ = collections.Counter(), 0.0     # time per unit; time of logic of no particular unit
         lines = open(files[p]).read().splitlines()
+        if not lines:                            # no gate in this partition: nothing is known but its time as a whole
+            fnt.append([None, nin])
+            for u in us:
+                out[u] = rep[u] / sum(rep.values())
+            continue
         _, evals, plain, timed = lines[0].split()
         for ln in lines[1:]:
             fn, runs, trig, tsc, hot, est, nt, tt, _, _ = ln.split()
@@ -1019,11 +1183,11 @@ def shares(sp, part, q, files, replayed):
     return out, fnt
 
 
-def in_place(r, params):
+def in_place(r, params, names=None):
     """Cost per cycle of every unit in a measured split: its share of the time in evals, less what an eval costs by itself
-    (the mean over the workloads)."""
+    (the mean over the workloads, or over some of them)."""
     out = []
-    for m in r["by"].values():
+    for m in (r["by"][n] for n in names or r["by"]):
         t = {}
         for p, c in enumerate(r["map"]):
             t[c] = max(0.05 * m["busy"][p], m["busy"][p] - m["nev"][p] * (params["fix"] + params["cin"] * m["fn"][p][1]))
@@ -1036,7 +1200,7 @@ def corrections(sp, A, rows, params, P, most=1.5):
     of it). A unit that costs clearly more in place shares functions with busier logic, which run whether or not its own
     inputs changed: that work is there in every cycle."""
     f = P["bin"] + ".raw"
-    write_engine(sp, A, f, params)
+    write_engine(sp, A, f)
     R = Replay(f)
     m = np.mean([in_place(r, params) for r in rows], axis=0)
     c = np.mean([R(r["part"], params, r["K"])["unit"] for r in rows], axis=0)
@@ -1054,8 +1218,8 @@ def cmd_units(a):
     kind = "static"
     if a.refine:                                 # units of the next trace, from the costs measured in this one
         sp = analysed(a.design, P["units"], True)
-        own, kind = measured_costs(tree, own, sp, load_traces(a.design, a.names.split(","))), "measured"
-    items, tot = frontier(tree, own, a.limit, most=a.units, opened=set(a.open.split(",")))
+        own, kind = measured_costs(tree, own, sp, load_traces(a.design, a.names.split(",")), a.parts), "measured"
+    items, tot = frontier(tree, own, a.limit, a.parts, most=a.units, opened=set(a.open.split(",")))
     T = tot[""]
     glue, leaves = flat_parts(tree, own, tot, items, a.limit, a.parts)
     for q in leaves:                             # (no instance any more, but logic to divide)
@@ -1080,29 +1244,31 @@ def cmd_build(a):
     t0 = time.time()
     P = paths(a.design)
     while True:
-        sp = analysed(a.design, P["units"], True)
-        if not sp.comb_through:
+        try:
+            sp = analysed(a.design, P["units"], True)
             break
-        # units on a combinational cycle cannot be simulated apart: they are one unit from here on
-        spec = json.load(open(P["units"]))
-        units, glue = spec["units"], spec.get("glue", {})
-        back = {p: q for q, p in sp.unit_of.items()}
-        to = {}
+        except Together as e:                    # units that cannot be simulated apart are one unit from here on
+            why, groups = e, e.groups
+        spec, to = json.load(open(P["units"])), {}
 
         def find(q):
             while to.get(q, q) != q:
                 q = to[q]
             return q
-        for c in sp.comb_cycles:
-            qs = sorted({find(back[p]) for p in c})
+        for g in groups:
+            qs = sorted({find(q) for q in g})
             for q in qs:
                 to[q] = qs[0]
         new = {k: {u: find(q) for u, q in spec[k].items()} for k in ("units", "glue", "expand") if k in spec}
         n = [len(set(v["units"].values()) | set(v.get("glue", {}).values())) for v in (spec, new)]
         if n[0] == n[1]:
-            sys.exit(f"{a.design}: combinational cycle inside one unit")
-        print(f"{a.design}: {n[0] - n[1]} unit(s) merged into others: combinational cycles "
-              + "; ".join(sorted({" + ".join(sorted(u for u, q in [*units.items(), *glue.items()] if find(q) == r)[:6]) for r in {find(q) for q in to}})[:4]), flush=True)
+            sys.exit(f"{a.design}: {why} (inside one unit)")
+        of = collections.defaultdict(list)
+        for u, q in [*spec["units"].items(), *spec.get("glue", {}).items()]:
+            of[q].append(u)
+        both = {find(q) for q in to}
+        print(f"{a.design}: {n[0] - n[1]} unit(s) merged into others, {why}; now one: "
+              + "; ".join(" + ".join(of[q][0] for q in sorted(of) if find(q) == r) for r in sorted(both))[:1000], flush=True)
         write_if_changed(P["units"], json.dumps(dict(spec, **new), indent=1))
     print(f"{a.design}: unit-level split of {sp.k} partitions ({sp.nclasses} distinct), {len(sp.chans)} channels, {time.time() - t0:.0f} s")
 
@@ -1130,9 +1296,10 @@ def cmd_trace(a):
         r = record(sp, tg, win, a.clock_ratio, a.threads, load)
         A = assemble(sp, tg, win, a.clock_ratio)
         pickle.dump(A, open(trace_file(a.design, name), "wb"), protocol=5)
+        exact(a.design, {"spec": P["units"], "exe": sp.exe, "k": a.threads}, name, hi, a.clock_ratio)   # (every unit a partition: the hardest case)
         for p in range(sp.k if not a.raw else 0):
             os.remove(f"{tg}.{p}")
-        c = seconds(A["cost"], machine())
+        c = in_split(A["cost"], machine(), a.parts)
         total += c / len(a.names.split(","))
         print(f"{a.design} {name}: {a.windows} windows of {ln} cycles from {win[0]} to {hi}, {len(A['rU'])} evals; work of all units "
               f"{c.sum():,.0f} TSC per cycle; {r['cycles'] / r['wall_sec']:,.0f} cycles/s, {time.time() - t0:.0f} s", flush=True)
@@ -1154,7 +1321,7 @@ def cmd_search(a):
     corr = corrections(sp, A, rows, params, P) if rows else None
     if a.verbose and rows:
         print("  correction of the unit costs: " + " ".join(f"{x:.2f}" + (f"+{y:.0f}" if y >= 1 else "") for x, y in zip(*corr)))
-    write_engine(sp, A, P["bin"], params, corr)
+    write_engine(sp, A, P["bin"], corr)
     bias = 1.0
     if rows:                                     # measured over replayed time, of the splits measured so far
         R = Replay(P["bin"])
@@ -1165,7 +1332,7 @@ def cmd_search(a):
     out = []
     for K in (range(2, a.parts + 1) if a.fewer else [a.parts]):
         seeds = [r["part"] for r in sorted(rows, key=lambda r: r["wall"]) if max(r["part"]) < K][:4]
-        res, msg = search(P["bin"], params, K, a.secs, a.threads, seeds, keep=a.keep, stride=stride, seed=a.seed)
+        res, msg = search(P["bin"], params, K, a.effort, a.secs, a.threads, seeds, keep=a.keep, stride=stride, seed=a.seed)
         print(f"{a.design} K={K}: {msg}; best replayed {res[0]['wall']:,.0f} TSC/cycle (work per partition {res[0]['bal']:,.0f}"
               + (f"; measured splits took {bias:.2f} of their replayed time" if rows else "") + "), "
               f"{res[0]['msgs']} messages, {res[0]['evals']} evals per cycle", flush=True)
@@ -1179,8 +1346,9 @@ def cmd_search(a):
     def same(r, q):
         return r["K"] == q["K"] and r["msgs"] == q["msgs"] and r["evals"] == q.get("evals", r["evals"]) and moved(r["part"], q["part"], r["unit"], r["K"]) < 0.04
     done = [dict(r["pred"], part=r["part"], K=r["K"]) for r in rows]
+    bad = [q for q in (json.load(open(P["bad"])) if os.path.exists(P["bad"]) else []) if len(q["part"]) == sp.k]
     for r in out:
-        if bias * r["wall"] <= (1 + a.slack) * best and not any(same(r, q) for q in done + pick):
+        if bias * r["wall"] <= (1 + a.slack) * best and not any(same(r, q) for q in done + bad + pick):
             pick.append(r)
             if len(pick) == a.top:
                 break
@@ -1208,6 +1376,8 @@ def cmd_compile(a):
             t0 = time.time()
             q = analysed(a.design, f)
             if q is None:
+                bad = json.load(open(P["bad"])) if os.path.exists(P["bad"]) else []
+                json.dump(bad + [{k: r[k] for k in ("part", "K", "msgs", "evals")}], open(P["bad"], "w"))
                 continue
             built.append({"spec": f, "exe": q.exe, "k": q.k, "part": r["part"], "map": part_map(sp, r["part"], q), "coarse": coarse,
                           "K": r["K"], "pred": {k: r[k] for k in ("wall", "busy", "evt", "msgs", "evals", "unit")}})
@@ -1233,14 +1403,11 @@ def cmd_measure(a):
             for b in todo[i % len(todo):] + todo[:i % len(todo)]:
                 walls[b["spec"]].append(run_split(a.design, b["exe"], b["k"], (lo, hi), a.clock_ratio)["wall"])
         for b in todo:
-            wall = statistics.median(walls[b["spec"]])
-            r = None
-            for _ in range(4):                   # (a disturbed run is of no use here)
-                q = run_split(a.design, b["exe"], b["k"], (lo, hi), a.clock_ratio, prof=True)
-                if r is None or q["wall"] < r["wall"]:
-                    r = q
-                if r["wall"] < 1.05 * wall:
-                    break
+            wall, rs = statistics.median(walls[b["spec"]]), []
+            while len(rs) < 2 or len(rs) < 5 and rs[1]["wall"] > 1.03 * rs[0]["wall"]:     # (a disturbed run is of no use here)
+                rs.append(run_split(a.design, b["exe"], b["k"], (lo, hi), a.clock_ratio, prof=True))
+                rs.sort(key=lambda r: r["wall"])
+            r = rs[0]
             r["pwall"] = r.pop("wall")
             f = os.path.join(P["dir"], f"fn{a.tag}")
             run_split(a.design, b["exe"], b["k"], (lo, hi), a.clock_ratio, stat=f)
@@ -1322,35 +1489,44 @@ def cmd_calibrate(a):
     if not D:
         sys.exit("nothing measured yet")
     X = [(m["busy"][p] / m["nev"][p] - fn, nin) for _, _, rows in D for r in rows for m in r["by"].values() for p, (fn, nin) in enumerate(m["fn"])
-         if m["nev"][p] > 0]
+         if m["nev"][p] > 0 and fn is not None]
     y, n = np.array([x[0] for x in X]), np.array([x[1] for x in X], float)
     c = lad(np.stack([np.ones(len(X)), n], 1), y)
     par["fix"], par["cin"] = float(max(30, c[0])), float(max(0, c[1]))
     print(f"an eval that does nothing: {c[0]:.0f} TSC + {c[1]:.1f} per input ({len(X)} partitions, median error {np.median(np.abs(y - c[0] - c[1] * n)):.0f})")
-    # the units in place: how far are they from the times with warm caches, towards those with cold ones?
+    # the units in place: how far are they from the times with warm caches, towards those with cold ones? The further, the more
+    # there is to fetch in a cycle in their partition
     W, got = [], []
     for d, tag, rows in D:
         P = paths(d, tag)
         sp = analysed(d, P["units"], True)
-        A = load_traces(d, json.load(open(P["cand"]))["names"].split(","))
-        got.append((d, P, rows, sp, A))
-        f, u = P["bin"] + ".cal", []
-        for x in (0.0, 1.0):
-            write_engine(sp, A, f, dict(par, cold=x))
+        names, f = json.load(open(P["cand"]))["names"].split(","), P["bin"] + ".cal"
+        got.append((d, P, rows, sp, load_traces(d, names)))
+        for n in names:
+            write_engine(sp, load_traces(d, [n]), f)
             R = Replay(f)
-            u.append([R(r["part"], par, r["K"])["unit"] for r in rows])
+            for r in rows:
+                w, c = (np.array(R(r["part"], dict(par, cold=x, cold1=x), r["K"])["unit"]) for x in (0.0, 1.0))
+                far = np.bincount(r["part"], c - w, r["K"])[r["part"]]
+                W.append(np.stack([c - w, in_place(r, par, [n]) - w, far, np.full(sp.k, 1 / r["by"][n]["wall"])], 1))
             R.close()
-        W += [(c - w, m - w) for r, w_, c_ in zip(rows, *u) for w, c, m in zip(w_, c_, in_place(r, par))]
-    W = np.array(W)
-    c = float(lad(W[:, :1], W[:, 1])[0])
-    par["cold"] = float(np.clip(c, 0, 1.5))
-    print(f"time of a function in a split: warm caches + {c:.2f} (cold - warm) ({len(W)} units, mean error {np.mean(np.abs(W[:, 1] - par['cold'] * W[:, 0])):.0f} TSC per cycle)")
+    W = np.concatenate(W)
+
+    def off(big):
+        s = W[:, 2] ** 2 / (W[:, 2] ** 2 + big ** 2)
+        X = np.stack([W[:, 0] * (1 - s), W[:, 0] * s], 1) * W[:, 3:]
+        c = np.clip(lad(X, W[:, 1] * W[:, 3], floor=1e-4), 0, 1.5)
+        return float(np.abs(W[:, 1] * W[:, 3] - X @ c).sum()), c
+    par["big"] = float(min(2.0 ** np.arange(10, 18, 0.25), key=lambda b: off(b)[0]))
+    par["cold"], par["cold1"] = (float(x) for x in off(par["big"])[1])
+    print(f"time of a function in a split: warm caches + {par['cold']:.2f} to {par['cold1']:.2f} (cold - warm), half way at {par['big']:,.0f} TSC per cycle ({len(W)} units, "
+          f"mean error {100 * off(par['big'])[0] / len(W):.2f}% of the time per cycle)")
     S = []
     for d, P, rows, sp, A in got:
         f = P["bin"] + ".cal"
         for K in sorted({r["K"] for r in rows}):
             rk = [r for r in rows if r["K"] == K]
-            write_engine(sp, A, f, par, corrections(sp, A, rk, par, P))
+            write_engine(sp, A, f, corrections(sp, A, rk, par, P))
             S.append((d, Replay(f), K, rk))
         os.remove(f)                             # (the engines have read it)
 
@@ -1407,7 +1583,8 @@ def main():
     ap.add_argument("--threads", type=int, default=ncpu)
     ap.add_argument("--parts", type=int, default=4, help="partitions (cores)")
     ap.add_argument("--fewer", action="store_true", help="search: also fewer partitions than --parts")
-    ap.add_argument("--secs", type=float, default=30, help="search time")
+    ap.add_argument("--effort", type=float, default=40, help="search: replays per unit in each of 16 chains (the result depends on this and --seed only)")
+    ap.add_argument("--secs", type=float, default=600, help="search: stop after this time in any case")
     ap.add_argument("--stride", type=int, default=0, help="search on every n-th window (default: as many as it takes for a fast replay)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--keep", type=int, default=6, help="search: candidates per chain")

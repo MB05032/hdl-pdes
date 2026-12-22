@@ -41,7 +41,8 @@ static const int Z = 64;                         // phase (0, 0); phase (l, d) =
 struct Trace {
   int nU, nP, nR, S, nW, nCk;
   vector<int> piO, piI;                          // per unit: the primary inputs it reads
-  vector<int> nofall, vis;                       // per unit: evaluates at every falling edge; events at which it is visited
+  vector<int> nofall, vis, lazy;                 // per unit: evaluates at every falling edge; events at which it is visited; logic behind
+                                                 // ports and registers runs once, when it is needed (see Model.lazy in tools/nbagate.py)
   vector<int> src, base, words, mask;            // per port: unit, register phase or -1, 64-bit words, events at which it is published
   vector<int> rdO, rd, depO, dep, order;         // per port: reader units, combinational dependencies (ports); topological order
   vector<int> ckU, ckPh, ckMask, ckO, ckNeed;    // evals clocked by another partition (or a loopback): unit, phase, events, ports needed
@@ -49,6 +50,7 @@ struct Trace {
   vector<float> rC, rCp, rCc, rCi;               // work; what of it the unit's previous / all earlier evals of the step already did;
                                                  // what of it settled the changed inputs before the clock edge
   vector<int> rO, rP, rD;                        // per record: changed ports, and the record that computed each value (-1: before the window)
+  vector<float> rX;                              // per record: how much longer the work takes with cold caches (0: not at all)
   vector<float> rW, rS;                          // per changed port: its share of the logic behind the inputs that changed; the part of
                                                  // that logic that follows only inputs
   vector<int> step, ev;                          // record range per time step; events of each step
@@ -57,6 +59,7 @@ struct Trace {
   vector<int> rdC;                               // per (port, reader): the port clocks something there
   vector<int> lcP, lcU;                          // (port, reader unit) pairs where the port reaches a latch of the unit
   vector<int> pi;                                // per primary input: 64-bit words
+  vector<double> far;                            // [unit * nW + window]: per cycle, what its work takes longer with cold caches
 };
 
 template <class V> static bool rdv(FILE* f, V& v) {
@@ -69,11 +72,13 @@ static bool load(const char* path, Trace& T) {
   bool ok = true;
   for (auto* v : {&T.piO, &T.piI, &T.nofall, &T.vis, &T.src, &T.base, &T.words, &T.mask, &T.rdO, &T.rd, &T.depO, &T.dep, &T.order, &T.ckU, &T.ckPh,
                   &T.ckMask, &T.ckO, &T.ckNeed, &T.rU, &T.rK, &T.rPh}) ok = ok && rdv(f, *v);
-  for (auto* v : {&T.rC, &T.rCp, &T.rCc, &T.rCi, &T.rW, &T.rS}) ok = ok && rdv(f, *v);
+  for (auto* v : {&T.rC, &T.rCp, &T.rCc, &T.rCi, &T.rX, &T.rW, &T.rS}) ok = ok && rdv(f, *v);
   for (auto* v : {&T.rO, &T.rP, &T.rD, &T.step, &T.ev, &T.win, &T.wcyc, &T.fix, &T.lcP, &T.lcU, &T.rdC}) ok = ok && rdv(f, *v);
-  ok = ok && rdv(f, T.pi);
+  ok = ok && rdv(f, T.pi) && rdv(f, T.lazy);
   fclose(f);
   T.nU = T.nofall.size(); T.nP = T.src.size(); T.nR = T.rU.size(); T.S = (int)T.step.size() - 1; T.nW = (int)T.win.size() - 1; T.nCk = T.ckU.size();
+  T.far.assign((size_t)T.nU * T.nW, 0.0);
+  for (int w = 0; ok && w < T.nW; w++) for (int r = T.step[T.win[w]]; r < T.step[T.win[w + 1]]; r++) T.far[(size_t)T.rU[r] * T.nW + w] += T.rC[r] * T.rX[r] / T.wcyc[w];
   return ok;
 }
 
@@ -85,6 +90,9 @@ struct Param {
   double step = 60;                              // per time step: finding out what is due
   double fix = 500, cin = 9.5;                   // an eval that does nothing; per input of the partition (looking for changes)
   double pi = 25;                                // per word of a primary input: making its values (at the falling edge)
+  // Work takes longer the less of it is still in the core's caches: from `cold` of the way between warm and cold caches (in a
+  // small partition) to `cold1` (in a large one), half way where the cold caches would cost `big` per clock cycle.
+  double cold = 0.2, cold1 = 0.6, big = 3e4;
   int K = 4;
 };
 
@@ -206,19 +214,25 @@ struct Engine {
     std::sort(evs.begin(), evs.end(), [](const Ev& a, const Ev& b) { return a.ph != b.ph ? a.ph < b.ph : a.P < b.P; });
   }
 
-  // replays every stride-th window
-  Result run(const vector<int>& part, int stride = 1, bool detail = false) {
+  // replays every stride-th window, from window `off` on
+  Result run(const vector<int>& part, int stride = 1, bool detail = false, int off = 0) {
     const int K = A.K;
     structure(part);
     Result R; R.busy.assign(K, 0); R.unit.assign(T.nU, 0); R.idle.assign(K, 0); R.evals_t.assign(K, 0); R.nev.assign(K, 0);
     vector<double> fx(K);                                // an eval of the partition that does nothing
     for (int P = 0; P < K; P++) fx[P] = A.fix + A.cin * nin[P];
     size_t ns = 0; double nc = 0;
-    for (int w = 0; w < T.nW; w += stride) { ns += T.win[w + 1] - T.win[w]; nc += T.wcyc[w]; }
+    for (int w = off; w < T.nW; w += stride) { ns += T.win[w + 1] - T.win[w]; nc += T.wcyc[w]; }
     const size_t row = (size_t)K * maxn;
     Cw.assign(ns * row, 0.f); Cx.assign(ns * row, 0.f); has.assign(ns * row, 0);
     size_t si = 0;
-    for (int w = 0; w < T.nW; w += stride) for (int s = T.win[w]; s < T.win[w + 1]; s++, si++) {
+    vector<double> cf(K);
+    for (int w = off; w < T.nW; w += stride) for (int s = T.win[w]; s < T.win[w + 1]; s++, si++) {
+      if (s == T.win[w]) {
+        std::fill(cf.begin(), cf.end(), 0.0);
+        for (int u = 0; u < T.nU; u++) cf[part[u]] += T.far[(size_t)u * T.nW + w];
+        for (double& x : cf) x = A.cold + (A.cold1 - A.cold) * x * x / (x * x + A.big * A.big);
+      }
       for (int r = T.step[s]; r < T.step[s + 1]; r++) {
         const int u = T.rU[r], P = part[u], kind = T.rK[r];
         // home: the eval (row * steps + partition * maxn + index) that does this work in the fused partition
@@ -240,6 +254,8 @@ struct Engine {
           if (hs < 0) { hs = (int)si; idx = 0; }
         }
         const int l = lastR[u];
+        if (kind != 0 && T.lazy[u] && l >= T.step[s] && (rstep[l] > hs || (rstep[l] == hs && ridx[l] > idx))) {
+          hs = rstep[l]; idx = ridx[l]; }                  // (it was put off until the registers had their new values)
         double g = T.rC[r];
         // Verilator settles the logic behind changed inputs before the clock edge, and evaluates what of it follows
         // registers too again after the edge. If the input's driver is in the same partition and follows the clock edge
@@ -251,6 +267,7 @@ struct Engine {
         if (l >= T.step[s] && rstep[l] == hs && ridx[l] == idx) {
           g = std::max(g - (firstI[u] == idx ? T.rCc[r] : T.rCp[r]), 0.0);
         }
+        g *= 1 + cf[P] * T.rX[r];
         if (l < T.step[s]) firstI[u] = idx;
         ridx[r] = idx; rstep[r] = hs; lastR[u] = r;
         const size_t at = (size_t)hs * row + P * maxn + idx;
@@ -266,7 +283,7 @@ struct Engine {
       if (has[at]) { const double e = fx[P] + Cw[at]; c += e; R.evals_t[P] += e; R.nev[P]++; }
       return c; };
     si = 0;
-    for (int w = 0; w < T.nW; w += stride) {
+    for (int w = off; w < T.nW; w += stride) {
       std::fill(tp.begin(), tp.end(), 0.0); std::fill(done.begin(), done.end(), 0.0);
       for (int s = T.win[w]; s < T.win[w + 1]; s++, si++) {
         const int ev = T.ev[s]; const size_t b = si * row;
@@ -359,14 +376,15 @@ int main(int argc, char** argv) {
   if (argc < 3) { fprintf(stderr, "usage: autosplit TRACE.bin eval|search [name=value ...]  (assignments for eval on stdin, one per line)\n"); return 2; }
   Trace T;
   if (!load(argv[1], T)) { fprintf(stderr, "cannot read %s\n", argv[1]); return 1; }
-  Param A; int threads = 1, stride = 1, keep = 12, starts = 8; double secs = 20; uint64_t seed = 1;
+  Param A; int threads = 1, stride = 1, keep = 12, starts = 8, rough = 4, firsts = 8; double secs = 20, effort = 40; uint64_t seed = 1;
   auto set = [&](const std::string& a) {
     const size_t e = a.find('='); if (e == std::string::npos) return;
     const std::string k = a.substr(0, e); const double v = atof(a.c_str() + e + 1);
     if (k == "lat") A.lat = v; else if (k == "msg") A.msg = v; else if (k == "word") A.word = v; else if (k == "app") A.app = v;
     else if (k == "appw") A.appw = v; else if (k == "step") A.step = v; else if (k == "fix") A.fix = v; else if (k == "cin") A.cin = v; else if (k == "pi") A.pi = v;
+    else if (k == "cold") A.cold = v; else if (k == "cold1") A.cold1 = v; else if (k == "big") A.big = v;
     else if (k == "K") A.K = v; else if (k == "threads") threads = v; else if (k == "stride") stride = v;
-    else if (k == "secs") secs = v; else if (k == "seed") seed = v; else if (k == "keep") keep = v; else if (k == "starts") starts = v;
+    else if (k == "secs") secs = v; else if (k == "seed") seed = v; else if (k == "keep") keep = v; else if (k == "starts") starts = v; else if (k == "rough") rough = v; else if (k == "firsts") firsts = v; else if (k == "effort") effort = v;
     else { fprintf(stderr, "unknown parameter %s\n", k.c_str()); exit(2); }
   };
   for (int i = 3; i < argc; i++) set(argv[i]);
@@ -400,9 +418,12 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-  // search: simulated annealing on replays, one chain per start (a given assignment, or a quick first one)
+  // search: simulated annealing on replays, one chain per start (a given assignment, or a quick first one). A chain ends after
+  // `effort` replays per unit, or when its share of `secs` is over (if not, the result does not depend on the machine)
   vector<double> work(T.nU, 0);
-  for (int r = 0; r < T.nR; r++) work[T.rU[r]] += T.rC[r];
+  double ft = 0; for (double x : T.far) ft += x / T.nW / A.K;     // (as if in equal partitions)
+  const double cf = A.cold + (A.cold1 - A.cold) * ft * ft / (ft * ft + A.big * A.big);
+  for (int r = 0; r < T.nR; r++) work[T.rU[r]] += T.rC[r] * (1 + cf * T.rX[r]);
   double cycs = 0; for (int w : T.wcyc) cycs += w;
   for (int u = 0; u < T.nU; u++) work[u] = work[u] / cycs + 1;
   vector<vector<int>> nb(T.nU);                        // connected units
@@ -419,16 +440,25 @@ int main(int argc, char** argv) {
     auto U = [&](double a) { return std::uniform_real_distribution<double>(0, a)(g); };
     Engine E(T, A);
     vector<int> p(T.nU);
-    if (s < (int)seeds.size()) p = seeds[s];
-    else {
-      auto L = [&](double a, double b) { return a * pow(b / a, U(1)); };
-      Quick q(T, work, A.K, L(A.word, 10 * A.word), L(A.msg + A.app, 4 * (A.msg + A.app)), L(0.05 * A.fix, 2 * A.fix));
-      q.anneal(g, 200000); p = q.p;
-    }
-    for (int u = 0; u < T.nU; u++) if (T.fix[u] >= 0) p[u] = T.fix[u];
     const auto t0 = std::chrono::steady_clock::now();
     auto el = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
-    double cur = objective(E.run(p, stride)); vector<int> bp = p; double bj = cur;
+    // the first part of the time on fewer windows, other ones in every chain: a rough answer is enough there, and it is faster
+    int skip = std::max(1, std::min(rough, T.nW / stride / 4)) * stride, off = s % skip;
+    double done = 0; const double todo = effort * freeU.size();
+    auto eval = [&](const vector<int>& q) { nev++; done += double(stride) / skip; return objective(E.run(q, skip, false, off)); };
+    auto progress = [&] { return std::max(done / todo, el() / tsec); };
+    double cur = 1e300;
+    if (s < (int)seeds.size()) {
+      p = seeds[s];
+      for (int u = 0; u < T.nU; u++) if (T.fix[u] >= 0) p[u] = T.fix[u];
+      cur = eval(p);
+    } else for (int i = 0; i < firsts && (!i || el() < 0.15 * tsec); i++) {      // the best of a few quick first ones, for different prices
+      auto L = [&](double a, double b) { return a * pow(b / a, U(1)); };
+      Quick q(T, work, A.K, L(A.word, 10 * A.word), L(A.msg + A.app, 4 * (A.msg + A.app)), L(0.05 * A.fix, 2 * A.fix));
+      q.anneal(g, 200000);
+      const double j = eval(q.p); if (j < cur) { cur = j; p = q.p; }
+    }
+    vector<int> bp = p; double bj = cur;
     std::map<vector<int>, double> top;
     auto note = [&](const vector<int>& q, double j) {
       vector<int> c = q; canon(c, T.fix); top.emplace(c, j);
@@ -436,8 +466,11 @@ int main(int argc, char** argv) {
     note(p, cur);
     const double T0 = s < (int)seeds.size() ? 0.01 : 0.03, T1 = 0.0008;
     double e = 0;
-    while (freeU.size() && (e = el()) < tsec) {
-      const double temp = T0 * pow(T1 / T0, e / tsec) * bj;
+    while (freeU.size() && (e = progress()) < 1) {
+      if (skip > stride && e > 0.6) {                      // from here on as precise as it is meant to be
+        skip = stride; off = 0; top.clear(); p = bp; cur = bj = eval(p); note(p, cur);
+      }
+      const double temp = T0 * pow(T1 / T0, e) * bj;
       vector<int> q = p;
       const double m = U(1);
       // (half of the time a unit with work to do: moving idle ones rarely matters)
@@ -455,9 +488,9 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < nb[u].size() && n; i++) { const int v = nb[u][g() % nb[u].size()]; if (T.fix[v] < 0 && p[v] == p[u]) { q[v] = to; n--; } }
       }
       if (q == p) continue;
-      const double j = objective(E.run(q, stride)); nev++;
+      const double j = eval(q);
       if (j < cur || U(1) < exp((cur - j) / temp)) { p = q; cur = j; note(p, j); if (j < bj) { bj = j; bp = p; } }
-      else if (e > 0.6 * tsec && cur > 1.02 * bj) { p = bp; cur = bj; }
+      else if (e > 0.6 && cur > 1.02 * bj) { p = bp; cur = bj; }
     }
     vector<Best> v; for (auto& t : top) v.push_back({t.second, t.first});
     std::sort(v.begin(), v.end(), [](const Best& a, const Best& b) { return a.j < b.j; });
