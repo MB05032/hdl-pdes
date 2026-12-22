@@ -1756,7 +1756,7 @@ class Split:
         others are applied before the next eval that needs them."""
         mn = self.mods[p]
         M, drv, inbit = self._modinfo(mn)
-        d2c, c2d = {}, collections.defaultdict(list)
+        d2c, c2d = collections.defaultdict(set), collections.defaultdict(list)
         key = {}
         for ci, ch in enumerate(self.chans):
             if ch["dst"] == p:
@@ -1764,7 +1764,7 @@ class Split:
                     key[(ch["src"], pn)] = ci
         for r in self.pin[p]:
             if r[0] == "bnd" and r[4] in key:
-                d2c[r[1]] = key[r[4]]
+                d2c[r[1]].add(key[r[4]])     # (a bus can come from several partitions)
                 c2d[key[r[4]]].append(r[1])
         rd = collections.defaultdict(list)
         for cn, c in M["cells"].items():
@@ -1818,8 +1818,8 @@ class Split:
             for y in bits:
                 if isinstance(y, int):
                     for it in self._netsup(mn, y, 0):
-                        if it[0] in ("in", "rst") and pname(it[1]) in d2c:
-                            need.add(d2c[pname(it[1])])
+                        if it[0] in ("in", "rst"):
+                            need |= d2c.get(pname(it[1]), set())
         return need
 
     def _seqsrc(self, mn, cells):

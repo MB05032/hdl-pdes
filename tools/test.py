@@ -62,6 +62,7 @@ GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threa
     ("clksoc", "inst:designs/specs/clksoc_dom4.json", 3000, "1,4", "clk=1,clk_aon=7"),
     ("clksoc", "inst:designs/specs/clksoc_mix3.json", 3000, "4", "clk=3,clk_aon=2"),
     ("clksoc", "inst:designs/specs/clksoc_gen5.json", 3000, "4", "clk=2,clk_aon=3"),
+    ("clksoc_c8", "inst:designs/specs/clksoc_c8_cores.json", 1500, "4", "clk=1,clk_aon=7"),   # a bus from four partitions, sampled on a derived clock
     ("regbank", "inst:designs/specs/regbank_2.json", 5000, "1,2", ""),        # decoders and memories, mostly idle (for the gate)
 ]
 AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock ratios, partitions)
