@@ -6,7 +6,10 @@ levelized scheduling agree on every register transition.
 
 --split adds the compiled partitioned runtime (tools/split_run.py): its primary
 outputs must match monolithic Verilator cycle by cycle (needs verilator). With --gated
-the generic splits are built and run change-gated (HDLPDES_NBAGATE=1, tools/nbagate.py)."""
+the generic splits are built and run change-gated (HDLPDES_NBAGATE=1, tools/nbagate.py).
+
+--auto partitions two small designs automatically (tools/autosplit.py run: trace, search,
+build, measure) and compares the result with monolithic Verilator."""
 import itertools
 import json
 import os
@@ -58,6 +61,10 @@ GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threa
     ("clksoc", "inst:designs/specs/clksoc_dom4.json", 3000, "1,4", "clk=1,clk_aon=7"),
     ("clksoc", "inst:designs/specs/clksoc_mix3.json", 3000, "4", "clk=3,clk_aon=2"),
     ("clksoc", "inst:designs/specs/clksoc_gen5.json", 3000, "4", "clk=2,clk_aon=3"),
+]
+AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock ratios, partitions)
+    ("mdsoc_2x2", "2000:12000", "", "3"),
+    ("clksoc", "2000:12000", "clk=1,clk_aon=7", "4"),
 ]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
@@ -125,6 +132,16 @@ def main():
                 ok = out.returncode == 0 and "MATCH" in line
                 fails += not ok
                 print(f"{'PASS' if ok else 'FAIL'}  gsplit {line}", flush=True)
+    if "--auto" in sys.argv:
+        for d, w, r, k in AUTO:
+            out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "autosplit.py"), "run", d, "--window", w, "--parts", k, "--tag", "_test",
+                                  "--rounds", "2", "--secs", "4", "--top", "1", "--reps", "1"] + (["--clock-ratio", r] if r else []),
+                                 capture_output=True, text=True)
+            lines = [l for l in out.stdout.splitlines() if "monolithic" in l]
+            for line in lines or [f"{d}: {(out.stdout + out.stderr).strip().splitlines()[-1:]}"]:
+                ok = out.returncode == 0 and "MATCH" in line
+                fails += not ok
+                print(f"{'PASS' if ok else 'FAIL'}  auto   {line}", flush=True)
     print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 

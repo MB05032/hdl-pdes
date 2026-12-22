@@ -13,8 +13,8 @@ rewrite makes a function run only when it might change something:
   * To know what changed, every run saves the members the function writes, calls it, and
     compares. A changed member marks its readers (logic functions and act-trigger groups)
     and its other writers dirty. Input ports are compared with a copy taken at the
-    previous eval. Memories over BIGMEM bytes are not compared: their write statements set
-    a flag instead.
+    previous eval. Memories over BIGMEM bytes, and arrays over SMALLMEM bytes that are only
+    written under a condition, are not compared: their write statements set a flag instead.
   * The tracked members are laid out by writer: members with the same set of writing
     functions are contiguous and 8-byte aligned, input ports first. A function's outputs
     are then a few runs of memory, saved and compared in 32-byte blocks.
@@ -23,6 +23,14 @@ rewrite makes a function run only when it might change something:
     triggers are evaluated per group (the triggers that share previous-value variables),
     only for groups whose watched values changed; the others are false, since their
     previous values equal the current ones.
+  * The bookkeeping only pays for functions that are often idle. So the model measures
+    itself: now and then (64 evals of 8,192, later of 65,536) every function is gated,
+    counted and timed. From that, the functions that ran in nearly every eval they were
+    triggered in become hot: they always run, and what only hot functions read is neither
+    saved nor compared. The share of evals that makes a function hot is the one with the
+    least total time. If even that costs more than running everything, the model goes back
+    to Verilator's own code until the next sample. Busy logic costs what it costs in
+    Verilator, idle logic nothing, and both kinds can share a partition.
 
 Exactness: a skipped function's inputs equal those of its last run and its outputs hold
 what that run wrote, so running it would change nothing. A function that calls anything
@@ -39,14 +47,16 @@ are not gated; the model must be verilated with -fno-inline-cfuncs, which gsplit
 
 All gate state (dirty bits, the port copy, memory flags) is in the root object, so a
 checkpoint (memcpy of the root) carries it, and partitions sharing a class keep their own.
-The original evaluation code stays: `__VgOn` (default 1) selects the gated path per
-instance, and switching it on marks everything dirty.
+The original evaluation code stays: `__VgOn` selects the path per instance (0 the original
+code, 1 the default described above, 2 every function hot, 3 none hot, without sampling),
+and switching it on marks everything dirty.
 
   tools/nbagate.py OBJ_DIR [--dry]     transform a Verilator --Mdir, or report only
 """
 import bisect
 import collections
 import glob
+import json
 import os
 import re
 import sys
@@ -55,6 +65,7 @@ import verilator_ref  # noqa: E402
 VINC = verilator_ref.vinfo()[1]
 MARK = "// hdlpdes nbagate"
 BIGMEM = 2048                    # members larger than this (bytes) are memories: writes set a flag
+SMALLMEM = 64                    # and so are arrays larger than this that are only written under a condition
 MAXSTACK = 1 << 18               # largest saved write set of one function (bytes)
 MEMB = re.compile(r"vlSelfRef\.(\w+)")
 MEMI = re.compile(r"vlSelfRef\.(\w+)(\[(?:0x)?[0-9a-fA-F]+U?\])?")
@@ -398,6 +409,15 @@ def guard_terms(e, reg):
     return sorted((w, mk) for w, mk in v[1].items() if mk)
 
 
+WTOK = re.compile(r"vlSelfRef\.\w+|[-+*/%&|^~<>=!?]+")
+LOGIC = 0.6                      # TSC cycles per variable or operator (for the choice of hot functions)
+
+
+def weight(t):
+    "Size of a piece of code: variables and operators."
+    return len(WTOK.findall(re.sub(r"/\*.*?\*/", "", t, flags=re.S)))
+
+
 def rough_writes(t):
     """Members a piece of scheduling code may write (assignments, writing methods, macro
     outputs, memcpy/memset destinations, increments)."""
@@ -556,7 +576,7 @@ class Model:
 
     def analyse(self, fn):
         """(upward-exposed reads, writes, why impure ([] if pure), [(start, end, writes,
-        is_condition) of the leaf statements])"""
+        is_condition, guarded) of the leaf statements])"""
         b = self.F[fn]["body"]
         i = b.find("auto& vlSelfRef = std::ref(*vlSelf).get();\n")
         if i < 0:
@@ -572,7 +592,7 @@ class Model:
                 if m not in killed and not (i and i in kw[m]):
                     ue.add(m)
             wr |= W
-            wl.append((x, y, W, cond))
+            wl.append((x, y, W, cond, guarded))
             if not guarded:
                 for m, i in K:
                     if i is None:
@@ -795,11 +815,20 @@ class Model:
             if not skip or w & (volatile | ins):
                 always.add(n)
         size = {x: v["size"] for x, v in self.mem.items()}
-        mems = sorted(x for x in writers if size[x] and size[x][0] > BIGMEM and readers.get(x) and x not in volatile)
+        plain = set()                                    # arrays some statement writes unconditionally
+        for fn in order:
+            for x, y, W, cond, guarded in A[fn][3]:
+                if not guarded:
+                    plain |= W
+
+        def flagged(x):
+            return size[x] and (size[x][0] > BIGMEM or size[x][0] > SMALLMEM and x not in plain and
+                                "VlUnpacked<" in self.mem[x]["line"])
+        mems = sorted(x for x in writers if flagged(x) and readers.get(x) and x not in volatile)
         opaque = sorted(x for x in writers if not size[x] and readers.get(x) and x not in volatile)
         tracked = set()
         for x in set(writers) | ins:
-            if x in volatile or not size[x] or size[x][0] > BIGMEM:
+            if x in volatile or not size[x] or flagged(x):
                 continue
             if readers.get(x) or (len(writers.get(x, ())) > 1 and self.mem[x]["port"] == "OUT"):
                 tracked.add(x)
@@ -868,7 +897,7 @@ class Model:
                 for i in k:
                     gofn[i].append((g0, g1, k))
         mt = {x: i for i, x in enumerate(mems)}
-        SG, FN, MW, maxb = [], [], [], 0
+        SG, FN, MW, maxb, nbit = [], [], [], 0, 0
         for i, fn in enumerate(order):
             ue, wr, bad, wl = A[fn]
             seg = []
@@ -880,7 +909,13 @@ class Model:
                     seg.append([g0, g1, d])
             s0 = len(SG)
             for g0, g1, d in seg:
-                SG.append((g0, (g1 - g0 + 31) // 32, d[0], d[1]))
+                n4 = (g1 - g0 + 31) // 32
+                while n4 > 0:
+                    if nbit % 64 + min(n4, 64) > 64:
+                        nbit = (nbit + 63) // 64 * 64
+                    n = min(n4, 64)
+                    SG.append((g0, n, d[0], d[1], nbit))
+                    nbit, g0, n4 = nbit + n, g0 + 32 * n, n4 - n
             maxb = max(maxb, sum(s[1] for s in SG[s0:]))
             m0 = len(MW)
             for x in sorted(wr & set(mems)):
@@ -901,7 +936,7 @@ class Model:
         return dict(L=L, order=order, slots=slots, fslots=fslots, rng=rng, T=T, tg0=tg0, ntg=ntg, NW=NW, A=A,
                     groups=groups, lay=lay, area=area, DL=DL, WI=WI, MK=MK, SG=SG, FN=FN, MW=MW, maxb=maxb, mems=mems,
                     GD=GD, GW=GW, always=always, falways=falways, inb=inb, tracked=tracked, volatile=volatile,
-                    opaque=opaque, nslot=tg0)
+                    opaque=opaque, nslot=tg0, nbit=nbit)
 
     # --------------------------------------------------------------------- emit
     def header(self, P):
@@ -932,9 +967,24 @@ class Model:
               f"    alignas(32) char __VgShadow[{max(32, P['inb'])}];",
               f"    uint64_t __VgDirty[{P['NW']}];",
               f"    uint64_t __VgMem[{nmw}];",
+              f"    uint64_t __VgHot[{P['NW']}];",
+              f"    uint64_t __VgNeed[{P['nbit'] // 64 + 1}];",
+              f"    uint64_t __VgWm[{P['area'] // 8 + 9}];",
+              f"    uint32_t __VgCnt[{4 * max(1, P['nslot'])}];",
+              f"    float __VgSum[{4 * max(1, P['nslot'])}] = {{}};",
+              "    float __VgSmp = 0;",
+              f"    uint32_t __VgSl[{max(1, len(P['SG']))}];",
+              f"    uint32_t __VgSn[{max(1, P['nslot'])}];",
+              f"    uint64_t __VgFast[{P['NW']}];",
+              "    uint64_t __VgHash = 0;",
+              "    uint32_t __VgWin = 0, __VgPer = 0;",
+              "    CData __VgStat = 0;",
+              "    CData __VgPhase = 0;",
               "    uint64_t __VgRuns = 0;",
               "    uint64_t __VgIdle = 0;",
               "    CData __VgOn = 1;",
+              "    CData __VgGo = 0;",
+              "    CData __VgPlain = 0;",
               "    CData __VgReady = 0;"]
         head = self.head
         if not txt.startswith(head):
@@ -950,7 +1000,7 @@ class Model:
         both = tgen + ent
         nmw = max(1, (len(P["mems"]) + 63) // 64)
         C = [f"// {MARK[3:]}: change-gated evaluation (generated by tools/nbagate.py)",
-             f'#include "{V}__pch.h"', f'#include "{R}.h"', "#include <cstddef>", "#include <cstring>",
+             f'#include "{V}__pch.h"', f'#include "{R}.h"', "#include <cstddef>", "#include <cstdio>", "#include <cstring>", "#include <x86intrin.h>",
              '#pragma GCC diagnostic ignored "-Winvalid-offsetof"']
         used = set(re.findall(r"\b(" + re.escape(V) + r"__ConstPool__\w+)", both))
         C += [self.pool[x] for x in sorted(used) if x in self.pool]
@@ -967,6 +1017,8 @@ class Model:
         for n in P["always"]:
             alw[n // 64] |= 1 << (n % 64)
         maxn = P["nslot"]
+        rep = {n: fslots[fn][0] for fn in order for n in fslots[fn]}        # first slot of a function
+        length = {fslots[fn][0]: round(LOGIC * weight(self.F[fn]["body"])) for fn in order}
         fnrow = {}
         for fn, s0, s1, x0, x1, m0, m1, c0, c1 in P["FN"]:
             for n in fslots[fn]:
@@ -988,24 +1040,26 @@ class Model:
               f"static_assert(offsetof(Root, __VgPad) + 32 <= offsetof(Root, __VgShadow), \"nbagate: layout\");",
               "struct NgDep { uint64_t m; uint32_t w; };",
               "struct NgMask { uint64_t m; uint32_t d0, d1; };",
-              "struct NgSeg { uint32_t off, n4, d0, d1; };",
+              "struct NgSeg { uint32_t off, n4, d0, d1, b; };",
               "struct NgFn { void (*fn)(Root*); uint32_t s0, s1, x0, x1, m0, m1, c0, c1; };",
               "struct NgMw { uint32_t k, d0, d1; };",
               "struct NgRange { uint32_t a, b; };",
               arr("NgDep", "NG_DL", [f"{{{m:#x}ull, {w}}}" for w, m in P["DL"]], "{0, 0}"),
               arr("uint32_t", "NG_WI", [str(x) for x in P["WI"]], "0"),
               arr("NgMask", "NG_MK", [f"{{{m:#x}ull, {d0}, {d1}}}" for m, d0, d1 in P["MK"]], "{0, 0, 0}"),
-              arr("NgSeg", "NG_SG", [f"{{{o}, {n4}, {d0}, {d1}}}" for o, n4, d0, d1 in P["SG"]], "{0, 0, 0, 0}"),
+              arr("NgSeg", "NG_SG", [f"{{{o}, {n4}, {d0}, {d1}, {b}}}" for o, n4, d0, d1, b in P["SG"]], "{0, 0, 0, 0, 0}"),
               arr("NgFn", "NG_FN", [fnrow.get(n, "{nullptr, 0, 0, 0, 0, 0, 0, 0, 0}") for n in range(maxn)], ""),
               arr("NgMw", "NG_MW", [f"{{{k}, {d0}, {d1}}}" for k, d0, d1 in P["MW"]], "{0, 0, 0}"),
               arr("NgRange", "NG_GD", [f"{{{a}, {b}}}" for a, b in (P["GD"].get(n, (0, 0)) for n in range(maxn))], ""),
               arr("NgDep", "NG_GW", [f"{{{m:#x}ull, {w}}}" for w, m in P["GW"]], "{0, 0}"),
               arr("uint64_t", "NG_VALID", [f"{x:#x}ull" for x in valid], "0"),
               arr("uint64_t", "NG_ALWAYS", [f"{x:#x}ull" for x in alw], "0"),
+              arr("uint32_t", "NG_REP", [str(rep.get(n, n)) for n in range(maxn)], "0"),
+              arr("uint32_t", "NG_LEN", [str(length.get(n, 0)) for n in range(maxn)], "0"),
               f"constexpr uint32_t NG_NW = {P['NW']}, NG_NMW = {nmw}, NG_IN4 = {P['inb'] // 32}, "
-              f"NG_MAXB = {max(1, P['maxb'])};",
+              f"NG_MAXB = {max(1, P['maxb'])}, NG_NSG = {len(P['SG'])}, NG_NWD = {P['area'] // 8 + 8}, NG_NSLOT = {maxn}, NG_TW = {P['tg0'] // 64};",
               RUNTIME.replace("tv.word(NG_GW[k].w)", "tv[NG_GW[k].w]") if self.new else RUNTIME,
-              tgen, "}  // namespace", ent]
+              tgen, "}  // namespace", ent, self._dump(P)]
         return "\n".join(C) + "\n"
 
     def _tgroups(self, P):
@@ -1041,8 +1095,8 @@ class Model:
         for fn in ("eval_phase__ico", "eval_phase__act", "eval_phase__nba"):
             if fn in self.F:
                 out.append(copy(fn, self.F[fn]["body"]))
-        b, lo = self.body("eval")
-        out.append(copy("eval", b[:lo] + "    ng_inputs(vlSelf);\n" + b[lo:]))
+        out.append(f"void {R}___eval_start__ng({R}* vlSelf) {{ ng_inputs(vlSelf); }}\n")
+        out.append(copy("eval", self.F["eval"]["body"]))
         pre = "    auto& vlSelfRef = *vlSelf;\n    (void)vlSelfRef;\n"
         call = re.compile(re.escape(R) + r"___(\w+)\(vlSelf\);")
 
@@ -1051,7 +1105,7 @@ class Model:
 
             def one(m):
                 n = next(it)
-                return f"if (ng_dirty(vlSelf, {n})) ng_run(vlSelf, {n});"
+                return f"if (ng_fast(vlSelf, {n})) {m.group(0)} else if (ng_dirty(vlSelf, {n})) ng_run(vlSelf, {n});"
             return call.sub(one, text)
         if self.ico:
             ico = textual(L["eval_ico"][2], P["slots"]["eval_ico"])
@@ -1079,6 +1133,49 @@ class Model:
         return "\n".join(out)
 
 
+    def _dump(self, P):
+        """A function that lists the number of sampled evals (recent samples count more, unless __VgStat was set from
+        the start: then the samples are dense and count alike), whether Verilator's own code runs between them, and
+        then every gated function:
+        name; in the samples: its runs, the evals it was triggered in, changed blocks, TSC cycles; hot; static
+        estimate of its time; blocks compared, of how many."""
+        R = self.R
+        return f"""void {R}___ng_dump({R}* r, FILE* f) {{
+    static const char* const name[] = {{{", ".join(f'"{fn}"' for fn in P["order"])}}};
+    static const uint32_t slot[] = {{{", ".join(str(P["fslots"][fn][0]) for fn in P["order"])}}};
+    fprintf(f, "evals %.1f %d\\n", r->__VgSmp, r->__VgPlain);
+    for (int i = 0; i < {len(P["order"])}; i++) {{
+        const uint32_t s = slot[i];
+        double c[4] = {{}};
+        uint32_t nb = 0, all = 0;
+        for (uint32_t k = 0; k < NG_NSLOT; k++)
+            if (NG_REP[k] == s) for (int j = 0; j < 4; j++) c[j] += r->__VgSum[4 * k + j];
+        for (uint32_t k = NG_FN[s].s0; k < NG_FN[s].s1; k++) all += NG_SG[k].n4, nb += __builtin_popcountll(ng_need(r, NG_SG[k]));
+        fprintf(f, "%s %.2f %.2f %.2f %.0f %d %u %u %u\\n", name[i], c[0], c[1], c[2], c[3], int(r->__VgHot[s >> 6] >> (s & 63) & 1), NG_LEN[s], nb, all);
+    }}
+}}
+"""
+
+    def owners(self, fn, wl):
+        """Weight of a function by the instance whose variables it writes: {path below the top module: weight}."""
+        b, top = self.F[fn]["body"], self.V[1:] + "__DOT__"
+        out, carry, last = collections.Counter(), 0, ""
+        for x, y, W, cond, guarded in wl:
+            w = weight(b[x:y])
+            ps = sorted(z[z.find(top) + len(top):].split("__DOT__")[:-1] for z in W if top in z)
+            if cond or not ps:                           # conditions and temporaries go with what follows them
+                carry += w
+                continue
+            n = 0
+            while n < min(len(ps[0]), len(ps[-1])) and ps[0][n] == ps[-1][n]:
+                n += 1
+            last = ".".join(ps[0][:n])
+            out[last] += w + carry
+            carry = 0
+        if carry:
+            out[last] += carry
+        return dict(out)
+
     def _entry_new(self, P):
         """Verilator 5.050+: gated region bodies, entered from the originals when __VgOn."""
         R, L = self.R, P["L"]
@@ -1090,7 +1187,7 @@ class Model:
 
             def one(m):
                 n = next(it)
-                return f"if (ng_dirty(vlSelf, {n})) ng_run(vlSelf, {n});"
+                return f"if (ng_fast(vlSelf, {n})) {m.group(0)} else if (ng_dirty(vlSelf, {n})) ng_run(vlSelf, {n});"
             return call.sub(one, text)
         out = [f"void {R}___eval_sample__ng({R}* vlSelf) {{ ng_inputs(vlSelf); }}\n"]
         for r, tv in (("eval_ico", "__VicoTriggered"), ("eval_act", "__VactTriggered"), ("eval_nba", "__VnbaTriggered")):
@@ -1109,21 +1206,26 @@ class Model:
         """Verilator 5.050+: (function, statement inserted at its start) entering the gated path."""
         R = self.R
         h = [("eval_sample", f"    if (vlSelfRef.__VgOn) {R}___eval_sample__ng(vlSelf);\n"
-                             "    else vlSelfRef.__VgReady = 0;\n")]
+                             "    else vlSelfRef.__VgReady = vlSelfRef.__VgGo = 0;\n")]
         for r in REGIONS:
             rf = self.regfn[r]
             if rf in self.F:
-                h.append((rf, f"    if (vlSelfRef.__VgOn) {{\n        {R}___{rf}__ng(vlSelf);\n        return;\n    }}\n"))
+                h.append((rf, f"    if (vlSelfRef.__VgGo) {{\n        {R}___{rf}__ng(vlSelf);\n        return;\n    }}\n"))
         return h
 
 
 RUNTIME = r'''
+constexpr uint32_t NG_SETTLE = 4, NG_SAMPLE = 64, NG_PERIOD = 8192, NG_LONGEST = 65536;   // evals
+constexpr uint32_t NG_DENSE = 512;           // the period with __VgStat set (statistics of a whole run, see ng_dump)
+constexpr bool NG_PLAIN = true;              // may go back to Verilator's own code (not in trace builds)
+constexpr float NG_OVH = 100, NG_BLK = 16, NG_CHG = 45;   // TSC cycles: a gated run; a block saved and compared; one that changed
+constexpr float NG_EVAL = 30, NG_INP = 4, NG_CALL = 20;  // the gate's own work: per eval; per block of input ports; per function triggered
 inline void ng_mark(Root* r, uint32_t a, uint32_t b) {
   uint64_t* const d = r->__VgDirty;
   for (uint32_t k = a; k < b; k++) d[NG_DL[k].w] |= NG_DL[k].m;
 }
 // n4 blocks of the tracked area at byte offset off, old (a) and current (b): marks the readers
-// of the words that differ
+// of the words that differ (those that may be skipped: __VgWm)
 inline bool ng_diff(Root* r, uint32_t off, const ng_v4* a, const ng_v4* b, uint32_t n4) {
   bool ch = false;
   for (uint32_t i = 0; i < n4; i++) {
@@ -1132,78 +1234,233 @@ inline bool ng_diff(Root* r, uint32_t off, const ng_v4* a, const ng_v4* b, uint3
       ch = true;
       const uint32_t w = off / 8 + 4 * i;
       for (uint32_t j = 0; j < 4; j++)
-        if (const uint64_t y = x[j])
+        if (const uint64_t y = x[j] & r->__VgWm[w + j])
           for (uint32_t k = NG_WI[w + j], e = NG_WI[w + j + 1]; k < e; k++)
             if (y & NG_MK[k].m) ng_mark(r, NG_MK[k].d0, NG_MK[k].d1);
     }
   }
   return ch;
 }
-// run function f: save what it writes, call it, mark the dependents of what changed
+inline uint64_t ng_need(const Root* r, const NgSeg& S) {      // the blocks of a segment to compare
+  return r->__VgNeed[S.b >> 6] >> (S.b & 63) & (~0ULL >> (64 - S.n4));
+}
+// run function f: save what it writes (as far as somebody may be skipped because it did not change:
+// the segments __VgSl), call it, mark the dependents of what changed
 void ng_run(Root* r, uint32_t f) {
   const NgFn& F = NG_FN[f];
   const char* const A = (const char*)r + NG_BASE;
+  const uint32_t* const sl = r->__VgSl + F.s0;
+  const uint32_t sn = r->__VgSn[f];
   ng_v4 old[NG_MAXB];
   ng_v4* o = old;
-  for (uint32_t s = F.s0; s < F.s1; s++) {
-    const NgSeg& S = NG_SG[s];
+  for (uint32_t s = 0; s < sn; s++) {
+    const NgSeg& S = NG_SG[sl[s]];
     const ng_v4* const p = (const ng_v4*)(A + S.off);
-    for (uint32_t i = 0; i < S.n4; i++) o[i] = p[i];
-    o += S.n4;
+    for (uint64_t m = ng_need(r, S); m; m &= m - 1) *o++ = p[__builtin_ctzll(m)];
   }
   for (uint32_t k = F.c0; k < F.c1; k++) r->__VgDirty[NG_DL[k].w] &= ~NG_DL[k].m;   // all its slots
+  const bool smp = __builtin_expect(r->__VgPhase == 1, 0);
+  const uint64_t t0 = smp ? __rdtsc() : 0;
   F.fn(r);
-  bool ch = false;
+  if (smp) r->__VgCnt[4 * f + 3] += (uint32_t)(__rdtsc() - t0);
+  uint32_t ch = 0;                           // changed blocks
   o = old;
-  for (uint32_t s = F.s0; s < F.s1; s++) {
-    const NgSeg& S = NG_SG[s];
-    if (ng_diff(r, S.off, o, (const ng_v4*)(A + S.off), S.n4)) {
-      ch = true;
+  for (uint32_t s = 0; s < sn; s++) {
+    const NgSeg& S = NG_SG[sl[s]];
+    const ng_v4* const p = (const ng_v4*)(A + S.off);
+    uint32_t c = 0;
+    for (uint64_t m = ng_need(r, S); m; m &= m - 1) {
+      const uint32_t i = __builtin_ctzll(m);
+      c += ng_diff(r, S.off + 32 * i, o++, p + i, 1);
+    }
+    if (c) {
+      ch += c;
       ng_mark(r, S.d0, S.d1);
     }
-    o += S.n4;
+  }
+  if (smp) {
+    r->__VgCnt[4 * f]++;
+    r->__VgCnt[4 * f + 2] += ch;
   }
   for (uint32_t j = F.m0; j < F.m1; j++) {
     const uint32_t k = NG_MW[j].k;
     if (r->__VgMem[k >> 6] >> (k & 63) & 1) {
       r->__VgMem[k >> 6] &= ~(1ULL << (k & 63));
       ng_mark(r, NG_MW[j].d0, NG_MW[j].d1);
-      ch = true;
+      ch++;
     }
   }
   if (F.x1 > F.x0) {
     ng_mark(r, F.x0, F.x1);
-    ch = true;
+    ch++;
   }
   r->__VgRuns++;
   r->__VgIdle += !ch;
 }
+inline bool ng_fast(const Root* r, uint32_t f) { return r->__VgFast[f >> 6] >> (f & 63) & 1; }
 inline bool ng_dirty(Root* r, uint32_t f) {
-  return ((r->__VgDirty[f >> 6] | NG_ALWAYS[f >> 6]) >> (f & 63)) & 1;
+  if (__builtin_expect(r->__VgPhase == 1, 0)) r->__VgCnt[4 * f + 1]++;
+  return ((r->__VgDirty[f >> 6] | r->__VgHot[f >> 6]) >> (f & 63)) & 1;
 }
-// the functions of words [w0, w1), in order: those dirty whose triggers fired
+template <class TV>
+inline bool ng_on(const TV& tv, uint32_t f) {                 // has one of the triggers of slot f fired?
+  uint64_t en = 0;
+  for (uint32_t k = NG_GD[f].a; k < NG_GD[f].b; k++) en |= tv.word(NG_GW[k].w) & NG_GW[k].m;
+  return en != 0;
+}
+// the functions of words [w0, w1), in order: those dirty or hot whose triggers fired
 template <class TV>
 void ng_scan(Root* r, const TV& tv, uint32_t w0, uint32_t w1) {
+  if (__builtin_expect(r->__VgPhase == 1, 0))
+    for (uint32_t w = w0; w < w1; w++)
+      for (uint64_t m = NG_VALID[w]; m; m &= m - 1) {
+        const uint32_t f = 64 * w + __builtin_ctzll(m);
+        r->__VgCnt[4 * f + 1] += ng_on(tv, f);
+      }
   for (uint32_t w = w0; w < w1; w++) {
-    uint64_t m = r->__VgDirty[w] | NG_ALWAYS[w];
+    uint64_t m = r->__VgDirty[w] | r->__VgHot[w];
     while (m) {
       const uint32_t b = __builtin_ctzll(m), f = 64 * w + b;
-      uint64_t en = 0;
-      for (uint32_t k = NG_GD[f].a; k < NG_GD[f].b; k++) en |= tv.word(NG_GW[k].w) & NG_GW[k].m;
-      if (en) ng_run(r, f);
-      m = (r->__VgDirty[w] | NG_ALWAYS[w]) & (~1ULL << b);
+      if (ng_on(tv, f)) {
+        if (ng_fast(r, f)) NG_FN[f].fn(r);
+        else ng_run(r, f);
+      }
+      m = (r->__VgDirty[w] | r->__VgHot[w]) & (~1ULL << b);
     }
   }
 }
-// start of a gated eval: on the first, everything is dirty; then mark the readers of changed ports
+// Hot functions: those that would run in nearly every eval run in every eval. Nobody has to tell
+// them that an input changed, so what only hot functions read is neither saved nor compared.
+inline bool ng_cold(const Root* r, uint32_t a, uint32_t b) {  // is one of these nodes not hot?
+  for (uint32_t k = a; k < b; k++)
+    if (NG_DL[k].m & ~r->__VgHot[NG_DL[k].w]) return true;
+  return false;
+}
+void ng_masks(Root* r) {                     // what has to be compared, given the hot functions
+  for (uint32_t w = 0; w < NG_NWD; w++) {
+    uint64_t m = 0;
+    for (uint32_t k = NG_WI[w]; k < NG_WI[w + 1]; k++)
+      if (ng_cold(r, NG_MK[k].d0, NG_MK[k].d1)) m |= NG_MK[k].m;
+    r->__VgWm[w] = m;
+  }
+  for (uint32_t s = 0; s < NG_NSG; s++) {
+    const NgSeg& S = NG_SG[s];
+    const bool co = ng_cold(r, S.d0, S.d1);  // (another writer that may be skipped)
+    for (uint32_t i = 0; i < S.n4; i++) {
+      const uint64_t* const w = r->__VgWm + S.off / 8 + 4 * i;
+      const uint32_t b = S.b + i;
+      const uint64_t one = 1ULL << (b & 63);
+      if (co || (w[0] | w[1] | w[2] | w[3])) r->__VgNeed[b >> 6] |= one;
+      else r->__VgNeed[b >> 6] &= ~one;
+    }
+  }
+  for (uint32_t f = 0; f < NG_NSLOT; f++) {
+    const NgFn& F = NG_FN[f];
+    uint32_t n = 0;                          // its segments with something to compare
+    for (uint32_t s = F.s0; s < F.s1; s++)
+      if (ng_need(r, NG_SG[s])) r->__VgSl[F.s0 + n++] = s;
+    r->__VgSn[f] = n;
+    // a hot function nobody that may be skipped has to hear about: a plain call
+    bool plain = F.fn && !n && (r->__VgHot[f >> 6] >> (f & 63) & 1) && !ng_cold(r, F.x0, F.x1);
+    for (uint32_t j = F.m0; plain && j < F.m1; j++) plain = !ng_cold(r, NG_MW[j].d0, NG_MW[j].d1);
+    if (plain) r->__VgFast[f >> 6] |= 1ULL << (f & 63);
+    else r->__VgFast[f >> 6] &= ~(1ULL << (f & 63));
+  }
+}
+// Estimated time of the sampled evals with the current hot functions. c: per function its runs, the
+// evals it was triggered in, the changed blocks of all runs, and the time of one run.
+float ng_cost(const Root* r, const float* c) {
+  float t = 0;
+  for (uint32_t f = 0; f < NG_NSLOT; f++, c += 4) {
+    if (!(c[1] > 0)) continue;
+    uint32_t nb = 0, all = 0;
+    for (uint32_t s = NG_FN[f].s0; s < NG_FN[f].s1; s++) all += NG_SG[s].n4, nb += __builtin_popcountll(ng_need(r, NG_SG[s]));
+    t += (r->__VgHot[f >> 6] >> (f & 63) & 1 ? c[1] : c[0]) *
+         (c[3] + (ng_fast(r, f) ? 0.f : NG_OVH + NG_BLK * nb)) + NG_CHG * c[2] * nb / std::max(1u, all);
+  }
+  return t;
+}
+// Choose the hot functions from the counts of the samples: those that ran in at least a share x of
+// the evals they were triggered in, for the x with the least time (a hot function also spares its
+// producers the compare). Functions that were never triggered are hot: that costs nothing.
+// Returns whether Verilator's own code, which runs everything without any bookkeeping, is faster still.
+bool ng_decide(Root* r) {
+  float c[4 * NG_NSLOT] = {};
+  const float keep = r->__VgStat ? 1.f : 0.5f;
+  r->__VgSmp = keep * r->__VgSmp + NG_SAMPLE;
+  for (uint32_t f = 0; f < 4 * NG_NSLOT; f++) r->__VgSum[f] = keep * r->__VgSum[f] + r->__VgCnt[f];
+  for (uint32_t f = 0; f < NG_NSLOT; f++)
+    for (int i = 0; i < 4; i++) c[4 * NG_REP[f] + i] += r->__VgSum[4 * f + i];
+  for (uint32_t f = 0; f < NG_NSLOT; f++)
+    c[4 * f + 3] = c[4 * f] > 0 ? std::max(5.f, c[4 * f + 3] / c[4 * f] - 25) : NG_LEN[f];     // (25: reading the clock)
+  auto hot = [&](float x) {
+    for (uint32_t w = 0; w < NG_NW; w++) r->__VgHot[w] = NG_ALWAYS[w];
+    for (uint32_t f = 0; x <= 1 && f < NG_NSLOT; f++)
+      if (NG_REP[f] == f && NG_FN[f].fn && c[4 * f] >= x * c[4 * f + 1])
+        for (uint32_t k = NG_FN[f].c0; k < NG_FN[f].c1; k++) r->__VgHot[NG_DL[k].w] |= NG_DL[k].m;
+    ng_masks(r);
+  };
+  float best = 0, bx = 2;
+  for (const float x : {2.f, 0.97f, 0.88f, 0.7f, 0.45f, 0.2f, 0.f}) {
+    hot(x);
+    const float t = ng_cost(r, c);
+    if (x == 2.f || t < best) best = t, bx = x;
+  }
+  hot(bx);
+  float own = (NG_EVAL + NG_INP * NG_IN4) * r->__VgSmp, all = 0;
+  for (uint32_t f = 0; f < NG_NSLOT; f++) own += NG_CALL * c[4 * f + 1], all += c[4 * f + 1] * c[4 * f + 3];
+  return all < best + own;
+}
+void ng_phase(Root* r) {
+  if (r->__VgPhase == 2) {                   // measure again, with every function gated
+    for (uint32_t w = 0; w < NG_NW; w++) {
+      r->__VgDirty[w] |= r->__VgHot[w];
+      r->__VgHot[w] = NG_ALWAYS[w];
+    }
+    ng_masks(r);
+    r->__VgPhase = 0;
+    r->__VgWin = NG_SETTLE;
+  } else if (r->__VgPhase == 0) {
+    std::memset(r->__VgCnt, 0, sizeof r->__VgCnt);
+    r->__VgPhase = 1;
+    r->__VgWin = NG_SAMPLE;
+  } else {
+    const bool plain = r->__VgPlain = ng_decide(r) && NG_PLAIN;
+    uint64_t h = 1469598103934665603ULL + plain;   // the same choice as last time: look again later
+    for (uint32_t w = 0; w < NG_NW && !plain; w++) h = (h ^ r->__VgHot[w]) * 1099511628211ULL;
+    r->__VgPer = r->__VgStat ? NG_DENSE : h == r->__VgHash && r->__VgPer ? std::min(2 * r->__VgPer, NG_LONGEST) : NG_PERIOD;
+    r->__VgHash = h;
+    r->__VgPhase = plain ? 4 : 2;
+    r->__VgWin = r->__VgPer;
+  }
+}
+// start of an eval: is it gated (__VgGo)? On the first one everything is dirty; then mark the readers of changed ports
 void ng_inputs(Root* r) {
   const char* const A = (const char*)r + NG_BASE;
+  if (r->__VgPhase == 4 && r->__VgReady) {   // Verilator's own code, until it is time to measure again
+    if (--r->__VgWin) return;
+    r->__VgReady = 0;
+  }
+  r->__VgGo = 1;
   if (!r->__VgReady) {
-    for (uint32_t w = 0; w < NG_NW; w++) r->__VgDirty[w] = NG_VALID[w];
+    for (uint32_t w = 0; w < NG_NW; w++) {
+      r->__VgDirty[w] = NG_VALID[w];
+      r->__VgHot[w] = r->__VgOn == 2 && w < NG_TW ? NG_VALID[w] : NG_ALWAYS[w];
+    }
     for (uint32_t w = 0; w < NG_NMW; w++) r->__VgMem[w] = 0;
+    ng_masks(r);
+    r->__VgPhase = r->__VgOn == 1 ? 0 : 3;
+    r->__VgWin = NG_SETTLE;
     std::memcpy(r->__VgShadow, A, 32 * NG_IN4);
     r->__VgReady = 1;
     return;
+  }
+  if (r->__VgPhase != 3 && --r->__VgWin == 0) {
+    ng_phase(r);
+    if (r->__VgPhase == 4) {
+      r->__VgGo = 0;
+      return;
+    }
   }
   if (NG_IN4 && ng_diff(r, 0, (const ng_v4*)r->__VgShadow, (const ng_v4*)A, NG_IN4))
     std::memcpy(r->__VgShadow, A, 32 * NG_IN4);
@@ -1234,7 +1491,7 @@ def transform(md, dry=False):
         mt = {x: i for i, x in enumerate(P["mems"])}
         for fn in P["order"]:                            # memory writes set their flag
             F = m.F[fn]
-            for x, y, W, cond in P["A"][fn][3]:
+            for x, y, W, cond, guarded in P["A"][fn][3]:
                 ks = sorted(mt[z] for z in W if z in mt)
                 if not ks:
                     continue
@@ -1255,8 +1512,9 @@ def transform(md, dry=False):
             b, lo = m.body("eval")
             ev = m.F["eval"]
             edits[ev["file"]].append((ev["bstart"] + lo, ev["bstart"] + lo,
-                                      f"    if (vlSelfRef.__VgOn) {{\n        {R}___eval__ng(vlSelf);\n        return;\n"
-                                      "    }\n    vlSelfRef.__VgReady = 0;\n", ""))
+                                      f"    if (vlSelfRef.__VgOn) {R}___eval_start__ng(vlSelf);\n"
+                                      "    else vlSelfRef.__VgReady = vlSelfRef.__VgGo = 0;\n"
+                                      f"    if (vlSelfRef.__VgGo) {{\n        {R}___eval__ng(vlSelf);\n        return;\n    }}\n", ""))
         for fn, stmt in hooks:
             F = m.F[fn]
             if stmt is not None:
@@ -1266,7 +1524,7 @@ def transform(md, dry=False):
                 at = F["bstart"] + i + len(pro)
                 edits[F["file"]].append((at, at, stmt, ""))
             heads.setdefault(F["file"], []).append((f"{F['ret']} {R}___{fn}({R}* vlSelf) {{\n",
-                                                    f"void {R}___{fn}__ng({R}* vlSelf);\n\n"))
+                                                    "".join(f"void {R}___{x}__ng({R}* vlSelf);\n" for x in ([fn] if m.new else [fn, "eval_start"])) + "\n"))
         new = {}
         for path, es in edits.items():
             txt = m.read(path)
@@ -1292,6 +1550,9 @@ def transform(md, dry=False):
         open(path, "w").write(txt)
     open(m.hdr, "w").write(hb)
     open(os.path.join(md, f"{R}__nbagate.cpp"), "w").write(cpp)
+    # for tools/autosplit.py: the instances each function works for; the words of the dirty bitmap of the ico region
+    json.dump({"ico": P["rng"]["eval_ico"], "own": {fn: m.owners(fn, P["A"][fn][3]) for fn in P["order"]}},
+              open(os.path.join(md, f"{V}__gate.json"), "w"))
     open(mk, "w").write(mkt.replace("VM_CLASSES_FAST += \\\n", f"VM_CLASSES_FAST += \\\n\t{R}__nbagate \\\n", 1))
     for g in glob.glob(os.path.join(md, "*.gch")):       # precompiled headers hold the old class
         os.remove(g)                                     # (make only rebuilds them from __pch.h)

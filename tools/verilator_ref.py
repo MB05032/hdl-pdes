@@ -71,14 +71,34 @@ for _d in ("clksoc", "clksoc_c4", "clksoc_c8"):
 # OpenTitan Earl Grey (tools/gen_ot.py): one input clock; clkmgr and AST derive the rest
 OT = os.path.join(ROOT, "build", "ot")
 META["ot_eg"] = {"clocks": ["clk_i"], "reset": ("rst_ni", 0)}
+# Any other design: designs/defs/NAME.json, NAME being its top module:
+#   {"sources": [files, relative to the repository; the first one holds the top module],
+#    "clocks": [clock inputs], "reset": [reset input, active value], "defines": [...]}
+# The other inputs of the top module get the benchmark's random stimulus.
+DEFS = os.path.join(ROOT, "designs", "defs")
+_DEF = {}
+
+
+def definition(design):
+    """The design's description file, or None."""
+    if design not in _DEF:
+        f = os.path.join(DEFS, design + ".json")
+        _DEF[design] = d = json.load(open(f)) if os.path.exists(f) else None
+        if d:
+            META[design] = {"clocks": d["clocks"], "reset": tuple(d["reset"]) if d.get("reset") else None}
+    return _DEF[design]
 
 
 def defines(design):
     """Preprocessor defines (Verilator and yosys): Rocket's sim-only code is dropped."""
+    if definition(design):
+        return definition(design).get("defines", [])
     return ["SYNTHESIS"] if design in ROCKET_CFG else []
 
 
 def sources(design):
+    if definition(design):
+        return [os.path.normpath(os.path.join(ROOT, f)) for f in definition(design)["sources"]]
     if design in ROCKET_CFG:
         c = ROCKET_CFG[design]
         return [f"{RTL}/{design}.v", f"{RTL}/rocket_harness.v", f"{ROCKET}/LitexConfig_{c}.v",
@@ -106,6 +126,7 @@ def _header_ports(design):
     import re
     src = open(sources(design)[0]).read()
     hdr = re.search(r"module\s+" + design + r"\s*\((.*?)\);", src, re.S).group(1)
+    definition(design)
     ins, outs = [], []
     for d, msb, lsb, nm in re.findall(r"(input|output)\s+(?:wire\s+|reg\s+)?(?:\[(\d+):(\d+)\]\s*)?(\w+)", hdr):
         w = int(msb) - int(lsb) + 1 if msb else 1
