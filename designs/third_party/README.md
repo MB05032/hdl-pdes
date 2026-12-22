@@ -10,3 +10,4 @@
 These files are unmodified copies.
 
 | `opentitan/` (not tracked; `tools/gen_ot.py` clones it, sets up a venv with fusesoc and downloads sv2v) | OpenTitan Earl Grey RTL from https://github.com/lowRISC/opentitan at tag `Earlgrey-PROD-M6`; the benchmark top, boot images and plain-Verilog conversion are generated under `build/ot/` | Apache-2.0 |
+| `rtlmeter/` (not tracked; `tools/gen_rtlmeter.py` clones it) | XuanTie C910 and C906 RTL from RTLMeter, https://github.com/verilator/rtlmeter (pinned commit), which takes them from https://github.com/XUANTIE-RV/openc910 and https://github.com/XUANTIE-RV/openc906; the top modules and the plain Verilog are generated under `build/rtlmeter/` | Apache-2.0 (all) |
