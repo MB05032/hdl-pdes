@@ -644,12 +644,13 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL simulati
 | `c910` | XuanTie C910 from RTLMeter (fetched) + `tools/gen_rtlmeter.py` | two out-of-order RV64GC cores, L2, PLIC, AXI, memory; one core runs CoreMark. Held out: no option or heuristic was chosen for it |
 | `c906` | XuanTie C906, likewise | one in-order RV64GCV core with caches, PLIC, AXI, memory, running CoreMark. Held out as well |
 | `piton4` | OpenPiton with Ariane (CVA6) cores, likewise | mesh of 2×2 tiles: an RV64GC core, private caches, a slice of the shared L2 and three routers in each; memory and I/O in a second clock domain behind asynchronous FIFOs; all four cores run Dhrystone. Held out as well |
+| `eh1`, `eh1_asic` | VeeR EH1, likewise | dual-issue in-order RV32IMC core with instruction cache, closely coupled memories, interrupt controller and AXI ports, running CoreMark; registers with enables, or with a clock gate per register group. First run after the partitioner was finished |
 | `mac4`, `fir16`, `crc_bank` | `designs/rtl` | arithmetic lanes, FIR tap chain, 32 independent CRC engines |
 | `s9234` … `s38584` | ISCAS'89 | classic parallel logic-simulation benchmarks (interpreted kernels only) |
 
 Third-party sources and licenses are listed in
 [designs/third_party/README.md](designs/third_party/README.md). OpenTitan, Rocket, the C910, the
-C906 and OpenPiton are fetched by script and are not stored in this repository.
+C906, OpenPiton and VeeR EH1 are fetched by script and are not stored in this repository.
 
 ## Repository layout
 
