@@ -4000,9 +4000,9 @@ def bench(sp, threads, target, reps, ratios, mono=True):
     for th in threads:
         if th <= sp.k:
             row("gsplit", th, [run(exe, cycles, threads=th, ratios=ra) for _ in range(reps)])
-    base = rows[0]["cycles_per_sec"]
+    base = rows[0]["cycles_per_sec"] if mono else None
     for r in rows:
-        r["speedup_vs_verilator1"] = r["cycles_per_sec"] / base
+        r["speedup_vs_verilator1"] = r["cycles_per_sec"] / base if mono else None
     return rows
 
 
@@ -4087,7 +4087,8 @@ def main():
         return
     for r in bench(sp, th, a.target_sec, a.reps, a.clock_ratio, not a.no_mono):
         print(f"{r['design']} [{r['partition']}] {r['kind']:9s} threads={r['threads']}: "
-              f"{r['cycles_per_sec']:>12,.0f} cycles/s ({r['speedup_vs_verilator1']:.2f}x)"
+              f"{r['cycles_per_sec']:>12,.0f} cycles/s"
+              + (f" ({r['speedup_vs_verilator1']:.2f}x)" if r["speedup_vs_verilator1"] else "")
               + (f"  msgs/cycle {r['messages'] / r['cycles']:.2f}" if r["kind"] == "gsplit" else ""))
         if a.out:
             with open(a.out, "a") as f:
