@@ -3121,7 +3121,7 @@ class Split:
         for (p, v), pn in self.early.items():    # (the same member of the model)
             self.pname[(p, v)], self.width[(p, v)] = self.pname[(p, pn)], self.width[(p, pn)]
         rj = os.path.join(self.dir, "parts.il")
-        rtlil.dump(post, rj)
+        rtlil.dump(post, rj, full=True)
         tmp = {p: os.path.join(self.dir, f"{mn}.v") for p, mn in self.mods.items()}
         ys = os.path.join(self.dir, "write.ys")
         L = [f"read_rtlil {rj}"]
