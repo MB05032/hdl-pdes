@@ -1,0 +1,248 @@
+# What optimism is worth
+
+Assessment of 2026-12-22, by measurement. *Prediction* here means optimistic synchronization: a partition
+guesses a boundary message that has not arrived, runs ahead, and rolls back if the guess was wrong.
+*Waiting* is the conservative runtime of `tools/gsplit.py`.
+
+## Verdict
+
+**Inside one machine: nothing.** The waiting runtime is 10–39% faster on Earl Grey with four cores. In
+replays of six other designs even perfect prediction gains at most 9% with two to four cores.
+
+**Between two machines: up to 1.5×, but only where the link is slow for the design.** One ratio decides:
+the time that one machine needs per simulated cycle, divided by the one-way delay of the link. The table
+shows how much faster prediction is than the *best alternative*, which is either two machines that wait
+or one machine alone.
+
+| ratio | Earl Grey `base` | Earl Grey `crypto` | Rocket |
+|---|---|---|---|
+| below 1 | 1.28× | 0.65× | 0.85× |
+| 1 to 10 | 1.42–1.50× | 1.18–1.33× | 0.88–1.05× |
+| 10 to 30 | 1.14–1.39× | 0.94–1.06× | 0.89–1.04× |
+| above 30 | 1.03–1.29× | 0.91–0.98× | 0.85× |
+
+- Below 10, the second machine brings little or nothing without prediction.
+- Above 30, most of the delay hides behind the computing. Prediction gains 3–29% on `base`. On `crypto`,
+  where it guesses wrong more often, it loses 2–9%.
+- Designs big enough to need a second machine take hundreds of µs per cycle, for example about 350 µs for
+  a XiangShan-size core on 8 threads (estimated from [GSIM](https://arxiv.org/html/2508.02236v1)). Over
+  plain TCP they sit between 1 and 30, on a 6 µs link above 30.
+
+**A faster link is the better first step.** Speed relative to one machine with two cores, for a design of
+1 / 4 / 16 times Earl Grey's size on two such machines:
+
+|  | `base` | `crypto` |
+|---|---|---|
+| TCP, waiting | 0.20 / 0.60 / 1.00 | 0.24 / 0.73 / 1.23 |
+| TCP, prediction | 1.28 / 1.42 / 1.39 | 0.65 / 1.24 / 1.31 |
+| 11 µs link, waiting | 0.76 / 1.31 / 1.40 | 0.88 / 1.54 / 1.65 |
+| 11 µs link, prediction | 1.43 / 1.64 / 1.67 | 1.33 / 1.56 / 1.55 |
+| 6 µs link, waiting | 1.00 / 1.40 / 1.44 | 1.15 / 1.64 / 1.66 |
+| 6 µs link, prediction | 1.50 / 1.80 / 1.68 | 1.36 / 1.61 / 1.58 |
+
+For the larger designs the 6 µs link alone brings 1.40–1.66×, prediction over TCP alone 1.24–1.42×. The
+link helps every workload and needs no rollback.
+
+**So:** do not build prediction into the tool now. If a second machine is wanted, get the delay down and
+use the waiting runtime. It breaks even at a one-way delay of about a tenth of the design's time per
+cycle, and has most of its gain (1.4–1.6×) at a thirtieth. For 350 µs per cycle that is about 12 µs,
+which a lean driver on a gigabit card reaches. Prediction is the second step, for links where that is
+impossible. The prototype stays in `experiments/time_warp/`.
+
+## How it was measured
+
+- One 4-core computer (i5-3450) plays two machines with two cores each. TCP is real, over loopback, with
+  a `netem` delay. Faster links are emulated in shared memory: a message becomes visible after the delay
+  and occupies a 1 Gbit/s wire.
+- Earl Grey from cycle 150,000 on (after boot), two splits (x4ap and x4cp), change-gated partitions. Each
+  number is the mean of two runs of the faster split. Runs disturbed by other processes were repeated.
+- Prediction is a Time Warp prototype in its best variant: it predicts messages from the other machine
+  and waits for messages from its own.
+- "One machine" is a split on two cores. At the original size it uses the tool's own runtime, which is
+  faster than the prototype's.
+- "4 times the size" means that every evaluation, checkpoint and rollback takes four times as long.
+  Messages stay the same.
+- All runs of a split end in the same model state, whichever way they synchronize.
+
+What the delays stand for:
+
+| one-way delay | link |
+|---|---|
+| 2 µs | RDMA cards through a switch ([VMware measured 1.96 µs](https://www.vmware.com/content/dam/digitalmarketing/vmware/en/pdf/techpaper/performance/infiniband-roce-directpathio-vsphere7-perf.pdf)) |
+| 6 µs | a lean driver on ordinary gigabit cards, direct cable ([GAMMA](https://web.archive.org/web/2010/http://www.disi.unige.it/project/gamma/): 6.1 µs) |
+| 11 µs | the same through a switch (GAMMA: 10.8 µs) |
+| 50 µs | TCP on an untuned kernel. The TCP path itself adds about 15 µs, so the ratios count 65 µs |
+
+## Earl Grey on two machines
+
+µs per simulated cycle, and in brackets the speed relative to one machine. *Value* is the time of the
+best alternative over the time with prediction.
+
+At the original size (one machine: `base` 44.9 µs, `crypto` 55.1 µs):
+
+| link | `base`: waiting | prediction | value | `crypto`: waiting | prediction | value |
+|---|---|---|---|---|---|---|
+| none | 32.9 (1.37×) | 28.9 (1.56×) | 1.14× | 36.6 (1.50×) | 38.8 (1.42×) | 0.94× |
+| 2 µs | 34.7 (1.29×) | 30.5 (1.47×) | 1.14× | 37.9 (1.45×) | 40.2 (1.37×) | 0.94× |
+| 6 µs, 1 Gbit/s | 45.0 (1.00×) | 29.9 (1.50×) | 1.50× | 48.0 (1.15×) | 40.5 (1.36×) | 1.18× |
+| 11 µs, 1 Gbit/s | 58.9 (0.76×) | 31.4 (1.43×) | 1.43× | 62.7 (0.88×) | 41.4 (1.33×) | 1.33× |
+| TCP + 50 µs | 224.1 (0.20×) | 35.0 (1.28×) | 1.28× | 230.6 (0.24×) | 85.2 (0.65×) | 0.65× |
+
+At 4 times the size (one machine: `base` 184.1 µs, `crypto` 228.1 µs):
+
+| link | `base`: waiting | prediction | value | `crypto`: waiting | prediction | value |
+|---|---|---|---|---|---|---|
+| none | 112 (1.64×) | 102 (1.80×) | 1.10× | 133 (1.71×) | 141 (1.62×) | 0.95× |
+| 2 µs | 121 (1.52×) | 111 (1.66×) | 1.09× | 134 (1.71×) | 146 (1.56×) | 0.91× |
+| 6 µs, 1 Gbit/s | 132 (1.40×) | 102 (1.80×) | 1.29× | 139 (1.64×) | 142 (1.61×) | 0.98× |
+| 11 µs, 1 Gbit/s | 140 (1.31×) | 112 (1.64×) | 1.25× | 148 (1.54×) | 146 (1.56×) | 1.01× |
+| TCP + 50 µs | 304 (0.60×) | 129 (1.42×) | 1.42× | 311 (0.73×) | 184 (1.24×) | 1.24× |
+
+At 16 times the size (one machine: `base` 716.5 µs, `crypto` 883.4 µs):
+
+| link | `base`: waiting | prediction | value | `crypto`: waiting | prediction | value |
+|---|---|---|---|---|---|---|
+| none | 465 (1.54×) | 431 (1.66×) | 1.08× | 535 (1.65×) | 556 (1.59×) | 0.96× |
+| 2 µs | 445 (1.61×) | 433 (1.65×) | 1.03× | 527 (1.68×) | 562 (1.57×) | 0.94× |
+| 6 µs, 1 Gbit/s | 498 (1.44×) | 425 (1.68×) | 1.17× | 533 (1.66×) | 559 (1.58×) | 0.95× |
+| 11 µs, 1 Gbit/s | 513 (1.40×) | 430 (1.67×) | 1.19× | 536 (1.65×) | 569 (1.55×) | 0.94× |
+| TCP + 50 µs | 719 (1.00×) | 515 (1.39×) | 1.39× | 717 (1.23×) | 674 (1.31×) | 1.06× |
+
+- Prediction hardly depends on the delay as long as it guesses well. On `crypto` over TCP it loses to one
+  machine at the original size, because every wrong guess costs a round trip.
+- Earl Grey itself does not need two machines. One 4-core machine runs it in 26.7 µs (`base`) and 34.6 µs
+  (`crypto`), faster than two 2-core machines with prediction and a 6 µs link.
+
+All five workloads at the original size over TCP, in thousand cycles/s (cycles 150,000–300,000):
+
+| workload | one machine, 2 cores | two machines, prediction, 50 µs | 270 µs | one machine, 4 cores |
+|---|---|---|---|---|
+| `base` | 22.8 | 28.1 (1.23×) | 27.9 (1.22×) | 37.4 |
+| `cpu` | 24.7 | 28.9 (1.17×) | 29.3 (1.19×) | 42.2 |
+| `crypto` | 18.0 | 13.6 (0.76×) | 8.6 (0.48×) | 28.9 |
+| `periph` | 22.9 | 26.1 (1.14×) | 22.4 (0.98×) | 36.4 |
+| `idle` | 59.7 | 57.8 (0.97×) | 60.1 (1.01×) | 87.8 |
+
+## Why one ratio decides
+
+T is the time per cycle on one machine, L the one-way delay.
+
+- Two machines need about 0.65 · T for the computing (Earl Grey: 0.58–0.73).
+- Waiting adds up to 3 · L, because a cycle crosses the link three times. Part of that hides behind the
+  computing. So the second machine starts to pay at T ≈ 10 · L.
+- Prediction removes the L term and changes the computing part by −12% to +6%. (It can gain there because
+  it also hides imbalance between the machines.)
+
+So the value peaks where one machine and waiting are equally fast, at a ratio of about 10, and the peak
+is 1 / 0.65 ≈ 1.5. It cannot be much higher, because switching the second machine off is always possible.
+More machines raise that ceiling, in theory. In the only run with four (one core each, TCP, every message
+predicted) they were slower than one machine with two cores: 17.1k against 22.8k cycles/s.
+
+## Rocket
+
+| size | one machine | link | waiting | prediction | value |
+|---|---|---|---|---|---|
+| 1× | 14.1 | 2 µs | 12.2 (1.16×) | 13.9 (1.01×) | 0.88× |
+| 1× | 14.1 | 6 µs, 1 Gbit/s | 16.2 (0.87×) | 13.4 (1.05×) | 1.05× |
+| 1× | 14.1 | 11 µs, 1 Gbit/s | 28.5 (0.49×) | 13.9 (1.01×) | 1.01× |
+| 1× | 14.1 | TCP + 50 µs | 126.4 (0.11×) | 16.5 (0.85×) | 0.85× |
+| 8× | 113.0 | 6 µs, 1 Gbit/s | 89 (1.27×) | 100 (1.12×) | 0.89× |
+| 8× | 113.0 | TCP + 50 µs | 159 (0.71×) | 110 (1.03×) | 1.03× |
+| 64× | 945.7 | 6 µs, 1 Gbit/s | 747 (1.27×) | 879 (1.08×) | 0.85× |
+| 64× | 945.7 | TCP + 50 µs | 928 (1.02×) | 893 (1.06×) | 1.04× |
+
+In this hand-made split one partition holds everything outside the four tiles. A second machine brings
+1.3× at best, so prediction has little to win.
+
+The automatic partitioner on branch `autosplit` balances Rocket much better: 6.9 µs per cycle on two
+cores and 3.6 µs on four. That split was not run on two machines. A replay with perfect prediction gives
+1.6× over the best alternative at 2 µs and 2.2× from 6 µs on. With the overhead seen above, 1.4–1.7× is
+more likely (an estimate). A design this fast is in the range where waiting is no option.
+
+## Dies with declared lookahead
+
+Four dies (`mdsoc_4x2`), one per machine, over TCP. If the latency of the die-to-die link is declared as
+lookahead, waiting costs one delay per 4 or 16 cycles instead of several per cycle. Cycles/s:
+
+| added delay | no lookahead | lookahead 4 | lookahead 16 | predicted |
+|---|---|---|---|---|
+| 0 µs | 7,304 | 33,086 | 109,254 | 176,336 |
+| 50 µs | 10,456 | 34,491 | 76,758 | 173,702 |
+| 200 µs | 3,896 | 10,882 | 48,281 | 165,700 |
+| 1000 µs | 681 | 3,589 | 10,194 | 121,610 |
+
+Prediction is faster here, but one machine simulates this small design at about 1M cycles/s, so no method
+pays. Waiting costs about delay / lookahead per cycle, for example 3 µs with 16 cycles of lookahead at 50
+µs. That is a few percent for dies big enough to deserve a machine each. At such boundaries prediction
+has little left to win.
+
+## One machine
+
+- On four cores the tool's runtime needs 26.7 µs per cycle (`base`) and 34.6 µs (`crypto`). The prototype
+  needs 28.9 and 38.8 µs if it predicts only the messages between two pairs of cores, and a little more
+  if it predicts all of them.
+- Within the prototype, predicting between two pairs of cores is 8–14% faster than waiting on `base` and
+  4–6% slower on `crypto`. That may deserve another look on a computer with two sockets.
+- Replays of six designs with *perfect* prediction and 6% for state saving, speed relative to waiting, by
+  number of cores:
+
+| design | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|
+| rocket_s4 | 0.99 | 1.01 | 1.18 | 1.13 |
+| clksoc_c8 | 0.99 | 1.09 | 1.12 | 1.15 |
+| mdsoc_4x2 | 0.98 | 0.99 | 1.02 | 1.02 |
+| picorv32_mc4 | 1.00 | 0.97 | 0.97 | 0.97 |
+| mesh16 | 0.96 | 0.97 | 0.99 | 0.97 |
+| systolic16 | 0.96 | 1.06 | 1.02 | 1.02 |
+
+## Alternatives that remove the same waiting
+
+- **More cores in one machine.** At the original size, two more cores in the same machine beat a second
+  machine with two cores in every run. For larger designs the two are about equal.
+- **A faster link.** Lean drivers on ordinary gigabit cards have reached 6 µs, RDMA cards reach 2 µs.
+- **One crossing per cycle instead of three.** [RepCut](https://escholarship.org/uc/item/1345b80b) copies
+  the logic of combinational paths into both sides and always gets there, with less than 25% extra logic
+  for up to 24 partitions. Our tools can only copy whole units. With one crossing, the waiting runtime
+  could stand about three times the delay (an estimate).
+- **Cuts at die boundaries**, see above.
+
+## What prediction would cost
+
+- Each partition keeps a second copy of its state and an undo log, and the generated models must log
+  their memory writes. That ties the runtime to the shape of Verilator's output.
+- `$display`, DPI calls and waveforms have to wait until the cycle can no longer be rolled back.
+- The speed depends on the workload, and it can fall below one machine.
+
+## Limits
+
+- **No run on two real computers.** The emulated fast links cost no processor time. A real driver costs
+  about 1 µs per message (an estimate).
+- Both machines share one computer's memory and L3 cache. Two copies of the one-machine run slow each
+  other down by 3% (`base`) and 9% (`crypto`), so real machines would do a little better than shown.
+- The one-machine run puts a split made for four cores on two. Judged by the best one-core program, a
+  split made for two cores could be up to 17% faster. All speeds relative to one machine would drop by
+  that much, and so would the value of prediction at ratios below 10.
+- The prototype's runtime is 13–15% slower than the tool's at the original size. That counts against both
+  waiting and prediction.
+- Larger designs are emulated by slowing the models down. A real one also has wider cuts and other
+  activity.
+- The prototype's TCP settings (window, frame size) were chosen at the original size, and prediction on
+  split x4cp was measured only at 6 µs. Both are still being checked. They could speed up prediction for
+  larger designs.
+- Two workloads of one design, and Rocket. Two machines only.
+
+## What would change the verdict
+
+- The delay stays above a tenth of the design's time per cycle, for example because only plain TCP is
+  available.
+- A design with short cycles and a balanced split, such as Rocket with the automatic partitioner, has to
+  run on two machines.
+- Four or more machines work on one design.
+
+The next useful measurement needs two real computers: first the one-way delay between them, then the
+waiting runtime on a design whose ratio is above 10.
+
+## Reproduce
+
+[experiments/time_warp/README.md](../experiments/time_warp/README.md) describes the prototype. All
+results are in `experiments/time_warp/data/`, and `tables.py` prints the tables above from them.

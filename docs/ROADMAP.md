@@ -1188,6 +1188,11 @@ results compared at the transaction level.
       different machines costs the hybrid 29–44%.
     - So the synchronization to use is conservative between cores and optimistic on the link. This
       has run only on an emulated link, never on two computers.
+    - *What that is worth* (2026-12-22, [OPTIMISM.md](OPTIMISM.md)): the alternative to prediction is
+      waiting over the same link, or leaving the second machine off. Against the better of the two,
+      prediction reaches up to 1.5× if one machine needs 1 to 10 link delays per simulated cycle, and
+      0.9–1.3× above 30. For designs larger than Earl Grey, a link with 6 µs one way (a lean driver
+      on gigabit cards) brings more than prediction over TCP, so the link comes first.
   - *Next.*
     - Gate per function or switch at run time by measured idleness, so that one setting
       serves both busy and sleeping workloads.

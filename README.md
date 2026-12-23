@@ -85,7 +85,8 @@ in the same session, because Verilator's own rate drifts by about 4% between ses
   - dense lockstep dataflow cut badly (systolic16 with METIS: 0.7×);
   - partitions compiled from re-synthesized netlists instead of source RTL (0.04–0.24×);
   - multi-process TCP runs on one machine without lookahead (more than 100× slower than threads);
-  - optimism on compute-bound splits (neutral to slightly slower);
+  - optimism inside one machine (neutral at best, 9–28% slower on Earl Grey; for its worth between
+    machines see [docs/OPTIMISM.md](docs/OPTIMISM.md));
   - change gating on small or coarse partitions (Rocket, clksoc, mdsoc: 1.1–2.5× slower per
     partition), which the profile therefore leaves ungated;
   - Rocket against current Verilator (0.84×), and Earl Grey without change gating (0.96–0.98×).
@@ -573,4 +574,5 @@ designs/specs/    partition specs (instance → partition), including the best E
 designs/rtl/      benchmark RTL; designs/ot/sw/ Earl Grey ROM workloads
 docs/             ROADMAP.md (plan and the full record of results), DESIGN.md, NETLIST_FORMAT.md
 build/, results/  generated (not tracked)
+experiments/      prototypes outside the tool: time_warp (prediction between machines, docs/OPTIMISM.md)
 ```

@@ -1,0 +1,16 @@
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 0 us", "method": "no lookahead", "us": 136.919, "runs": [177.299, 82.392, 136.919]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 0 us", "method": "lookahead 4", "us": 30.224, "runs": [30.224, 20.113, 30.538]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 0 us", "method": "lookahead 16", "us": 9.153, "runs": [9.153, 9.101, 11.494]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 0 us", "method": "predicted", "us": 5.671, "runs": [6.091, 5.671, 4.569]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 50 us", "method": "no lookahead", "us": 95.643, "runs": [87.619, 101.498, 95.643]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 50 us", "method": "lookahead 4", "us": 28.993, "runs": [27.24, 54.969, 28.993]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 50 us", "method": "lookahead 16", "us": 13.028, "runs": [15.422, 13.028, 11.213]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 50 us", "method": "predicted", "us": 5.757, "runs": [5.757, 6.86, 5.242]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 200 us", "method": "no lookahead", "us": 256.653, "runs": [249.776, 263.097, 256.653]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 200 us", "method": "lookahead 4", "us": 91.896, "runs": [98.691, 91.896, 84.338]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 200 us", "method": "lookahead 16", "us": 20.712, "runs": [20.983, 20.712, 19.092]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 200 us", "method": "predicted", "us": 6.035, "runs": [5.918, 6.035, 7.278]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 1000 us", "method": "no lookahead", "us": 1467.472, "runs": [1224.557, 1467.472, 1835.011]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 1000 us", "method": "lookahead 4", "us": 278.616, "runs": [412.575, 278.616, 276.429]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 1000 us", "method": "lookahead 16", "us": 98.094, "runs": [83.555, 98.094, 109.448]}
+{"design": "mdsoc_4x2, one die per machine", "link": "TCP + 1000 us", "method": "predicted", "us": 8.223, "runs": [8.223, 7.226, 9.017]}
