@@ -1338,6 +1338,11 @@ class Split:
         comes from flops): {"cell|port": [[connection index, ...], ...]} for isolate(),
         grouping the driver's bits by their support, so that each group gets a phase of
         its own instead of the whole port taking the largest one."""
+        def canon(k):
+            # (str() of a frozenset follows the hash seed: each run numbered the ports differently)
+            if isinstance(k, tuple) and isinstance(k[-1], frozenset):
+                return str((k[0], sorted(map(str, k[1]))))
+            return str(k)
         lab = collections.defaultdict(dict)       # driver key -> connection index -> label
         for (a, pn), sup in sorted(self.support.items()):
             if not any(it[0] in ("bnd", "ckbnd") for it in sup):
@@ -1377,7 +1382,7 @@ class Split:
                 keys = {k for k, _, _ in sig}
             if len(keys) < 2:
                 continue
-            order = {k: j for j, k in enumerate(sorted(keys, key=str))}
+            order = {k: j for j, k in enumerate(sorted(keys, key=canon))}
             for k, d, i in sig:
                 lab[d][i] = (pn, order[k])
         out = {}
@@ -1620,7 +1625,7 @@ class Split:
                 pc["connections"][f"lpi{k}"] = [tb]
                 pc["connections"][f"lpo{k}"] = [tb]
                 top["netnames"][f"$lp${mn}${k}"] = {"bits": [tb], "hide_name": 1, "attributes": {}}
-            total += len(roots)
+                total += 1
         if total:
             self.notes.append(f"looped back {total} clock(s) derived inside their partition")
             self._minfo, self._memo, self._amemo, self._nmemo, self._ckmemo, self._lmemo = {}, {}, {}, {}, {}, {}
@@ -3909,6 +3914,17 @@ class Split:
             out.append((P, "ck" if x["ck"] else "comb", need))
         return out
 
+    def same_step(self):
+        """Channels whose message of a time step the receiver waits for within that step:
+        the need sets of its phases (_schedule) and gated copies of primary clocks. Between
+        machines each one adds a network latency to the cycle (tools/procmap.py)."""
+        out = set()
+        for p in range(self.k):
+            ins = [(ci, ch) for ci, ch in enumerate(self.chans) if ch["dst"] == p]
+            out |= {ins[i][0] for _, _, need in self._schedule(p) for i in need}
+            out |= {ci for ci, ch in ins if ch["phase"] < (0, 0)}
+        return out
+
     def predict(self, vt, R=None, mono=1.36e6):
         """Predicted time per cycle (TSC) by replaying the runtime's schedule (see
         replay_schedule). The structure (per partition: main- and derived-clock work, the
@@ -4662,9 +4678,9 @@ def bench(sp, threads, target, reps, ratios, mono=True):
     for th in threads:
         if th <= sp.k:
             row("gsplit", th, [run(exe, cycles, threads=th, ratios=ra) for _ in range(reps)])
-    base = rows[0]["cycles_per_sec"]
+    base = rows[0]["cycles_per_sec"] if mono else None
     for r in rows:
-        r["speedup_vs_verilator1"] = r["cycles_per_sec"] / base
+        r["speedup_vs_verilator1"] = r["cycles_per_sec"] / base if mono else None
     return rows
 
 
@@ -4734,6 +4750,7 @@ def main():
         rows, res = profile(sp, a.cycles, a.clock_ratio, pth,     # (gated builds: with the choice just made)
                             {"HDLPDES_NBAGATE": "auto"} if NBAGATE and sp.gated else None)
         print(f"{pth} thread(s), {res['cycles']} cycles, {res['cycles'] / res['wall_sec']:,.0f} cycles/s (instrumented)")
+        same = sp.same_step()
         for r in rows:
             print(f"  p{r['p']}: {r['tsc_per_cycle']:>10,.0f} TSC/cycle ({100 * r['share']:4.1f}%): edge {r['edge']:,.0f}, "
                   f"fall {r['fall']:,.0f}, comb phase {r['comb']:,.0f}, inputs {r['inputs']:,.0f}; {r['evals_per_cycle']:.2f} evals/cycle"
@@ -4742,8 +4759,9 @@ def main():
             chg = sum(c for _, _, c in act) / max(1, sum(m for _, m, _ in act))
             print(f"      state {r['state_bytes'] / 1024:,.0f} KiB, checkpoint save {r['save_tsc']:,.0f} / restore "
                   f"{r['restore_tsc']:,.0f} TSC; inputs: {len(act)} channels, {100 * chg:.1f}% of messages change a value"
-                  + "".join(f"\n        ch{ci} p{sp.chans[ci]['src']} d{sp.chans[ci]['depth']} {sp.chans[ci]['bits']}b: "
-                            f"{100 * c / m:.1f}%" for ci, m, c in act))
+                  + "".join(f"\n        ch{ci} p{sp.chans[ci]['src']} l{sp.chans[ci]['phase'][0]} "
+                            f"d{sp.chans[ci]['depth']} {sp.chans[ci]['bits']}b: "
+                            f"{100 * c / m:.1f}%{' same-step' if ci in same else ''}" for ci, m, c in act))
         if a.out:
             with open(a.out, "a") as f:
                 f.write(json.dumps({"design": sp.design, "partition": os.path.basename(sp.dir), "kind": "profile",
@@ -4751,7 +4769,8 @@ def main():
         return
     for r in bench(sp, th, a.target_sec, a.reps, a.clock_ratio, not a.no_mono):
         print(f"{r['design']} [{r['partition']}] {r['kind']:9s} threads={r['threads']}: "
-              f"{r['cycles_per_sec']:>12,.0f} cycles/s ({r['speedup_vs_verilator1']:.2f}x)"
+              f"{r['cycles_per_sec']:>12,.0f} cycles/s"
+              + (f" ({r['speedup_vs_verilator1']:.2f}x)" if r["speedup_vs_verilator1"] else "")
               + (f"  msgs/cycle {r['messages'] / r['cycles']:.2f}" if r["kind"] == "gsplit" else ""))
         if a.out:
             with open(a.out, "a") as f:

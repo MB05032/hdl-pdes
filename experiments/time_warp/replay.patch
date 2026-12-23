@@ -1,0 +1,34 @@
+--- a/tools/autosplit.cpp
++++ b/tools/autosplit.cpp
+@@ -96,2 +96,6 @@
+   int K = 4;
++  int M = 1, opt = 0; double lat2 = 0, save = 0;
++  int mach(int p) const { return p * M / K; }
++  double L(int a, int b) const { return mach(a) != mach(b) ? lat2 : lat; }
++  bool skip(int a, int b) const { return opt == 1 || (opt == 2 && mach(a) != mach(b)); }
+ };
+@@ -282,3 +286,3 @@
+       double c = Cx[at] + (pubs ? pub[P][k] + rcv[P][k] : 0.0) + (k == 0 ? A.step + (pubs ? 0.0 : pi[P]) : 0.0);
+-      if (has[at]) { const double e = fx[P] + Cw[at]; c += e; R.evals_t[P] += e; R.nev[P]++; }
++      if (has[at]) { const double e = (fx[P] + Cw[at]) * (A.opt ? 1 + A.save : 1); c += e; R.evals_t[P] += e; R.nev[P]++; }
+       return c; };
+@@ -292,3 +296,3 @@
+           double t = tp[P];
+-          if (vis[P] & ev) for (const Wait& q : wait[P][0]) t = std::max(t, done[q.q * maxn + q.k] + A.lat);
++          if (vis[P] & ev) for (const Wait& q : wait[P][0]) if (!A.skip(q.q, P)) t = std::max(t, done[q.q * maxn + q.k] + A.L(q.q, P));
+           t0[P] = t;
+@@ -304,3 +308,3 @@
+           double t = tp[e.P];
+-          for (const Wait& q : wait[e.P][e.k]) t = std::max(t, done[q.q * maxn + q.k] + A.lat);
++          for (const Wait& q : wait[e.P][e.k]) if (!A.skip(q.q, e.P)) t = std::max(t, done[q.q * maxn + q.k] + A.L(q.q, e.P));
+           R.idle[e.P] += t - tp[e.P];
+@@ -385,3 +389,3 @@
+     else if (k == "cold") A.cold = v; else if (k == "cold1") A.cold1 = v; else if (k == "big") A.big = v;
+-    else if (k == "K") A.K = v; else if (k == "threads") threads = v; else if (k == "stride") stride = v;
++    else if (k == "K") A.K = v; else if (k == "M") A.M = v; else if (k == "opt") A.opt = v; else if (k == "lat2") A.lat2 = v; else if (k == "save") A.save = v; else if (k == "threads") threads = v; else if (k == "stride") stride = v;
+     else if (k == "secs") secs = v; else if (k == "seed") seed = v; else if (k == "keep") keep = v; else if (k == "starts") starts = v; else if (k == "rough") rough = v; else if (k == "firsts") firsts = v; else if (k == "effort") effort = v;
+@@ -463,3 +467,3 @@
+     auto note = [&](const vector<int>& q, double j) {
+-      vector<int> c = q; canon(c, T.fix); top.emplace(c, j);
++      vector<int> c = q; if (A.M == 1) canon(c, T.fix); top.emplace(c, j);
+       if ((int)top.size() > 4 * keep) { vector<std::pair<double, vector<int>>> v; for (auto& t : top) v.push_back({t.second, t.first}); std::sort(v.begin(), v.end()); top.clear(); for (int i = 0; i < 2 * keep; i++) top.emplace(v[i].second, v[i].first); } };

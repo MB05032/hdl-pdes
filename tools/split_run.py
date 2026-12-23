@@ -228,7 +228,7 @@ def runtime(design):
 
 def build(design):
     p = params(design)
-    d = os.path.join(BUILD, design)
+    d = os.path.join(BUILD, design + vr.vtag())       # (the same Verilator as the monolithic reference)
     exe = os.path.join(d, "Vdie_half")
     srcs = [os.path.join(vr.RTL, "mdsoc_lib.v"), os.path.join(vr.RTL, "picorv32_rand.v"), vr.PICO]
     deps = srcs + [os.path.abspath(__file__), vr.netlist(design), os.path.join(vr.RTL, design + ".v")]
@@ -237,7 +237,7 @@ def build(design):
     os.makedirs(d, exist_ok=True)
     tb = os.path.join(d, "runtime.cpp")
     open(tb, "w").write(runtime(design))
-    cmd = ["verilator", "--cc", "--exe", "--build", "-j", "4", "-O3", "--x-assign", "fast",
+    cmd = [vr.VERILATOR, "--cc", "--exe", "--build", "-j", "4", "-O3", "--x-assign", "fast",
            "--x-initial", "fast", "--noassert", "-Wno-fatal", "-Wno-lint", "-Wno-style",
            "--top-module", "die_half", "--Mdir", d, "-CFLAGS", "-O2 -march=native -pthread",
            "-LDFLAGS", "-pthread"]

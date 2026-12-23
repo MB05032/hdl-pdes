@@ -65,6 +65,11 @@ class Design:
             if d >= 0:
                 self.driven[d].append(n)
         self.flop = [c[2] >= 0 for c in self.cells]
+        odd = [c for c in self.cells if c[2] < 0 and c[0] in ("DFF", "DFFN", "MEMWR")]
+        if odd:         # (the graph gives them clock -1, which means combinational here)
+            sys.exit(f"{self.name}: {len(odd)} registers on clocks that are not design inputs (e.g. {odd[0][0]} in "
+                     f"{odd[0][5] or 'the top level'}): partan would treat them as logic. Partition designs with "
+                     "derived clocks at instances (tools/ipart.py, inst: specs)")
         self.domain = self._domains()
         # cost per primary cycle: a cell in domain c runs ratio[0] / ratio[c] times per cycle
         self.static = [self._cell_cost(ci) * self.ratio[0] / self.ratio[self.domain[ci]]

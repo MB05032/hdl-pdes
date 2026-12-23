@@ -72,13 +72,18 @@ def main():
     best = costdata.measure(a.design, a.start, a.cycles, out)
     best_spec = a.start
     t_end = time.time() + 3600 * a.hours
-    i = 0
+    i = repeats = 0
     seen = {json.dumps(units, sort_keys=True)}
     while time.time() < t_end:
         u = neighbour(units, best, rnd)
         key = json.dumps(u, sort_keys=True)
         if key in seen:
+            repeats += 1
+            if repeats == 10000:
+                print("no untried neighbour found, stopping early", flush=True)
+                break
             continue
+        repeats = 0
         seen.add(key)
         f = os.path.join(sd, f"s{a.seed}_{i:03d}.json")
         i += 1

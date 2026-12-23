@@ -44,7 +44,9 @@ one partition always carries two of them. Gating does not help.
 ³ The split and Verilator 5.032 ran in one session, Verilator master in another session the same day.
 The fastest split was the one compiled with 5.032 in all three cases: master is slower than 5.032 on
 clksoc_c8 and mdsoc_4x2 (1 thread: 71k against 90k, 171k against 214k) and much faster on
-systolic16 (1.27M against 448k).
+systolic16 (1.27M against 448k). The lead on systolic16 is uncertain: the baseline's test bench makes
+two calls per cycle that the split does not need, and they could cost as much as the lead
+([review of 2026-12-22](docs/ROADMAP.md#review-of-2026-12-22)).
 
 All measurements ran on a 4-core Intel i5-3450 (Ivy Bridge, no SMT, 1 MiB L2 total, 6 MiB L3) with
 16 GB of RAM, under an exclusive CPU lease. Ratios are medians of 3–5 runs, with Verilator measured
@@ -75,10 +77,15 @@ in the same session, because Verilator's own rate drifts by about 4% between ses
   analysis used to reject cuts like it, because it let every bit of a word-wide cell depend on
   every input bit and saw loops that are not there. Partitioning alone, without gating, only ties
   current Verilator (0.96–0.98×), whose own threads scale 2.8× from 1 to 4 on this design.
+- **Most of that lead is skipped work, not parallelism.** On one core, the gated `cry3n` already runs
+  `base` at 12.7k cycles/s, 2.11× Verilator on one thread (6.0k). For many independent runs, one gated
+  copy per core is therefore the better choice: four copies reach 47.2k cycles/s together, four
+  one-thread Verilators 22.0–22.6k. The split pays when one long run has to finish sooner (40.8k).
 - **Rocket** was the clearest win against 5.032 (1.61×) and is now a loss (0.84×). Verilator master
   runs it 2.1× faster than 5.032 did, and none of the splits tried so far balances four tiles and
-  the L2 on 4 cores (see the footnote above). Rocket's cores change state every cycle, so gating has
-  little to skip.
+  the L2 on 4 cores (see the footnote above). Gating finds little to skip there: Verilator gathers
+  Rocket's logic in a few large functions, and only 1–9% of their runs change nothing. GSIM skips much
+  smaller groups of logic and reports a gain on Rocket too, so a finer gate may help.
 - **The synthetic multi-die designs** show the upper end. When dies are decoupled, the split scales
   almost linearly: `mdsoc_4x2` runs 1.16× Verilator on one thread (one die's code is shared by all
   dies) and 5.11× on four.
@@ -86,12 +93,17 @@ in the same session, because Verilator's own rate drifts by about 4% between ses
   - dense lockstep dataflow cut badly (systolic16 with METIS: 0.7×);
   - partitions compiled from re-synthesized netlists instead of source RTL (0.04–0.24×);
   - multi-process TCP runs on one machine without lookahead (more than 100× slower than threads);
-  - optimism on compute-bound splits (neutral to slightly slower);
+  - optimism inside one machine (neutral at best, 9–28% slower on Earl Grey; for its worth between
+    machines see [docs/OPTIMISM.md](docs/OPTIMISM.md));
   - change gating on small or coarse partitions (Rocket, clksoc, mdsoc: 1.1–2.5× slower per
     partition), which the profile therefore leaves ungated;
   - Rocket against current Verilator (0.84×), and Earl Grey without change gating (0.96–0.98×).
 
   All the work so far ran on a 4-core machine, so scaling beyond 4 cores is untested.
+- **"Best Verilator"** is the best over versions, thread counts and scheduling hints. Both sides were
+  compiled with g++ `-O2`; clang and compiler PGO were not tried. Three published simulators (GSIM,
+  RepCut and P²SIM) report more speed than Verilator on Rocket. They have not been measured here.
+  [docs/RELATED_WORK.md](docs/RELATED_WORK.md) compares the approaches.
 
 ## How it works
 
@@ -311,9 +323,11 @@ measured the same day:
 | `idle` | 17.4k | **96.7k** | 91.5k | 5.25× | 0.95× |
 
 x4cp matches monolithic Verilator over 400k cycles on all five workloads, on the output pins and on
-the final register values. The one exception is the JTAG instruction registers of the debug module and
-the life-cycle controller. Their reset is active from time 0 and their clock never runs, so a
-partition's model never sees a reset edge. This holds for every split; the workloads do not use JTAG.
+the final register values. (`gsplit.py xcheck` compares the output pins. The registers were compared
+by an experiment script that is not in this repository.) The one exception is the JTAG instruction
+registers of the debug module and the life-cycle controller. Their reset is active from time 0 and
+their clock never runs, so a partition's model never sees a reset edge. This holds for every split; the
+workloads do not use JTAG.
 
 **History: against Verilator 5.032.** All results in the rest of this section were measured against
 Verilator 5.032, the Debian package. Runs were 400k cycles each, median of 3, against Verilator 4T,
@@ -507,7 +521,7 @@ outputs that show whether it works (a signature of the retired instructions, the
 **Rocket Chip:**
 
 ```sh
-designs/third_party/rocket/fetch.sh && python3 tools/gen_rocket.py
+designs/third_party/rocket/fetch.sh && python3 tools/gen_rocket.py     # for rocket_s8 also: fetch.sh small_8_1
 python3 tools/gsplit.py xcheck  rocket_s4 inst:designs/specs/rocket_s4_008.json 30000 --threads 1,4
 python3 tools/gsplit.py bench   rocket_s4 inst:designs/specs/rocket_s4_008.json --threads 4
 python3 tools/gsplit.py profile rocket_s4 inst:designs/specs/rocket_s4_008.json 20000 --threads 4
@@ -644,6 +658,8 @@ tools/            ipart.py, autopart.py, cdcmap.py, activity.py, costs.py, costm
                   reference); split_run.py (hand-built die split); bench.py, report.py, test.py, xcheck_*.py
 designs/specs/    partition specs (instance → partition), including the best Earl Grey and Rocket splits
 designs/rtl/      benchmark RTL; designs/ot/sw/ Earl Grey ROM workloads
-docs/             ROADMAP.md (plan and the full record of results), DESIGN.md, NETLIST_FORMAT.md
+docs/             ROADMAP.md (plan, the full record of results, open findings), RELATED_WORK.md, DESIGN.md,
+                  NETLIST_FORMAT.md
 build/, results/  generated (not tracked)
+experiments/      prototypes outside the tool: time_warp (prediction between machines, docs/OPTIMISM.md)
 ```
