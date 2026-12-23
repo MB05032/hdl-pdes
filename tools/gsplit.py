@@ -164,6 +164,29 @@ def elaborate(design):
     return hj, json.load(open(hj))["modules"]
 
 
+def loose_outputs(mods):
+    """Give constant bits on output ports of cells wires of their own, which nobody reads. They come from a net that
+    has a constant as a second driver: Yosys gives all its readers the constant, but refuses an instance that is
+    connected to one. Returns their number."""
+    n = 0
+    for M in mods.values():
+        nb = None
+        for c in M["cells"].values():
+            t = c["type"]
+            dirs = {pn: q["direction"] for pn, q in mods[t]["ports"].items()} if t in mods else c.get("port_directions", {})
+            for pn, d in dirs.items():
+                v = c["connections"].get(pn, ())
+                if d != "output" or all(isinstance(x, int) for x in v):
+                    continue
+                if nb is None:
+                    nb = 1 + max([x for q in [*M["netnames"].values(), *M["ports"].values()] for x in q["bits"] if isinstance(x, int)] +
+                                 [x for q in M["cells"].values() for w in q["connections"].values() for x in w if isinstance(x, int)] + [1])
+                for i, x in enumerate(v):
+                    if not isinstance(x, int):
+                        v[i], nb, n = nb, nb + 1, n + 1
+    return n
+
+
 def ipart_partition(design, algo, k):
     """Run a tools/ipart.py instance-level partitioner and return its partition file."""
     safe = re.sub(r"[^A-Za-z0-9_.+-]", "_", algo)
@@ -381,13 +404,24 @@ SEQ_TYPES = {"$dff", "$dffe", "$sdff", "$sdffe", "$sdffce", "$adff", "$adffe", "
              "$dffsr", "$dffsre", "$mem_v2", "$dlatch", "$adlatch", "$dlatchsr", "$sr"}
 
 
+def gate_latches(F, top, fixed):
+    """Latches among the glue cells whose output reaches a clock pin through combinational logic: the latch of a clock
+    gate that is no module of its own (one with a synchronizer inside is flattened). The latch changes while its clock is
+    low, and the gate hides that. So the two belong together: apart, the clock input of a partition would seem to change at
+    several levels of a time step."""
+    la = [cn for cn, c in F["modules"][top]["cells"].items() if c["type"] in ("$dlatch", "$adlatch") and cn not in fixed]
+    ck = clock_bits(F, top) if la else ()
+    return {cn for cn in la if any(x in ck for x in F["modules"][top]["cells"][cn]["connections"]["Q"])}
+
+
 def replicate(F, top, assign, fixed, dup=()):
     """Cut only at registers: every combinational glue cell moves to the partitions of
     the registers / memories / unit instances its outputs reach through combinational
     logic, and is replicated (RepCut-style) when they lie in several partitions. Then
     no partition passes a value combinationally from one boundary to another through
-    glue logic. Unit instances in `dup` are treated the same way (copied whole, with
-    their state, into every partition that reads them). Returns the number of replicas."""
+    glue logic. Unit instances in `dup` and the latches of clock gates are treated the same
+    way (copied whole, with their state, into every partition that reads them: every copy
+    sees the same inputs, so all hold the same state). Returns the number of replicas."""
     sys.setrecursionlimit(1000000)
     mods = F["modules"]
     T = mods[top]
@@ -398,8 +432,10 @@ def replicate(F, top, assign, fixed, dup=()):
             return {pn: q["direction"] for pn, q in mods[c["type"]]["ports"].items()}
         return c.get("port_directions", {})
 
+    gates = gate_latches(F, top, fixed)
+
     def comb(cn):
-        return cn in dup or (cn not in fixed and cells[cn]["type"] not in SEQ_TYPES and cells[cn]["type"] not in mods)
+        return cn in dup or cn in gates or (cn not in fixed and cells[cn]["type"] not in SEQ_TYPES and cells[cn]["type"] not in mods)
     drv, readers = {}, collections.defaultdict(list)
     for cn, c in cells.items():
         for pn, d in dirs(c).items():
@@ -681,11 +717,11 @@ def replay_schedule(st, vt, R, mono=1.36e6, comb_act=0.2, cycles=60, fb=None):
 
 
 class Unsupported(SystemExit):
-    """A split that the runtime cannot run. parts: the partitions of the spec that would have to be one."""
+    """A split that the runtime cannot run. groups: partitions of the spec that would have to be one ([[partition]])."""
 
-    def __init__(self, text, parts):
+    def __init__(self, text, groups):
         super().__init__(text)
-        self.parts = parts
+        self.groups = groups
 
 
 class Split:
@@ -1129,6 +1165,7 @@ class Split:
             HJ = json.load(open(hj))
             for t in unit_types:
                 HJ["modules"][t].setdefault("attributes", {})["keep_hierarchy"] = "1"
+            self.loose = loose_outputs(HJ["modules"])
             kj = os.path.join(self.dir, "keep.json")
             open(kj, "w").write(json.dumps(HJ))   # (dumps: the C encoder)
             del HJ
@@ -1137,6 +1174,9 @@ class Split:
             self.flatkey = key
         F = json.load(open(fj))
         top = F["modules"][design]
+        n = self.loose + loose_outputs(F["modules"])
+        if n:
+            self.notes.append(f"{n} output bit(s) have a constant as a second driver: their readers get the constant")
         nbyp = bypass_feedthroughs(H, top, units)
         if nbyp:
             self.notes.append(f"bypassed {nbyp} feedthrough bit(s) of unit instances (clock/reset distribution)")
@@ -1404,9 +1444,9 @@ class Split:
             out.append(f"bit {x}: names {nm}, driver {dd}")
         return "; ".join(out)
 
-    def _unsupported(self, text, parts):
+    def _unsupported(self, text, *groups):
         spec = {p: q for q, p in getattr(self, "unit_of", {}).items()}
-        return Unsupported(text, sorted({spec.get(p, p) for p in parts}))
+        return Unsupported(text, [sorted({spec.get(p, p) for p in g}) for g in groups])
 
     def _check_mixed(self):
         if getattr(self, "mixedck", None):
@@ -1414,7 +1454,8 @@ class Split:
             raise self._unsupported(
                 f"partition {b}: clock input p{a}.{pn} changes at several levels of a time step (e.g. a "
                 f"clock mux or gate whose control changes with the clock); place that clock logic with its users"
-                f"\n  phase {self.port_phase.get((a, pn))}, lmin {self.port_lmin.get((a, pn))}; {self._netdesc(a, pn)}", (a, b))
+                f"\n  phase {self.port_phase.get((a, pn))}, lmin {self.port_lmin.get((a, pn))}; {self._netdesc(a, pn)}",
+                *((x, y) for x, _, y in self.mixedck))
 
     def conflicts(self):
         """What the runtime cannot do in this split: a list of Unsupported."""
@@ -3064,6 +3105,7 @@ class Split:
             '  virtual void ckpt(uint64_t& bytes, double& save, double& restore) { bytes = 0; save = restore = 0; }',
             '  virtual void optStats(uint64_t& a, uint64_t& b, uint64_t& c) { a = b = c = 0; }',
             '  virtual uint64_t ngRuns() { return 0; }',
+            '#ifdef HDLPDES_STATE', '  virtual void state(FILE*) = 0;   // tools/statecheck.py', '#endif',
             '  virtual void ngDump(FILE*) {} virtual void ngClear() {}' +
             (' virtual void trDump(int) {} uint64_t stc = 0, stn = 0, trc = 0; int64_t trw = -1; };' if self.trace else ' };'),
             '// change gating per partition (HDLPDES_NBAGATE, see gsplit.py); called while the worker',
@@ -3103,6 +3145,7 @@ class Split:
                 L.append(f'static inline int64_t nxt{ci}(int64_t t) {{ return {expr}; }}')
             else:
                 L.append(f'static inline int64_t nxt{ci}(int64_t) {{ return INT64_MAX; }}')
+        L += ['#ifdef HDLPDES_STATE', *(f'void V{mn}_state(const void* root, FILE* f);' for mn in dict.fromkeys(self.cls.values())), '#endif']
         for p in range(k):
             L += self._stepper(p)
         L += self._dist_main()
@@ -3210,6 +3253,9 @@ class Split:
               *(['  if (!trf.empty()) for (size_t p = 0; p < P.size(); p++) P[p]->trDump(p);'] if self.trace else []),
               '  if (const char* e = getenv("HDLPDES_FNSTAT")) for (size_t p = 0; p < P.size(); p++)   // activity of the gated functions',
               '    if (FILE* f = fopen((std::string(e) + "." + std::to_string(p)).c_str(), "w")) { P[p]->ngDump(f); fclose(f); }',
+              '#ifdef HDLPDES_STATE',
+              '  if (const char* e = getenv("HDLPDES_STATE")) { FILE* f = fopen(e, "w"); for (auto* p : P) { fputs("=\\n", f); p->state(f); } fclose(f); }',
+              '#endif',
               '  if (getenv("HDLPDES_OPT")) for (int p = 0; p < (int)P.size(); p++) { uint64_t a, b, c; P[p]->optStats(a, b, c);',
               '    if (a) fprintf(stderr, "opt p%d: %llu speculations, %llu rollbacks, %llu predicted messages\\n", p,',
               '                   (unsigned long long)a, (unsigned long long)b, (unsigned long long)c); }',
@@ -3835,6 +3881,8 @@ class Split:
         if opt:
             L.append('    optInit();')
         L.append('  }')
+        # (settled first: a gated model may have put off logic)
+        L += ['#ifdef HDLPDES_STATE', f'  void state(FILE* f) override {{ top.eval(); V{self.cls[p]}_state(top.rootp, f); }}', '#endif']
         if opt:
             L.append('  void optStats(uint64_t& a, uint64_t& b, uint64_t& c) override { a = nspec; b = nroll; c = npred; }')
         if self.cls[p] in getattr(self, "gated", ()):
@@ -4388,6 +4436,7 @@ def main():
                     help="rtl: whole module instances compiled from source; netlist: flat word-level netlist; "
                          "auto (default): rtl unless the partition splits a leaf module")
     ap.add_argument("--no-mono", action="store_true", help="bench: skip the monolithic Verilator rows")
+    ap.add_argument("--state", action="store_true", help="xcheck: also compare all registers and memories at the end, by name")
     ap.add_argument("--out")
     a = ap.parse_args()
     sp = Split(a.design, a.partition, a.tag, a.flow, not a.no_replicate, a.expand_comb, a.dup_max / 100)
@@ -4404,7 +4453,11 @@ def main():
         print(f"predicted: {w / 1e3:,.0f}k TSC per cycle; busy " + ", ".join(f"p{p} {b / 1e3:,.0f}k" for p, b in enumerate(busy)))
         return
     if a.mode == "xcheck":
-        sys.exit(0 if xcheck(sp, a.cycles, a.seed, a.clock_ratio, th) else 1)
+        ok = xcheck(sp, a.cycles, a.seed, a.clock_ratio, th)
+        if a.state:
+            import statecheck                    # (it needs this module)
+            ok &= not statecheck.compare(sp, a.cycles, a.seed, a.clock_ratio, min(max(th), sp.k))
+        sys.exit(0 if ok else 1)
     if a.mode == "profile":
         pth = min(th[-1], sp.k)
         if NBAGATE and sp.build() and sp.gated:

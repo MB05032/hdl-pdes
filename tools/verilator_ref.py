@@ -15,6 +15,7 @@ usage:
 import argparse
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -123,7 +124,6 @@ def has_netlist(design):
 
 def _header_ports(design):
     """Ports of a META design from its top module's ANSI header (all in domain 0)."""
-    import re
     src = open(sources(design)[0]).read()
     hdr = re.search(r"module\s+" + design + r"\s*\((.*?)\);", src, re.S).group(1)
     definition(design)
@@ -143,7 +143,6 @@ def ports(design):
     if design.endswith("_lk") and not has_netlist(design) and has_netlist(design[:-3]):
         # the base design's inputs and domains, plus the extra (pipeline state) outputs
         ins, outs, clocks, reset = ports(design[:-3])
-        import re
         src = open(sources(design)[0]).read()
         hdr = re.search(r"module\s+" + design + r"\s*\((.*?)\);", src, re.S).group(1)
         have = {o[0] for o in outs}
@@ -185,15 +184,19 @@ def ports(design):
     return ins, outs, clocks, reset
 
 
-def testbench(design):
-    """C++ testbench: argv = cycles seed po_file|- ratio0 ratio1 ... (one per clock)."""
+def testbench(design, evals=2):
+    """C++ testbench: argv = cycles seed po_file|- ratio0 ratio1 ... (one per clock). The model is evaluated once per clock
+    edge. Data inputs change right after their clock has fallen: evals=2 evaluates the edge before that, evals=1 both together
+    (if no other clock rises), which is the same if nothing samples an input at that moment (see build; $HDLPDES_EVALS=1 or 2
+    overrules it)."""
     ins, outs, clocks, reset = ports(design)
-    K = len(clocks)
-    L = ['#include <chrono>', '#include <cstdio>', '#include <cstdlib>', '#include <cstdint>',
+    K = max(len(clocks), 1)
+    L = ['#include <algorithm>', '#include <chrono>', '#include <cstdio>', '#include <cstdlib>', '#include <cstdint>',
          '#include <cstring>', f'#include "V{design}.h"', '#include "verilated.h"',
          'static inline uint64_t mix64(uint64_t x) {',
          '  x += 0x9e3779b97f4a7c15ull; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;',
          '  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull; return x ^ (x >> 31); }',
+         '#ifdef HDLPDES_STATE', 'void hdlpdes_state(const void* root, FILE* f);   // tools/statecheck.py', '#endif',
          'static uint64_t seed;',
          'static inline uint64_t bits(uint64_t base, unsigned w, uint64_t c) {',
          '  uint64_t v = 0;',
@@ -205,30 +208,38 @@ def testbench(design):
          'int main(int argc, char** argv) {',
          '  uint64_t cycles = strtoull(argv[1], 0, 10); seed = strtoull(argv[2], 0, 10);',
          '  FILE* po = (argc > 3 && strcmp(argv[3], "-")) ? fopen(argv[3], "w") : nullptr;',
-         f'  uint64_t r[{max(K, 1)}];',
-         f'  for (int c = 0; c < {max(K, 1)}; c++) r[c] = argc > 4 + c ? strtoull(argv[4 + c], 0, 10) : 1;',
-         f'  uint64_t rmax = 1; for (int c = 0; c < {max(K, 1)}; c++) if (r[c] > rmax) rmax = r[c];',
+         f'  uint64_t r[{K}], h[{K}], n[{K}];   // per clock: its half period, the number of the current one, the time of its next edge',
+         f'  for (int c = 0; c < {K}; c++) {{ r[c] = argc > 4 + c ? strtoull(argv[4 + c], 0, 10) : 1; h[c] = ~0ull; n[c] = 0; }}',
+         f'  uint64_t rmax = 1; for (int c = 0; c < {K}; c++) if (r[c] > rmax) rmax = r[c];',
          '  const uint64_t rst0 = 4 * ((rmax + r[0] - 1) / r[0]);',
+         f'  const bool two = getenv("HDLPDES_EVALS") ? atoi(getenv("HDLPDES_EVALS")) == 2 : {"true" if evals == 2 else "false"};',
          '  VerilatedContext ctx;',
          f'  V{design} top{{&ctx}};',
          '  auto t0 = std::chrono::steady_clock::now();',
          '  const uint64_t T = cycles * 2 * r[0];',
-         '  for (uint64_t t = 0; t < T; t++) {',
-         '    bool edge = false;',
-         f'    for (int c = 0; c < {max(K, 1)}; c++) edge |= t % r[c] == 0;',
-         '    if (!edge) continue;',
-         '    if (po && t % r[0] == 0 && ((t / r[0]) & 1)) {',
-         '      fprintf(po, "%llu ", (unsigned long long)((t / r[0]) >> 1));']
+         f'  for (uint64_t t = 0; t < T; t = {"n[0]" if K == 1 else "std::min({" + ", ".join(f"n[{c}]" for c in range(K)) + "})"}) {{']
+    for c in range(K):
+        L.append(f'    const bool e{c} = t == n[{c}]; if (e{c}) {{ h[{c}]++; n[{c}] += r[{c}]; }}')
+        L.append(f'    const bool up{c} = e{c} && (h[{c}] & 1), down{c} = e{c} && !(h[{c}] & 1);')
+    L += ['    if (po && up0) {', '      fprintf(po, "%llu ", (unsigned long long)(h[0] >> 1));']
     for nm, w in outs:
         if w <= 64:
             L.append(f'      for (int b = 0; b < {w}; b++) fputc(\'0\' + (int)(((uint64_t)top.{nm} >> b) & 1), po);')
         else:
             L.append(f'      for (int b = 0; b < {w}; b++) fputc(\'0\' + (int)((top.{nm}[b / 32] >> (b % 32)) & 1), po);')
     L += ['      fputc(\'\\n\', po);', '    }']
-    # 1. clock edges (flops sample pre-change data), 2. data inputs of falling domains
+    # 1. clock edges (flops sample pre-change data), 2. data inputs of falling domains, and the reset (always on its own)
     for c, nm in enumerate(clocks):
-        L.append(f'    if (t % r[{c}] == 0) top.{nm} = (t / r[{c}]) & 1;')
-    L.append('    top.eval();')
+        L.append(f'    if (e{c}) top.{nm} = h[{c}] & 1;')
+    if reset:
+        L.append(f'    const int rst = (h[0] >> 1) < rst0 ? {reset[1]} : {1 - reset[1]};')
+    data = sorted({p["domain"] for p in ins if p["name"] not in clocks and not (reset and p["name"] == reset[0])})
+    first = ['t == 0']
+    if data:
+        first.append(f"(({' || '.join(['two'] + [f'up{c}' for c in range(K) if K > 1])}) && ({' || '.join(f'down{d}' for d in data)}))")
+    if reset:
+        first.append(f'(down0 && top.{reset[0]} != rst)')
+    L.append(f'    if ({" || ".join(first)}) top.eval();')
     base = 0
     for p in ins:
         nm, w, d = p["name"], p["width"], p["domain"]
@@ -236,25 +247,41 @@ def testbench(design):
             base += w
             continue
         if reset and nm == reset[0]:
-            L.append(f'    if (t % r[0] == 0 && !((t / r[0]) & 1)) top.{nm} = ((t / r[0]) >> 1) < rst0 ? {reset[1]} : {1 - reset[1]};')
+            L.append(f'    if (down0) top.{nm} = rst;')
             base += w
             continue
-        cond = f't % r[{d}] == 0 && !((t / r[{d}]) & 1)'
-        cyc = f'(t / r[{d}]) >> 1'
         if w <= 64:
-            L.append(f'    if ({cond}) top.{nm} = bits({base}, {w}, {cyc});')
+            L.append(f'    if (down{d}) top.{nm} = bits({base}, {w}, h[{d}] >> 1);')
         else:
-            L.append(f'    if ({cond}) {{')
+            L.append(f'    if (down{d}) {{')
             for k in range(0, w, 32):
-                L.append(f'      top.{nm}[{k // 32}] = (uint32_t)bits({base + k}, {min(32, w - k)}, {cyc});')
+                L.append(f'      top.{nm}[{k // 32}] = (uint32_t)bits({base + k}, {min(32, w - k)}, h[{d}] >> 1);')
             L.append('    }')
         base += w
     L += ['    top.eval();', '  }',
           '  double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();',
           '  printf("{\\"cycles\\": %llu, \\"wall_sec\\": %.6f}\\n", (unsigned long long)cycles, s);',
           '  if (po) fclose(po);',
-          '  top.final(); return 0; }']
+          '#ifdef HDLPDES_STATE',
+          '  if (const char* e = getenv("HDLPDES_STATE")) { FILE* f = fopen(e, "w"); fputs("=\\n", f); hdlpdes_state(top.rootp, f); fclose(f); }',
+          '#endif',
+          '  (void)two; top.final(); return 0; }']
     return "\n".join(L) + "\n"
+
+
+def evals(design, d):
+    """How often the testbench has to evaluate the model in the directory d when a clock falls and data inputs change: once if
+    logic is triggered by rising edges of input clocks and by the reset only (and by loops that settle: [hybrid]). Otherwise
+    twice: something might sample then."""
+    clocks, reset = ports(design)[2:]
+    ok = {f"posedge {c}" for c in clocks} | ({f"{e} {reset[0]}" for e in ("posedge", "negedge")} if reset else set())
+    ev = set()
+    for f in os.listdir(d):
+        if f.startswith(f"V{design}___024root") and f.endswith(".cpp"):
+            for m in re.finditer(r"^\w[^\n]*___dump_triggers__act\([^;{]*\) \{\n.*?^\}\n", open(os.path.join(d, f)).read(), re.S | re.M):
+                for x in re.findall(r"trigger index \d+ is active: @\((.*?)\)\\n", m[0]):
+                    ev.update(y.strip() for y in x.split(" or "))
+    return 1 if ev and all(x in ok or x.startswith("[hybrid] ") for x in ev) else 2
 
 
 def build(design, threads, noinline=False):
@@ -268,7 +295,7 @@ def build(design, threads, noinline=False):
     os.makedirs(d, exist_ok=True)
     tb = os.path.join(d, "tb.cpp")
     open(tb, "w").write(testbench(design))
-    cmd = [VERILATOR, "--cc", "--exe", "--build", "-j", "4", "-O3", "--x-assign", "fast",
+    cmd = [VERILATOR, "--cc", "--exe", "-j", "4", "-O3", "--x-assign", "fast",
            "--x-initial", "fast", "--noassert", "-Wno-fatal", "-Wno-lint", "-Wno-style",
            "--top-module", design, "--Mdir", d, "-CFLAGS", "-O2 -march=native"]
     if threads > 1:
@@ -279,6 +306,11 @@ def build(design, threads, noinline=False):
     r = subprocess.run(cmd + srcs + [tb], capture_output=True, text=True)
     if r.returncode:
         sys.exit(f"verilator build of {design} failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
+    open(tb, "w").write(testbench(design, evals(design, d)))
+    r = subprocess.run(["make", "-s", "-C", d, "-f", f"V{design}.mk", "-j", "4", "OPT_FAST=-O2", f"V{design}"],   # (or -Os, for tb.cpp)
+                       capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"compiling the Verilator model of {design} failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
     return exe
 
 

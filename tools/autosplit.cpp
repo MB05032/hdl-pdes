@@ -46,6 +46,7 @@ struct Trace {
   vector<int> src, base, words, mask;            // per port: unit, register phase or -1, 64-bit words, events at which it is published
   vector<int> rdO, rd, depO, dep, order;         // per port: reader units, combinational dependencies (ports); topological order
   vector<int> ckU, ckPh, ckMask, ckO, ckNeed;    // evals clocked by another partition (or a loopback): unit, phase, events, ports needed
+  vector<int> ckCO, ckC;                         // ... and the ports that clock them
   vector<int> rU, rK, rPh;                       // per record: unit, kind (0 start of a step, 1 comb phase, 2 clocked phase, 3 falling edge), unit-level phase
   vector<float> rC, rCp, rCc, rCi;               // work; what of it the unit's previous / all earlier evals of the step already did;
                                                  // what of it settled the changed inputs before the clock edge
@@ -75,6 +76,7 @@ static bool load(const char* path, Trace& T) {
   for (auto* v : {&T.rC, &T.rCp, &T.rCc, &T.rCi, &T.rX, &T.rW, &T.rS}) ok = ok && rdv(f, *v);
   for (auto* v : {&T.rO, &T.rP, &T.rD, &T.step, &T.ev, &T.win, &T.wcyc, &T.fix, &T.lcP, &T.lcU, &T.rdC}) ok = ok && rdv(f, *v);
   ok = ok && rdv(f, T.pi) && rdv(f, T.lazy);
+  if (!rdv(f, T.ckCO) || !rdv(f, T.ckC)) { T.ckCO.assign(T.ckU.size() + 1, 0); T.ckC.clear(); }     // (a file of an older version)
   fclose(f);
   T.nU = T.nofall.size(); T.nP = T.src.size(); T.nR = T.rU.size(); T.S = (int)T.step.size() - 1; T.nW = (int)T.win.size() - 1; T.nCk = T.ckU.size();
   T.far.assign((size_t)T.nU * T.nW, 0.0);
@@ -99,7 +101,7 @@ struct Param {
 struct Result {
   double wall = 0, bal = 0;                      // time per cycle; mean busy time per partition
   vector<double> busy, idle, evals_t, nev, unit; // evals_t: the busy time spent in evals; nev: their number; unit: the work of each unit
-  int msgs = 0, evals = 0;
+  int msgs = 0, evals = 0, clash = 0;            // clash: evals that the runtime cannot order, see Engine::between
   vector<vector<double>> per;                    // per partition: cost of each of its evals (mean per cycle)
   vector<vector<int>> phs;
 };
@@ -114,9 +116,10 @@ struct Engine {
   vector<vector<vector<Wait>>> wait;             // [P][k]: what eval k waits for
   vector<vector<double>> pub, rcv;               // [P][k]: cost of publishing, of receiving
   vector<Ev> evs;
-  int stamp = 0, nmsg = 0, maxn = 0;
+  int stamp = 0, nmsg = 0, maxn = 0, clash = 0;
+  vector<int> eck, est; int estamp = 0;          // per port: the eval that runs what it clocks in the partition looked at (if est is the stamp)
   vector<float> Cw, Cx; vector<u8> has, rclk;     // rclk: the record's work follows a clock edge in the fused partition
-  Engine(const Trace& t, const Param& a) : T(t), A(a), ph(t.nP), cross(t.nP), seen(t.nP, 0), ridx(t.nR), rstep(t.nR), lastR(t.nU, -1), firstI(t.nU), rclk(t.nR) {}
+  Engine(const Trace& t, const Param& a) : T(t), A(a), ph(t.nP), cross(t.nP), seen(t.nP, 0), ridx(t.nR), rstep(t.nR), lastR(t.nU, -1), firstI(t.nU), eck(t.nP), est(t.nP, 0), rclk(t.nR) {}
 
   static int kOf(const vector<int>& v, int p) { return 1 + int(std::lower_bound(v.begin(), v.end(), p) - v.begin()); }
 
@@ -170,20 +173,38 @@ struct Engine {
       if (part[T.src[x]] == P || ph[x] + 1 <= Z) continue;
       const int k = kOf(phases[P], std::max(ph[x], Z) + 1);
       act[P][k] |= T.mask[x]; roots[P][k].push_back(x); }
-    vector<int> stk;
-    for (int P = 0; P < K; P++) for (size_t k = 1; k < roots[P].size(); k++) {
-      stamp++; stk = roots[P][k];
+    vector<int> stk, early;
+    clash = 0;
+    for (int P = 0; P < K; P++) {
+      // what the clocks from other partitions clock here, also through gates of this partition, and at which phase
+      estamp++;
+      for (int i = 0; i < T.nCk; i++) if (T.ckPh[i] > Z && part[T.ckU[i]] == P) {
+        stamp++; stk.assign(T.ckC.begin() + T.ckCO[i], T.ckC.begin() + T.ckCO[i + 1]);
+        while (!stk.empty()) {
+          const int x = stk.back(); stk.pop_back();
+          if (seen[x] == stamp) continue;
+          seen[x] = stamp;
+          if (part[T.src[x]] == P) { for (int j = T.depO[x]; j < T.depO[x + 1]; j++) stk.push_back(T.dep[j]); continue; }
+          if (est[x] != estamp || eck[x] > T.ckPh[i]) { est[x] = estamp; eck[x] = T.ckPh[i]; }
+        }
+      }
+     for (size_t k = 1; k < roots[P].size(); k++) {
+      stamp++; stk = roots[P][k]; early.clear();
+      const int at = phases[P][k - 1];
       while (!stk.empty()) {
         const int x = stk.back(); stk.pop_back();
         if (seen[x] == stamp) continue;
         seen[x] = stamp;
         const int Q = part[T.src[x]];
         if (Q != P) {
-          if (ph[x] >= phases[P][k - 1]) continue;     // (changes later in the step: sampled at the next one)
+          if (ph[x] >= at) continue;                   // (changes later in the step: sampled at the next one)
+          if (est[x] == estamp && eck[x] > at) early.push_back(x);
           if (!applyIdx[P][x]) applyIdx[P][x] = k;
           wait[P][k].push_back({Q, ph[x] <= Z ? 0 : kOf(phases[Q], ph[x])});
         } else for (int i = T.depO[x]; i < T.depO[x + 1]; i++) stk.push_back(T.dep[i]);
       }
+      if (early.size() && between(part, P, at)) clash++;
+     }
     }
     // the first eval of a step: every message of earlier steps; publish costs per (sender eval, receiver)
     vector<std::set<std::array<int, 3>>> ch(K);          // (phase, receiver, clocks something): one channel each
@@ -212,6 +233,20 @@ struct Engine {
     evs.clear();
     for (int P = 0; P < K; P++) for (size_t k = 0; k < phases[P].size(); k++) evs.push_back({phases[P][k], P, (int)k + 1, act[P][k + 1]});
     std::sort(evs.begin(), evs.end(), [](const Ev& a, const Ev& b) { return a.ph != b.ph ? a.ph < b.ph : a.P < b.P; });
+  }
+
+  // An output at phase `at` of partition P follows a clock from another partition whose flops here run later in the step. To
+  // compute it, the clock has to be applied now, which runs them too early. That is right only if nothing else arrives in
+  // between (as Split._schedule in tools/gsplit.py, which refuses the split otherwise).
+  bool between(const vector<int>& part, int P, int at) const {
+    for (int i = 0; i < T.nCk; i++) if (T.ckPh[i] == at && part[T.ckU[i]] == P) return false;    // (clocked logic runs at that phase anyway)
+    int late = 0;
+    for (int x = 0; x < T.nP; x++) if (est[x] == estamp && seen[x] == stamp && ph[x] < at) late = std::max(late, eck[x]);
+    for (int x = 0; x < T.nP; x++) {
+      if (!cross[x] || part[T.src[x]] == P || ph[x] < at || ph[x] >= late || (est[x] == estamp && eck[x] >= late)) continue;
+      for (int i = T.rdO[x]; i < T.rdO[x + 1]; i++) if (part[T.rd[i]] == P) return true;
+    }
+    return false;
   }
 
   // replays every stride-th window, from window `off` on
@@ -313,7 +348,7 @@ struct Engine {
     }
     R.wall = total / nc;
     double sum = 0; for (int P = 0; P < K; P++) { R.busy[P] /= nc; R.idle[P] /= nc; R.evals_t[P] /= nc; R.nev[P] /= nc; sum += R.busy[P]; if (detail) for (auto& v : R.per[P]) v /= nc; }
-    R.bal = sum / K; R.msgs = nmsg; for (double& x : R.unit) x /= nc;
+    R.bal = sum / K; R.msgs = nmsg; R.clash = clash; for (double& x : R.unit) x /= nc;
     for (int P = 0; P < K; P++) R.evals += phases[P].size() + 1;
     return R;
   }
@@ -364,7 +399,7 @@ struct Quick {
   }
 };
 
-static double objective(const Result& r) { return r.wall + 0.05 * r.bal; }
+static double objective(const Result& r) { return (r.wall + 0.05 * r.bal) * (1 + r.clash); }
 
 static void canon(vector<int>& p, const vector<int>& fix) {
   for (int f : fix) if (f >= 0) return;
@@ -389,7 +424,7 @@ int main(int argc, char** argv) {
   };
   for (int i = 3; i < argc; i++) set(argv[i]);
   auto show = [&](const vector<int>& p, const Result& r) {
-    printf("{\"wall\": %.1f, \"bal\": %.1f, \"msgs\": %d, \"evals\": %d, \"busy\": [", r.wall, r.bal, r.msgs, r.evals);
+    printf("{\"wall\": %.1f, \"bal\": %.1f, \"msgs\": %d, \"evals\": %d, \"clash\": %d, \"busy\": [", r.wall, r.bal, r.msgs, r.evals, r.clash);
     for (int P = 0; P < A.K; P++) printf("%s%.1f", P ? ", " : "", r.busy[P]);
     printf("], \"evt\": ["); for (int P = 0; P < A.K; P++) printf("%s%.1f", P ? ", " : "", r.evals_t[P]);
     printf("], \"nev\": ["); for (int P = 0; P < A.K; P++) printf("%s%.2f", P ? ", " : "", r.nev[P]);

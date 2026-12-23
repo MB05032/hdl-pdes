@@ -82,30 +82,38 @@ class Regroup:
         b = b[i + len(PRO):]
         b = re.sub(r"^#ifdef VL_DEBUG\n.*?^#endif.*?\n", "", b, flags=re.S | re.M)
         src = N.Src(b)
-        st = src.statements(0, len(b))
-        loc = {}
-        n = 0
-        for x, y in st:                          # (declarations come first)
+        loc, rest = {}, []
+        for x, y in src.statements(0, len(b)):   # (declarations come first, in 5.032 each with an initialization after it)
             q = LOCAL.fullmatch(b[x:y])
-            if not q:
-                break
-            loc[q.group(2)] = q.group(1)
-            n += 1
-        for x, y in st[n:]:
-            if LOCAL.fullmatch(b[x:y]):
-                raise ValueError(f"{fn}: declaration among statements")
+            if q:
+                loc[q.group(2)] = q.group(1)
+            else:
+                rest.append(b[x:y])
         if loc:
             for q, t in loc.items():
                 self.decl[f"__Vgl{k}__{q}"] = t
-            lo = st[n][0] if n < len(st) else len(b)
-            b = IDENT.sub(lambda q: f"vlSelfRef.__Vgl{k}__{q.group(0)}" if q.group(0) in loc else q.group(0), b[lo:])
+            b = IDENT.sub(lambda q: f"vlSelfRef.__Vgl{k}__{q.group(0)}" if q.group(0) in loc else q.group(0), "\n".join(rest))
             src = N.Src(b)
-            st = src.statements(0, len(b))
-            n = 0
         out = []
-        for x, y in st[n:]:
+        for x, y in src.statements(0, len(b)):
             self.cut(src, x, y, (), out)
-        return out
+        return self.live(out, {f"__Vgl{k}__{q}" for q in loc}) if loc else out
+
+    def live(self, its, mine):
+        """The items without those that only give the locals `mine` values that nothing reads: 5.032 sets every local to 0 first,
+        and most are overwritten before they are used."""
+        def words(x, i):
+            n, _ = self.shape(x)
+            return {(x, j) for j in range(n)} if n and i is None else {(x, i)}
+        dead, out = set().union(*(words(x, None) for x in mine)), []
+        for it in reversed(its):                 # dead: what will be overwritten before it is read (or never read) from here on
+            if it.W and it.W <= mine and all(words(x, i) <= dead for x, i, _ in it.M):
+                continue
+            if not it.conds:
+                dead.update(*(words(x, i) for x, i, m in it.K if m is None and x in mine))
+            dead.difference_update(*(words(x, i) for x, i in it.old))
+            out.append(it)
+        return out[::-1]
 
     def effects(self, src, x, y):
         """(members read, members written) by the statement s[x:y]"""

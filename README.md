@@ -117,14 +117,13 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
      what it waits for. Simulated annealing on these replays looks for the least time per cycle. Nothing
      is compiled for it.
   4. *Check.* The best candidates are built, compared with monolithic Verilator over the whole measured
-     window, and timed. The time every unit takes where it now runs corrects the model, and the search
-     runs again. The trace run of step 2 is compared the same way: with every unit a partition, it is the
+     window, and timed. The time that each partition spends in evals corrects the costs of its units, and the
+     search runs again. The trace run of step 2 is compared the same way: with every unit a partition, it is the
      hardest split of the design there is.
 - **Partitions are module instances** (`inst:` specs; `tools/ipart.py` and `tools/autopart.py` are the
-  earlier partitioners). The
-  coarsest instances that lie in one partition are compiled from the original Verilog. Only the glue
-  above them is flattened, and combinational glue moves to the partitions of the registers it feeds,
-  replicated when it feeds several.
+  earlier partitioners). The coarsest instances that lie in one partition are compiled from the original
+  Verilog. Only the glue above them is flattened, and combinational glue moves to the partitions of the
+  registers it feeds, replicated when it feeds several.
 - **Boundary analysis** (`tools/gsplit.py`). Each output bit's support is traced per bit through the
   instance hierarchy, and per bit through word-wide logic, adders, muxes and memory read ports. The
   support covers the clocks of the flops in the bit's fan-in, combinational paths through other
@@ -136,7 +135,8 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   - *Loopback:* a clock a partition derives for its own logic is cut and fed back through a channel
     to that same partition.
   - *Expansion:* a clock manager that clocks its own registers with its divided clocks is expanded.
-  - *Duplication:* a flop-free clock mux is copied into the partitions that use it.
+  - *Duplication:* a flop-free clock mux, or the latch and the AND gate of a clock gate that is flattened,
+    is copied into the partitions that use it.
 - **Verilator version** (`HDLPDES_VERILATOR`, default the `verilator` on the path). A build with
   another Verilator gets a directory of its own (suffix `_v<version>`). The runtime and both
   post-processing passes handle the code of 5.032 and of master (3dd6e3d, 5.055-devel). They are
@@ -169,6 +169,9 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
     neighbours arrive in phases, and Verilator evaluates all logic behind the inputs every time. The gate
     knows which ports each eval is about to publish. Between two clock edges it runs only the functions
     behind those. The rest stays marked and runs when an eval needs it, at the latest before the next edge.
+  - *Loops.* Where Verilator sees a combinational loop, mostly one that no single bit closes, it cuts it at a
+    variable and repeats the logic until that variable stays the same. The gate then repeats only the functions
+    that depend on it.
   - The gate state lives in Verilator's root object, so checkpoints and shared partition classes
     carry it.
 - **Functions by activity** (`tools/regroup.py`, for specs with a `rates` key; the automatic ones have it).
@@ -178,8 +181,10 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   again: the logic that runs nearly always, and clusters per instance for the rest.
 - **Exactness check.** `gsplit.py xcheck` compares every primary output of every cycle with
   monolithic Verilator, and `autosplit.py` does that for every split before it times it: a simulation that
-  has gone astray is often a fast one. A split whose boundary signals form a combinational loop within one
-  phase cannot run conservatively, and the build refuses it.
+  has gone astray is often a fast one. The outputs of a chip show little of what goes on inside, so
+  `xcheck --state` (`tools/statecheck.py`) also compares the registers and memories at the end of the run, by
+  their hierarchical names, and `autosplit.py` does that for the split it returns. A split whose boundary
+  signals form a combinational loop within one phase cannot run conservatively, and the build refuses it.
 
 ## Cross-partition messaging
 
@@ -546,6 +551,7 @@ Most options are environment variables, read when the split is generated or when
 | `HDLPDES_ICOGATE=0` | disable change-gated ico (on by default with 5.032, off with 5.050 and later) |
 | `HDLPDES_NBAGATE=1` (or `a,b,…`, `auto`) | change-gated functions. At build time: a separate `_gated` build whose single-threaded partitions get both evaluation paths. At run time, for all partitions or per partition: 0 off, 1 adaptive, 2 and 3 every function ungated or gated, 4 adaptive without Verilator's own code, 5 a test that changes mode every few evals; `auto` is the choice `profile` saved |
 | `HDLPDES_FNSTAT=file` | gated builds: every partition writes `file.<p>`, the runs and the time of each function |
+| `HDLPDES_EVALS=1`, `2` | monolithic Verilator: evaluate a falling clock edge and the data inputs that change with it together or one after the other. Default: together, if the model is triggered by rising edges of input clocks only |
 | `HDLPDES_PROF=1` | per-partition eval cost, evals per cycle, idle time, per-channel message and change counts |
 | `HDLPDES_PROCS=a,b,…` | map partitions to processes connected over TCP |
 | `HDLPDES_OPT=1` (`_OPT_D`, `_OPT_MAXSTATE`) | optimistic execution with checkpoint and rollback |
@@ -609,6 +615,9 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL simulati
 | `systolic8`, `systolic16` | `designs/rtl` | output-stationary systolic MAC arrays, one flat module |
 | `mesh16` | `designs/rtl` | `systolic16` with every processing element an instance: 256 equal small instances |
 | `regbank` | `designs/rtl` | register banks behind address decoders, for the regression: the one-hot tables of Verilator 5.050 and later |
+| `clkgate` | `designs/rtl` | four small tiles behind clock gates that have a synchronizer inside, for the regression |
+| `loops` | `designs/rtl` | a chain of tiles whose buses depend on other bits of themselves, for the regression: logic that Verilator settles in a loop |
+| `twodrv` | `designs/rtl` | two blocks joined by nets with a constant as a second driver, for the regression |
 | `c910` | XuanTie C910 from RTLMeter (fetched) + `tools/gen_rtlmeter.py` | two out-of-order RV64GC cores, L2, PLIC, AXI, memory; one core runs CoreMark. Held out: no option or heuristic was chosen for it |
 | `c906` | XuanTie C906, likewise | one in-order RV64GCV core with caches, PLIC, AXI, memory, running CoreMark. Held out as well |
 | `piton4` | OpenPiton with Ariane (CVA6) cores, likewise | mesh of 2×2 tiles: an RV64GC core, private caches, a slice of the shared L2 and three routers in each; memory and I/O in a second clock domain behind asynchronous FIFOs; all four cores run Dhrystone. Held out as well |
@@ -628,6 +637,7 @@ tools/autosplit.py, autosplit.cpp   automatic partitioning: units, trace, search
 tools/icogate.py  change-gated ico rewrite of Verilator's generated C++
 tools/nbagate.py  change-gated logic functions: rewrite of Verilator's generated C++
 tools/regroup.py  cuts Verilator's functions by activity and instance, for nbagate.py
+tools/statecheck.py   compares all registers and memories of a split with those of monolithic Verilator (xcheck --state)
 tools/            ipart.py, autopart.py, cdcmap.py, activity.py, costs.py, costmodel.py, costdata.py,
                   search.py, procmap.py (partitioning and cost models); gen_ot.py, ot_workload.py,
                   gen_rocket.py, gen_rtlmeter.py, gen_mdsoc.py, gen_clksoc.py (designs); verilator_ref.py (monolithic
