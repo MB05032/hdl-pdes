@@ -97,9 +97,11 @@ def earlgrey(out, quick):
         for size, n in ((1, 30000), (4, 15000), (16, 6000)):       # evaluations, checkpoints and rollbacks take size times as long
             to, d = start + (600 if quick else n), dict(TW_DIL=size)
             runs = [Run("one machine (tool)", "x4ap", to, **wait)] if size == 1 else []
-            runs += [Run("one machine", "x4ap", to, **d, **wait)]
+            runs += [Run("one machine", "x4ap", to, **d, **wait), Run("one machine", "x4cp", to, TW_THR="0011", **d, **wait)]
             for link in LINKS:
-                w = dict(TW_RX_US=60, TW_W=124, TW_FLUSH={1: 31, 4: 4, 16: 1}[size]) if link[0] == "T" else dict(TW_W=32)
+                w = dict(TW_W=32)
+                if link[0] == "T":                                 # the best of the windows and frame sizes tried
+                    w = dict(TW_RX_US=60, **(dict(TW_W=124, TW_FLUSH=31) if size == 1 and workload == "base" else dict(TW_W=32, TW_FLUSH=4)))
                 for split in ("x4ap", "x4cp"):
                     runs += [Run("waiting", split, to, link, **d, **wait), Run("prediction", split, to, link, **d, **w, **spec)]
             measure(out, "earlgrey", workload, size, start, reps, runs)

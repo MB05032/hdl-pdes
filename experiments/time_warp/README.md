@@ -48,6 +48,7 @@ Settings (environment): `TW_W` window in cycles (0: wait for everything), `TW_LO
 `TW_THR=0011` thread of each partition, `TW_LAT_US` and `TW_GBPS` emulated link, `TW_NET` TCP, `TW_FLUSH` cycles between frames,
 `TW_RX_US` time between socket polls, `TW_DIL` slows all model work down (a larger design), `TW_FROM` first measured cycle, `TW_HASH`
 prints a hash of the final state of each partition, `TW_STATS` prints counters. `HDLPDES_NBAGATE=1,1,1,0` gates partitions 0-2.
+`HDLPDES_TMAP` in some records is `TW_THR` for the tool's runtime, which was patched for those runs.
 
 ## Exactness
 

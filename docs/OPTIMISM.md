@@ -1,8 +1,8 @@
 # What optimism is worth
 
-Assessment of 2026-12-22, by measurement. *Prediction* here means optimistic synchronization: a partition
-guesses a boundary message that has not arrived, runs ahead, and rolls back if the guess was wrong.
-*Waiting* is the conservative runtime of `tools/gsplit.py`.
+Assessment of 2026-12-22 and 23, by measurement. *Prediction* here means optimistic synchronization: a
+partition guesses a boundary message that has not arrived, runs ahead, and rolls back if the guess was
+wrong. *Waiting* is the conservative runtime of `tools/gsplit.py`.
 
 ## Verdict
 
@@ -16,14 +16,14 @@ or one machine alone.
 
 | ratio | Earl Grey `base` | Earl Grey `crypto` | Rocket |
 |---|---|---|---|
-| below 1 | 1.28× | 0.65× | 0.85× |
-| 1 to 10 | 1.42–1.50× | 1.18–1.33× | 0.88–1.05× |
-| 10 to 30 | 1.14–1.39× | 0.94–1.06× | 0.89–1.04× |
-| above 30 | 1.03–1.29× | 0.91–0.98× | 0.85× |
+| below 1 | 1.28× | 0.78× | 0.85× |
+| 1 to 10 | 1.41–1.50× | 1.18–1.28× | 0.88–1.05× |
+| 10 to 30 | 1.17–1.46× | 0.94–1.10× | 0.89–1.04× |
+| above 30 | 1.06–1.29× | 0.92–0.98× | 0.85× |
 
 - Below 10, the second machine brings little or nothing without prediction.
-- Above 30, most of the delay hides behind the computing. Prediction gains 3–29% on `base`. On `crypto`,
-  where it guesses wrong more often, it loses 2–9%.
+- Above 30, most of the delay hides behind the computing. Prediction gains 6–29% on `base`. On `crypto`,
+  where it guesses wrong more often, it loses 2–8%.
 - Designs big enough to need a second machine take hundreds of µs per cycle, for example about 350 µs for
   a XiangShan-size core on 8 threads (estimated from [GSIM](https://arxiv.org/html/2508.02236v1)). Over
   plain TCP they sit between 1 and 30, on a 6 µs link above 30.
@@ -33,19 +33,19 @@ or one machine alone.
 
 |  | `base` | `crypto` |
 |---|---|---|
-| TCP, waiting | 0.20 / 0.60 / 1.00 | 0.24 / 0.73 / 1.23 |
-| TCP, prediction | 1.28 / 1.42 / 1.39 | 0.65 / 1.24 / 1.31 |
-| 11 µs link, waiting | 0.76 / 1.31 / 1.40 | 0.88 / 1.54 / 1.65 |
-| 11 µs link, prediction | 1.43 / 1.64 / 1.67 | 1.33 / 1.56 / 1.55 |
-| 6 µs link, waiting | 1.00 / 1.40 / 1.44 | 1.15 / 1.64 / 1.66 |
-| 6 µs link, prediction | 1.50 / 1.80 / 1.68 | 1.36 / 1.61 / 1.58 |
+| TCP, waiting | 0.20 / 0.60 / 1.00 | 0.23 / 0.69 / 1.23 |
+| TCP, prediction | 1.28 / 1.41 / 1.46 | 0.78 / 1.19 / 1.36 |
+| 11 µs link, waiting | 0.76 / 1.30 / 1.56 | 0.85 / 1.45 / 1.65 |
+| 11 µs link, prediction | 1.45 / 1.72 / 1.76 | 1.28 / 1.46 / 1.55 |
+| 6 µs link, waiting | 1.00 / 1.38 / 1.59 | 1.11 / 1.54 / 1.66 |
+| 6 µs link, prediction | 1.50 / 1.78 / 1.68 | 1.31 / 1.51 / 1.58 |
 
-For the larger designs the 6 µs link alone brings 1.40–1.66×, prediction over TCP alone 1.24–1.42×. The
+For the larger designs the 6 µs link alone brings 1.38–1.66×, prediction over TCP alone 1.19–1.46×. The
 link helps every workload and needs no rollback.
 
 **So:** do not build prediction into the tool now. If a second machine is wanted, get the delay down and
 use the waiting runtime. It breaks even at a one-way delay of about a tenth of the design's time per
-cycle, and has most of its gain (1.4–1.6×) at a thirtieth. For 350 µs per cycle that is about 12 µs,
+cycle, and has most of its gain (1.4–1.5×) at a thirtieth. For 350 µs per cycle that is about 12 µs,
 which a lean driver on a gigabit card reaches. Prediction is the second step, for links where that is
 impossible. The prototype stays in `experiments/time_warp/`.
 
@@ -58,8 +58,9 @@ impossible. The prototype stays in `experiments/time_warp/`.
   number is the mean of two runs of the faster split. Runs disturbed by other processes were repeated.
 - Prediction is a Time Warp prototype in its best variant: it predicts messages from the other machine
   and waits for messages from its own.
-- "One machine" is a split on two cores. At the original size it uses the tool's own runtime, which is
-  faster than the prototype's.
+- "One machine" is the faster of the same splits on two cores, with the best assignment of partitions to
+  cores that was tried. At the original size it uses the tool's own runtime, which is faster than the
+  prototype's.
 - "4 times the size" means that every evaluation, checkpoint and rollback takes four times as long.
   Messages stay the same.
 - All runs of a split end in the same model state, whichever way they synchronize.
@@ -78,35 +79,35 @@ What the delays stand for:
 µs per simulated cycle, and in brackets the speed relative to one machine. *Value* is the time of the
 best alternative over the time with prediction.
 
-At the original size (one machine: `base` 44.9 µs, `crypto` 55.1 µs):
+At the original size (one machine: `base` 44.9 µs, `crypto` 53.1 µs):
 
 | link | `base`: waiting | prediction | value | `crypto`: waiting | prediction | value |
 |---|---|---|---|---|---|---|
-| none | 32.9 (1.37×) | 28.9 (1.56×) | 1.14× | 36.6 (1.50×) | 38.8 (1.42×) | 0.94× |
-| 2 µs | 34.7 (1.29×) | 30.5 (1.47×) | 1.14× | 37.9 (1.45×) | 40.2 (1.37×) | 0.94× |
-| 6 µs, 1 Gbit/s | 45.0 (1.00×) | 29.9 (1.50×) | 1.50× | 48.0 (1.15×) | 40.5 (1.36×) | 1.18× |
-| 11 µs, 1 Gbit/s | 58.9 (0.76×) | 31.4 (1.43×) | 1.43× | 62.7 (0.88×) | 41.4 (1.33×) | 1.33× |
-| TCP + 50 µs | 224.1 (0.20×) | 35.0 (1.28×) | 1.28× | 230.6 (0.24×) | 85.2 (0.65×) | 0.65× |
+| none | 32.9 (1.37×) | 28.9 (1.56×) | 1.14× | 36.6 (1.45×) | 38.8 (1.37×) | 0.94× |
+| 2 µs | 34.7 (1.29×) | 29.8 (1.51×) | 1.17× | 37.9 (1.40×) | 40.2 (1.32×) | 0.94× |
+| 6 µs, 1 Gbit/s | 45.0 (1.00×) | 29.9 (1.50×) | 1.50× | 48.0 (1.11×) | 40.5 (1.31×) | 1.18× |
+| 11 µs, 1 Gbit/s | 58.9 (0.76×) | 31.0 (1.45×) | 1.45× | 62.7 (0.85×) | 41.4 (1.28×) | 1.28× |
+| TCP + 50 µs | 224.1 (0.20×) | 35.0 (1.28×) | 1.28× | 230.6 (0.23×) | 67.7 (0.78×) | 0.78× |
 
-At 4 times the size (one machine: `base` 184.1 µs, `crypto` 228.1 µs):
+At 4 times the size (one machine: `base` 182.2 µs, `crypto` 213.9 µs):
 
 | link | `base`: waiting | prediction | value | `crypto`: waiting | prediction | value |
 |---|---|---|---|---|---|---|
-| none | 112 (1.64×) | 102 (1.80×) | 1.10× | 133 (1.71×) | 141 (1.62×) | 0.95× |
-| 2 µs | 121 (1.52×) | 111 (1.66×) | 1.09× | 134 (1.71×) | 146 (1.56×) | 0.91× |
-| 6 µs, 1 Gbit/s | 132 (1.40×) | 102 (1.80×) | 1.29× | 139 (1.64×) | 142 (1.61×) | 0.98× |
-| 11 µs, 1 Gbit/s | 140 (1.31×) | 112 (1.64×) | 1.25× | 148 (1.54×) | 146 (1.56×) | 1.01× |
-| TCP + 50 µs | 304 (0.60×) | 129 (1.42×) | 1.42× | 311 (0.73×) | 184 (1.24×) | 1.24× |
+| none | 112 (1.62×) | 102 (1.78×) | 1.10× | 133 (1.60×) | 141 (1.52×) | 0.95× |
+| 2 µs | 121 (1.50×) | 106 (1.71×) | 1.14× | 134 (1.60×) | 146 (1.46×) | 0.92× |
+| 6 µs, 1 Gbit/s | 132 (1.38×) | 102 (1.78×) | 1.29× | 139 (1.54×) | 142 (1.51×) | 0.98× |
+| 11 µs, 1 Gbit/s | 140 (1.30×) | 106 (1.72×) | 1.32× | 148 (1.45×) | 146 (1.46×) | 1.01× |
+| TCP + 50 µs | 304 (0.60×) | 129 (1.41×) | 1.41× | 311 (0.69×) | 180 (1.19×) | 1.19× |
 
 At 16 times the size (one machine: `base` 716.5 µs, `crypto` 883.4 µs):
 
 | link | `base`: waiting | prediction | value | `crypto`: waiting | prediction | value |
 |---|---|---|---|---|---|---|
 | none | 465 (1.54×) | 431 (1.66×) | 1.08× | 535 (1.65×) | 556 (1.59×) | 0.96× |
-| 2 µs | 445 (1.61×) | 433 (1.65×) | 1.03× | 527 (1.68×) | 562 (1.57×) | 0.94× |
-| 6 µs, 1 Gbit/s | 498 (1.44×) | 425 (1.68×) | 1.17× | 533 (1.66×) | 559 (1.58×) | 0.95× |
-| 11 µs, 1 Gbit/s | 513 (1.40×) | 430 (1.67×) | 1.19× | 536 (1.65×) | 569 (1.55×) | 0.94× |
-| TCP + 50 µs | 719 (1.00×) | 515 (1.39×) | 1.39× | 717 (1.23×) | 674 (1.31×) | 1.06× |
+| 2 µs | 445 (1.61×) | 405 (1.77×) | 1.10× | 527 (1.68×) | 562 (1.57×) | 0.94× |
+| 6 µs, 1 Gbit/s | 451 (1.59×) | 425 (1.68×) | 1.06× | 533 (1.66×) | 559 (1.58×) | 0.95× |
+| 11 µs, 1 Gbit/s | 460 (1.56×) | 408 (1.76×) | 1.13× | 536 (1.65×) | 569 (1.55×) | 0.94× |
+| TCP + 50 µs | 719 (1.00×) | 491 (1.46×) | 1.46× | 717 (1.23×) | 652 (1.36×) | 1.10× |
 
 - Prediction hardly depends on the delay as long as it guesses well. On `crypto` over TCP it loses to one
   machine at the original size, because every wrong guess costs a round trip.
@@ -127,7 +128,7 @@ All five workloads at the original size over TCP, in thousand cycles/s (cycles 1
 
 T is the time per cycle on one machine, L the one-way delay.
 
-- Two machines need about 0.65 · T for the computing (Earl Grey: 0.58–0.73).
+- Two machines need about 0.65 · T for the computing (Earl Grey: 0.61–0.73).
 - Waiting adds up to 3 · L, because a cycle crosses the link three times. Part of that hides behind the
   computing. So the second machine starts to pay at T ≈ 10 · L.
 - Prediction removes the L term and changes the computing part by −12% to +6%. (It can gain there because
@@ -221,14 +222,15 @@ has little left to win.
   other down by 3% (`base`) and 9% (`crypto`), so real machines would do a little better than shown.
 - The one-machine run puts a split made for four cores on two. Judged by the best one-core program, a
   split made for two cores could be up to 17% faster. All speeds relative to one machine would drop by
-  that much, and so would the value of prediction at ratios below 10.
+  that much, and so would the value of prediction at ratios below 10. At 16 times the size only one
+  assignment of partitions to cores was measured. On `crypto` another one was 6% faster at 4 times the
+  size.
 - The prototype's runtime is 13–15% slower than the tool's at the original size. That counts against both
   waiting and prediction.
 - Larger designs are emulated by slowing the models down. A real one also has wider cuts and other
   activity.
-- The prototype's TCP settings (window, frame size) were chosen at the original size, and prediction on
-  split x4cp was measured only at 6 µs. Both are still being checked. They could speed up prediction for
-  larger designs.
+- The same configuration differs by up to 5% between sessions, and prediction on `crypto` over TCP by up
+  to 15%. TCP window and frame size were chosen from a handful of settings per size.
 - Two workloads of one design, and Rocket. Two machines only.
 
 ## What would change the verdict

@@ -1192,7 +1192,7 @@ results compared at the transaction level.
       waiting over the same link, or leaving the second machine off. Against the better of the two,
       prediction reaches up to 1.5× if one machine needs 1 to 10 link delays per simulated cycle, and
       0.9–1.3× above 30. For designs larger than Earl Grey, a link with 6 µs one way (a lean driver
-      on gigabit cards) brings more than prediction over TCP, so the link comes first.
+      on gigabit cards) brings as much as prediction over TCP or more, so the link comes first.
   - *Next.*
     - Gate per function or switch at run time by measured idleness, so that one setting
       serves both busy and sleeping workloads.
