@@ -3,12 +3,17 @@ as RTLIL, Yosys' own text format.
 
 Yosys' JSON reader makes an object of some 160 bytes for every bit of every connection: 11 GB for the 72 million of four
 OpenPiton tiles cut into units. Python's makes an integer of 32 bytes for each of them.
+
+Yosys' RTLIL reader starts a token over whenever it has read another 8 KB of it: the contents of a memory of one megabyte
+take 25 seconds. The steps that only move cells need not see them: dump() writes a name instead, and load() puts them back.
 """
 import array
 import json
 import sys
 
 _ESC = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\t": "\\t"}
+LONG = 1 << 16                               # digits of a long constant
+_names, _long, _types = {}, {}, set()        # their names, the constants of these names, types of the cells that have any
 
 
 def load(path):
@@ -18,7 +23,13 @@ def load(path):
             v = self[s] = int(s)
             return v
     with open(path) as f:
-        return json.load(f, parse_int=Ints().__getitem__)
+        F = json.load(f, parse_int=Ints().__getitem__)
+    if _types:
+        for m in F["modules"].values():
+            for c in m["cells"].values():
+                if c["type"] in _types:
+                    c["parameters"].update((k, _long[v]) for k, v in c["parameters"].items() if v in _long)
+    return F
 
 
 def _id(s):
@@ -36,19 +47,28 @@ def _const(v):
     return '"' + "".join(_ESC.get(c, c if " " <= c < "\x7f" else "".join(f"\\{b:03o}" for b in c.encode())) for c in v) + '"'
 
 
-def dump(F, path):
+def _name(c, v):
+    "The name of a long constant in the cell c."
+    _types.add(c["type"])
+    n = _names.setdefault(v, f"long constant {len(_names)}")
+    _long[n] = v
+    return f'"{n}"'
+
+
+def dump(F, path, full=False):
     """Writes the design F. What read_rtlil makes of the file is what read_json would make of the JSON, created in the same
-    order (Yosys goes through its dictionaries backwards) and with the same names for nets that have none."""
+    order (Yosys goes through its dictionaries backwards) and with the same names for nets that have none. Unless full is
+    set, long constants of Yosys' own cells are names, for load() in this process."""
     auto = 0
     with open(path, "w") as f:
         for mn, m in reversed(F["modules"].items()):
             if m.get("memories") or m.get("processes"):
                 sys.exit(f"module {mn} has memories or processes: they have to be cells")
-            auto = _module(f, mn, m, auto)
+            auto = _module(f, mn, m, auto, full)
         f.write(f"autoidx {auto + 1}\n")
 
 
-def _module(f, mn, m, auto):
+def _module(f, mn, m, auto, full):
     ports, nets, cells = m.get("ports", {}), m.get("netnames", {}), m["cells"]
     lists = [v["bits"] for g in (ports, nets) for v in g.values()] + [v for c in cells.values() for v in c["connections"].values()]
     # where a net bit is found: number of the wire that stands for it (from 1) << 32 | position there
@@ -133,7 +153,8 @@ def _module(f, mn, m, auto):
     for cn, c in reversed(cells.items()):
         attributes(c, C)
         C.append(f"  cell {_id(c['type'])} {_id(cn)}\n")
-        C.extend(f"    parameter {_id(k)} {_const(v)}\n" for k, v in reversed(c.get("parameters", {}).items()))
+        cut = LONG if c["type"][0] == "$" and not full else sys.maxsize
+        C.extend(f"    parameter {_id(k)} {_name(c, v) if isinstance(v, str) and len(v) > cut else _const(v)}\n" for k, v in reversed(c.get("parameters", {}).items()))
         C.extend(f"    connect {_id(k)} {signal(v)}\n" for k, v in reversed(c["connections"].items()))
         C.append("  end\n")
     M = []
