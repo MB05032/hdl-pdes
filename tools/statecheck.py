@@ -14,7 +14,9 @@ import costs
 import gsplit
 import verilator_ref as vr
 
-MEMBER = re.compile(r"^\s*(?:alignas\([\w:]+\)\s*)?(?:::)?(?:CData|SData|IData|QData|VlWide<\d+>|VlUnpacked<[^;]*>)\s*(?:/\*[^*]*\*/\s*)?(\w+);", re.M)
+# (of the ports the outputs: at the end of a run the inputs of a partition may wait for the last messages)
+MEMBER = re.compile(r"^\s*(?:alignas\([\w:]+\)\s*)?(?:(?:::)?(?:CData|SData|IData|QData|VlWide<\d+>|VlUnpacked<[^;]*>)\s*(?:/\*[^*]*\*/\s*)?|VL_OUT\w*\()(\w+)[;,]", re.M)
+SLICE = re.compile(r"(.+)\[(\d+):(\d+)\]")
 CHILD = re.compile(r"^\s*(V\w+)\*\s+(?:const\s+)?(\w+);", re.M)
 TABLE = r"""struct Var { unsigned o, s; };
 // a line per variable: its number, its size, its value (or a hash of it, above 64 bytes)
@@ -28,74 +30,116 @@ static void put(FILE* f, int i, const Var* v, unsigned n, const void* base) {
 """
 
 
+def members(text):
+    """The variables that a class of a Verilated model declares: {name: how to get at it}. (Newer versions put the ports of a
+    design into a struct with a name.)"""
+    named = [(m.start(1), m.end(1), m[2] + ".") for m in re.finditer(r"struct \{([^{}]*)\}\s*(\w+);", text)]
+    return {m[1]: next((n for a, b, n in named if a <= m.start() < b), "") + m[1] for m in MEMBER.finditer(text)}
+
+
 def nice(x):
     """Verilator's name of a signal as it is written in Verilog."""
     x = re.sub(r"\b__PVT__", "", x).replace("__DOT__", ".").replace("__BRA__", "[").replace("__KET__", "]")
-    return re.sub(r"__0([0-9A-F]{2})", lambda m: chr(int(m[1], 16)), x)
+    return re.sub(r"__0([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)), x)
 
 
 class Registers:
-    """What the design keeps from one clock edge to the next: its flip-flops and memories, by instance path and signal."""
+    """What the design keeps from one clock edge to the next: its flip-flops and memories. A bit of a flip-flop is (instance path,
+    net in its module)."""
 
     def __init__(self, design):
-        tree, local, self.bits, self.total = costs.Tree(design), {}, {}, 0
+        tree = costs.Tree(design)
+        self.mod, self.local, self.total, self.memo = tree.mod, {}, 0, {}
         for m in set(tree.mod.values()):
-            q, mem = set(), {}
-            for c in tree.H[m]["cells"].values():
+            q, mem, drv = set(), {}, {}
+            for cn, c in tree.H[m]["cells"].items():
                 if c["type"] == "$mem_v2":
                     x = c["parameters"]
                     mem[x["MEMID"].lstrip("\\")] = int(x["SIZE"], 2) * int(x["WIDTH"], 2)
                 elif c["type"] in gsplit.SEQ_TYPES and "latch" not in c["type"]:   # (a latch follows its input, which may be put off)
                     q.update(x for x in c["connections"]["Q"] if isinstance(x, int))
-            nets, arr = {}, collections.defaultdict(list)
+                elif c["type"] in tree.H:
+                    sub = tree.H[c["type"]]["ports"]
+                    drv.update((x, (cn, sub[p]["bits"][i])) for p, v in c["connections"].items() if sub[p]["direction"] == "output"
+                               for i, x in enumerate(v) if isinstance(x, int) and i < len(sub[p]["bits"]))
+            nets, arr = {}, collections.defaultdict(dict)
             for nm, n in tree.H[m]["netnames"].items():
                 if not n.get("hide_name"):
-                    b = [None if x in ("0", "1", "x", "z") else x if x in q else -1 for x in n["bits"]]   # (-1: no register)
-                    nets[nm] = [None] * n.get("offset", 0) + (b[::-1] if n.get("upto") else b)
-                    if x := re.fullmatch(r"(.+)\[\d+\]", nm):
-                        arr[x[1]].append(b)
-            for nm, bs in arr.items():           # (an array that Verilator keeps in one piece)
-                nets.setdefault(nm, [x for b in bs for x in b])
-            nets = {nm: b for nm, b in nets.items() if any(x is not None and x >= 0 for x in b)}
-            local[m] = nets, mem, len(q) + sum(mem.values())
-        for P, m in tree.mod.items():
-            nets, mem, n = local[m]
-            self.total += n
-            pre = P + "." if P else ""
-            self.bits.update((pre + nm, (P, b)) for nm, b in nets.items())
-            self.bits.update((pre + nm, (P, n)) for nm, n in mem.items())
+                    nets[nm] = n["bits"], n.get("offset", 0), n.get("upto")
+                    if x := re.fullmatch(r"(.+)\[(\d+)\]", nm):
+                        arr[x[1]][int(x[2])] = n["bits"]
+            for nm, bs in arr.items():           # (an array that Verilator keeps in one piece: elements of 8, 16, 32, 64, 96... bits)
+                w = max(map(len, bs.values()))
+                w = next((s for s in (8, 16, 32, 64) if w <= s), -(-w // 32) * 32)
+                nets.setdefault(nm, ([x for i in sorted(bs) for x in bs[i] + ["0"] * (w - len(bs[i]))], 0, True))
+            self.local[m] = nets, mem, q, drv, {tuple(b) for b, *_ in nets.values() if q.issuperset(x for x in b if isinstance(x, int))}
+        for m in tree.mod.values():
+            self.total += len(self.local[m][2]) + sum(self.local[m][1].values())
 
-    def of(self, x):
-        """The register bits that a signal holds, or a part of one (x[7:0]): (instance, net bits), for a memory (instance, its
-        size); None if it is not made of registers alone."""
-        m = None if x in self.bits else re.fullmatch(r"(.+)\[(\d+):(\d+)\]", x)
-        P, b = self.bits.get(m[1] if m else x, (None, None))
-        if isinstance(b, list):
-            b = [y for y in (b[int(m[3]):int(m[2]) + 1] if m else b) if y is not None]
-            return (P, b) if b and min(b) >= 0 else None
-        return None if b is None or m else (P, b)
+    def _find(self, x, what):
+        "The instance and the entry in one of its tables of a name."
+        i = len(x)
+        while i >= 0:                            # (names may have dots of their own)
+            i = x.rfind(".", 0, i)
+            P, nm = (x[:i], x[i + 1:]) if i >= 0 else ("", x)
+            if P in self.mod and nm in self.local[self.mod[P]][what]:
+                return P, self.local[self.mod[P]][what][nm]
+        return None
 
-    def covered(self, names):
-        """How many register bits these signals hold."""
-        c = collections.defaultdict(set)
-        for x in names:
-            P, b = self.of(x)
-            c[P].update(b if isinstance(b, list) else [(x, i) for i in range(b)])
-        return sum(map(len, c.values()))
+    def memory(self, x):
+        "The size of the memory x in bits, or None."
+        at = self._find(x, 1)
+        return at and at[1]
+
+    def of(self, x, full=False):
+        """The flip-flops that the signal x holds, or a part of one (x[7:0]), from its lowest bit on (None: a constant). None if it
+        is not made of flip-flops alone, or if the simulator may not keep all of it: a net that joins several registers has
+        only the bits that something reads. full: this one is complete (a port)."""
+        if (x, full) not in self.memo:
+            m = None if self._find(x, 0) else SLICE.fullmatch(x)
+            at = self._find(m[1] if m else x, 0)
+            out = None
+            if at and not (m and at[1][2]):
+                P, (bits, off, _) = at
+                if m:
+                    bits = bits[int(m[3]) - off:int(m[2]) + 1 - off]
+                out = [self._driver(P, y) for y in bits]
+                Q = {o[0] for o in out if o}
+                if 0 in out or not Q or not (full or P in Q and len(Q) == 1 or
+                                             len(Q) == 1 and tuple(o and o[1] for o in out) in self.local[self.mod[min(Q)]][4]):
+                    out = None
+            self.memo[x, full] = out
+        return self.memo[x, full]
+
+    def _driver(self, P, y):
+        "The flip-flop that a net comes from: (instance, net), None for a constant, 0 if it is something else."
+        while isinstance(y, int):
+            _, _, q, drv, _ = self.local[self.mod[P]]
+            if y in q:
+                return P, y
+            if y not in drv:
+                return 0
+            cn, y = drv[y]
+            P = f"{P}.{cn}" if P else cn
+        return None
 
 
 def table(md, top, fn, want):
     """Writes the C++ source of `void FN(const void* root, FILE*)` for the Verilated model in the directory md, which prints
     the variables that `want` (a function of a member's path) says. Returns (file, their paths)."""
-    cls = {os.path.basename(h)[:-2]: open(h).read() for h in glob.glob(os.path.join(md, f"V{top}_*.h"))}
-    cls = {c: re.split(r"^\};", t, maxsplit=1, flags=re.M)[0] for c, t in cls.items() if re.search(r"^(?:class|struct)\b.*\b" + c + r"\b.*\{", t, re.M)}
+    cls = {}
+    for h in glob.glob(os.path.join(md, f"V{top}_*.h")):   # (other structs may precede the class of a file)
+        c = os.path.basename(h)[:-2]
+        if m := re.search(r"^(?:class|struct)\b[^;{]*\b" + c + r"\b[^;{]*\{.*?^\};", open(h).read(), re.M | re.S):
+            cls[c] = m[0]
     root = f"V{top}___024root"
     names, body, tabs = [], [], []
 
     def walk(c, expr, pre):
-        vs = [x for x in dict.fromkeys(MEMBER.findall(cls[c])) if want(pre + x)]
+        at = members(cls[c])
+        vs = [x for x in at if want(pre + x)]
         if vs:
-            tabs.append(f"static const Var v{len(tabs)}[] = {{" + ", ".join(f"{{offsetof({c}, {x}), sizeof({c}::{x})}}" for x in vs) + "};")
+            tabs.append(f"static const Var v{len(tabs)}[] = {{" + ", ".join(f"{{offsetof({c}, {at[x]}), sizeof((({c}*)0)->{at[x]})}}" for x in vs) + "};")
             body.append(f"  put(f, {len(names)}, v{len(tabs) - 1}, {len(vs)}, {expr});")
             names.extend(pre + x for x in vs)
         for sub, x in CHILD.findall(cls[c]):     # (modules that Verilator did not inline)
@@ -135,21 +179,9 @@ def dump(cmd, path):
     return out
 
 
-def kept(verilog, mn):
-    """Whether a member of a partition's model has the value of the signal it is named after. The module of the partition itself comes
-    from Yosys (the instances in it are the design's own source): a register that the design assigns in parts is several
-    registers there, and Verilator keeps the net that joins them only as far as something reads it. So of that module only
-    registers and inputs count."""
-    own = set(re.findall(r"^  (?:reg|input) (?:\[\d+:\d+\] )?(\w+)\b", open(verilog).read(), re.M))
-
-    def f(x):
-        x = x.split(mn + "__DOT__")[-1]
-        return "__DOT__" in x or x in own
-    return f
-
-
 def compare(sp, cycles, seed, ratios, threads):
-    """The registers of split sp and of monolithic Verilator after so many cycles. Prints the result, returns the names that differ."""
+    """The registers of split sp against those of monolithic Verilator after so many cycles, bit by bit. Prints the result, returns
+    the names that differ."""
     regs, d = Registers(sp.design), os.path.dirname(vr.build(sp.design, 1))
     ra = list(vr.ratio_args(sp.design, ratios))
     top = sp.design + "."
@@ -157,31 +189,56 @@ def compare(sp, cycles, seed, ratios, threads):
     def of(x):                                   # (monolithic model: its top module is part of the names)
         x = nice(x)
         return x[len(top):] if x.startswith(top) else x
-    f, names = table(d, sp.design, "hdlpdes_state", lambda x: regs.of(of(x)))
+    f, names = table(d, sp.design, "hdlpdes_state", lambda x: regs.memory(of(x)) or regs.of(of(x), "__DOT__" not in x))
     exe = os.path.join(d, "Vstate")
     link(exe, os.path.join(d, "tb.cpp"), [f], [d], [os.path.join(d, f"V{sp.design}__ALL.a")] + [os.path.join(d, x) for x in ("verilated.o", "verilated_threads.o") if os.path.exists(os.path.join(d, x))])
-    ref = dict(zip(map(of, names), dump([exe, str(cycles), str(seed), "-"] + ra, os.path.join(d, "state.txt"))[0]))
+    ref, bit = dict(zip(map(of, names), dump([exe, str(cycles), str(seed), "-"] + ra, os.path.join(d, "state.txt"))[0])), {}
+    for x, v in ref.items():
+        if "#" not in v and not regs.memory(x):
+            n = int(v.split()[1], 16)
+            bit.update((b, n >> i & 1) for i, b in enumerate(regs.of(x) or regs.of(x, True)) if b)
 
     ident = {p: sp.signal_names(p) for p in range(sp.k)}
-    clean = {p: (lambda x, f=ident[p]: nice(f(x) or "")) for p in range(sp.k)}
+
+    def own(p, x):                               # (a member of the partition's module itself, not of an instance in it)
+        return "__DOT__" not in x.split(sp.cls[p] + "__DOT__", 1)[-1]
+
+    def clean(p, x):                             # (what has no other name: a memory of a flattened block, which kept its own)
+        return nice(ident[p](x) or ("" if re.search(r"(^|__DOT__)(n|bp)\d+$", x) else x.split(sp.cls[p] + "__DOT__", 1)[-1]))
     tabs, var = [], {}
     for mn in dict.fromkeys(sp.cls.values()):
         ps = [p for p in range(sp.k) if sp.cls[p] == mn]
-        real = kept(os.path.join(sp.dir, mn + ".v"), mn)
-        f, var[mn] = table(os.path.join(sp.dir, f"obj_{mn}"), mn, f"V{mn}_state", lambda x: real(x) and any(regs.of(clean[p](x)) for p in ps))
+        # The module of the partition itself comes from Yosys (the instances in it are the design's own source): a register that
+        # the design assigns in parts is several registers there, and Verilator keeps the net that joins them only as far as
+        # something reads it. So of that module only registers, memories and outputs count
+        real = set(re.findall(r"^  (?:reg|output) (?:\[\d+:\d+\] )?\\?(\S+?)[ ;]", open(os.path.join(sp.dir, mn + ".v")).read(), re.M))
+        f, var[mn] = table(os.path.join(sp.dir, f"obj_{mn}"), mn, f"V{mn}_state", lambda x: any(
+            (nice(x.split(mn + "__DOT__")[-1]) in real or not own(p, x)) and (regs.memory(clean(p, x)) or regs.of(clean(p, x), own(p, x))) for p in ps))
         tabs.append(f)
     dirs = [os.path.join(sp.dir, f"obj_{mn}") for mn in var]
     exe = os.path.join(sp.dir, "Vstate")
     link(exe, os.path.join(sp.dir, "runtime.cpp"), tabs, dirs, [os.path.join(sp.dir, f"obj_{mn}", f"V{mn}__ALL.a") for mn in var] +
          [os.path.join(sp.dir, "vlrt", x) for x in ("verilated.o", "verilated_threads.o")])
-    got = collections.defaultdict(set)           # (a register that several partitions have a copy of: all of them)
+    seen, names, more, bad = set(), set(), 0, {}
     for p, vals in enumerate(dump([exe, str(cycles), str(seed), "-", str(threads)] + ra, os.path.join(sp.dir, "state.txt"))):
         for x, v in zip(var[sp.cls[p]], vals):
-            if regs.of(clean[p](x)):
-                got[clean[p](x)].add(v)
-    both = [x for x in ref if x in got]
-    bad = sorted(x for x in both if got[x] != {ref[x]})
-    print(f"{sp.design} [{os.path.basename(sp.dir)}]: after {cycles} cycles {len(both):,} registers and memories compared by name, "
-          + ("all equal" if not bad else f"{len(bad)} DIFFER: " + ", ".join(f"{x} ({' / '.join(v.split()[1] for v in sorted(got[x]))} instead of {ref[x].split()[1]})" for x in bad[:8]))
-          + f"; they hold {100 * regs.covered(both) / max(1, regs.total):.1f}% of the design's {regs.total:,} bits of state", flush=True)
-    return bad
+            nm = clean(p, x)
+            bs, size = regs.of(nm, own(p, x)), regs.memory(nm)
+            if size or bs and "#" in v:          # (by its name: a memory, or a long array)
+                if nm in ref:
+                    more += (size or sum(b is not None for b in bs)) * (nm not in names)
+                    names.add(nm)
+                    if v != ref[nm]:
+                        bad.setdefault(nm, (v, ref[nm]))
+            elif bs and any(b in bit for b in bs):
+                n = int(v.split()[1], 16)
+                seen.update(b for b in bs if b in bit)
+                names.add(nm)
+                if any(bit.get(b, n >> i & 1) != n >> i & 1 for i, b in enumerate(bs)):
+                    bad.setdefault(nm, (v, f"0 {sum(bit.get(b, 0) << i for i, b in enumerate(bs)):x}"))
+    print(f"{sp.design} [{os.path.basename(sp.dir)}]: after {cycles} cycles {len(names):,} registers and memories compared, "
+          + ("all equal" if not bad else f"{len(bad)} DIFFER: " + ", ".join(f"{x} ({v.split()[1]} instead of {r.split()[1]})" for x, (v, r) in sorted(bad.items())[:8]))
+          + f"; they hold {100 * (len(seen) + more) / max(1, regs.total):.1f}% of the design's {regs.total:,} bits of state", flush=True)
+    if regs.total and not names:                 # (a model that this file does not understand is no agreement)
+        return ["(nothing compared)"]
+    return sorted(bad)

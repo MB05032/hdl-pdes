@@ -142,6 +142,8 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   partitions, primary inputs and reset class. It gives each boundary bit a **phase** `(level, depth)`:
   - `level` is the derived-clock level of its driving flops;
   - `depth` is the number of combinational hops through other partitions in the same time step.
+- **Cut** (`tools/cut.py`). The flat netlist falls apart into one module per partition. A boundary port has the bits
+  that another partition reads and nothing else: eight cores that each drive a slice of one bus do not wait for each other.
 - **Derived clocks** (dividers, latch-based gates, run-time DFS dividers, clock muxes) may cross
   partitions. Three transformations keep each Verilator model from mixing levels in one `eval()`:
   - *Loopback:* a clock a partition derives for its own logic is cut and fed back through a channel
@@ -156,10 +158,14 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   partition has no place in this order, because it would tie nearly every channel to the reset logic. The run
   reports how many words such a reset changed one clock edge late, and `"exact_resets": true` in the spec
   makes resets signals like any other, if the split allows it.
+- **Before the first clock edge**, registers have the values their declarations give them, and logic in other
+  partitions follows those. The runtime builds the partitions again until the values they exchange agree.
 - **Verilator version** (`HDLPDES_VERILATOR`, default the `verilator` on the path). A build with
   another Verilator gets a directory of its own (suffix `_v<version>`). The runtime and both
   post-processing passes handle the code of 5.032 and of master (3dd6e3d, 5.055-devel). They are
-  written for 5.050 and later, but no release in between has been tried.
+  written for 5.050 and later, but no release in between has been tried. 5.032 gives a derived clock that is high from
+  the start an edge at time 0. If a register on that clock then samples one in another partition, the split takes the
+  value after that edge; newer versions have no such edge.
 - **Change-gated ico** (`tools/icogate.py`, Verilator 5.032 only). Verilator 5.032 reruns a model's whole
   input-combinational region on every `eval()`. The gate post-processes the generated C++ and slices
   the ico code per statement. Inputs whose forward cone is at most 1% of the region are "small". When
@@ -179,7 +185,8 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
     Values are laid out by the set of functions that write them, so a function's outputs are a few
     runs of 32-byte blocks. Writes to memories over 2 KB set a flag instead. The tables of one-hot
     decoders, which Verilator 5.050 and later clear and set entry by entry, count as changed when their
-    index does.
+    index does. A partition with a memory that is assigned in a long loop (a reset of more than 64 entries)
+    is not gated with these versions: they queue such assignments, which the pass does not follow.
   - The model measures itself, a few evals out of thousands. What only functions that run in nearly
     every eval read is not compared, they simply run again. If Verilator's own code is faster than
     all that, the model goes back to it until the next look. So one setting serves busy and sleeping
@@ -201,8 +208,8 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
 - **Exactness check.** `gsplit.py xcheck` compares every primary output of every cycle with
   monolithic Verilator, and `autosplit.py` does that for every split before it times it: a simulation that
   has gone astray is often a fast one. The outputs of a chip show little of what goes on inside, so
-  `xcheck --state` (`tools/statecheck.py`) also compares the registers and memories at the end of the run, by
-  their hierarchical names, and `autosplit.py` does that for the split it returns. A split whose boundary
+  `xcheck --state` (`tools/statecheck.py`) also compares the registers and memories at the end of the run, bit by
+  bit, and says how much of the design's state that covers. `autosplit.py` does that for the split it returns. A split whose boundary
   signals form a combinational loop within one phase cannot run conservatively, and the build refuses it.
 
 ## Cross-partition messaging
@@ -641,6 +648,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL simulati
 | `loops` | `designs/rtl` | a chain of tiles whose buses depend on other bits of themselves, for the regression: logic that Verilator settles in a loop |
 | `twodrv` | `designs/rtl` | two blocks joined by nets with a constant as a second driver, for the regression |
 | `clkmux`, `latein`, `softrst` | `designs/rtl` | for the regression: a value sampled between two of its changes in one time step, data inputs that change after a sampling clock edge, a reset in mid-run |
+| `corner` | `designs/rtl` | for the regression: registers with a start value and no reset, a derived clock that is high from the start, a three-state bus with drivers in two blocks, an output that is an input, an undriven one, memories with contents and with 301 write ports |
 | `c910` | XuanTie C910 from RTLMeter (fetched) + `tools/gen_rtlmeter.py` | two out-of-order RV64GC cores, L2, PLIC, AXI, memory; one core runs CoreMark. Held out: no option or heuristic was chosen for it |
 | `c906` | XuanTie C906, likewise | one in-order RV64GCV core with caches, PLIC, AXI, memory, running CoreMark. Held out as well |
 | `piton4` | OpenPiton with Ariane (CVA6) cores, likewise | mesh of 2×2 tiles: an RV64GC core, private caches, a slice of the shared L2 and three routers in each; memory and I/O in a second clock domain behind asynchronous FIFOs; all four cores run Dhrystone. Held out as well |
@@ -662,7 +670,8 @@ tools/icogate.py  change-gated ico rewrite of Verilator's generated C++
 tools/nbagate.py  change-gated logic functions: rewrite of Verilator's generated C++
 tools/regroup.py  cuts Verilator's functions by activity and instance, for nbagate.py
 tools/rtlil.py    writes netlists in Yosys' text format, which takes Yosys a fraction of the memory that JSON does
-tools/statecheck.py   compares all registers and memories of a split with those of monolithic Verilator (xcheck --state)
+tools/cut.py      cuts a flat netlist into one module per partition, with ports for the bits that others read
+tools/statecheck.py   compares the registers and memories of a split with those of monolithic Verilator (xcheck --state)
 tools/            ipart.py, autopart.py, cdcmap.py, activity.py, costs.py, costmodel.py, costdata.py,
                   search.py, procmap.py (partitioning and cost models); gen_ot.py, ot_workload.py,
                   gen_rocket.py, gen_rtlmeter.py, gen_mdsoc.py, gen_clksoc.py (designs); verilator_ref.py (monolithic

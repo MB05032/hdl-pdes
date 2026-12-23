@@ -68,6 +68,7 @@ GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threa
     ("regbank", "inst:designs/specs/regbank_2.json", 5000, "1,2", ""),        # decoders and memories, mostly idle (for the gate)
     ("loops", "inst:designs/specs/loops_3.json", 5000, "1,3", ""),            # logic that Verilator settles in a loop (for the gate)
     ("twodrv", "inst:designs/specs/twodrv_2.json", 5000, "1,2", ""),          # nets with a constant as a second driver
+    ("corner", "inst:designs/specs/corner_3.json", 5000, "1,3", ""),          # start values, a memory with contents, a three-state bus
     ("clkmux", "inst:designs/specs/clkmux_4.json", 5000, "1,4", ""),          # a switched clock, values sampled between two of their changes
     ("latein", "inst:designs/specs/latein_4.json", 3000, "1,4", "clk=1,clkb=2"),   # data inputs that change at the moment of a derived clock's edge
     ("softrst", "inst:designs/specs/softrst_3.json", 3000, "1,3", "", {"HDLPDES_EXACT_RESETS": "1"}),   # resets in mid-run
@@ -80,6 +81,7 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
     ("regbank", "2000:12000", "", "2"),
     ("clkgate", "2000:12000", "", "3"),
     ("loops", "2000:12000", "", "3"),
+    ("corner", "1000:11000", "", "2"),           # (merges the two drivers of its three-state bus)
     ("clkmux", "2000:12000", "", "3"),
     ("latein", "2000:12000", "clk=1,clkb=2", "2"),
     ("softrst", "500:6500", "", "2"),            # (finds out by itself that resets have to be followed exactly)
@@ -145,7 +147,7 @@ def main():
             out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsplit.py"), "xcheck", d, part,
                                   str(n), "--threads", th, "--state"] + (["--clock-ratio", r] if r else []),
                                  capture_output=True, text=True, env=env)
-            lines = [l for l in out.stdout.splitlines() if "monolithic" in l or "compared by name" in l]
+            lines = [l for l in out.stdout.splitlines() if "monolithic" in l or "registers and memories compared" in l]
             for line in lines or [f"{d} {part}: {(out.stdout + out.stderr).strip().splitlines()[-1:]}"]:
                 ok = out.returncode == 0 and ("MATCH" in line or "all equal" in line)
                 fails += not ok
@@ -161,7 +163,7 @@ def main():
             out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "autosplit.py"), "run", d, "--window", w, "--parts", k, "--tag", "_test",
                                   "--rounds", "2", "--effort", "10", "--top", "1", "--reps", "1"] + (["--clock-ratio", r] if r else []),
                                  capture_output=True, text=True)
-            lines = [l for l in out.stdout.splitlines() if "monolithic" in l or "compared by name" in l]
+            lines = [l for l in out.stdout.splitlines() if "monolithic" in l or "registers and memories compared" in l]
             for line in lines or [f"{d}: {(out.stdout + out.stderr).strip().splitlines()[-1:]}"]:
                 ok = out.returncode == 0 and ("MATCH" in line or "all equal" in line)
                 fails += not ok

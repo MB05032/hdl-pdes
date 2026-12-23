@@ -469,7 +469,7 @@ def analysed(design, spec, trace=False):
     None, but Together is raised if it is the unit-level split."""
     name = os.path.basename(spec).replace(".json", "")
     pk = os.path.join(os.path.dirname(spec), f"{name}{'_trace' if trace else ''}{vr.vtag()}.pkl")
-    deps = [spec, gsplit.__file__, gsplit.rtlil.__file__, costs.__file__] + gsplit.GATESRC + vr.sources(design)
+    deps = [spec, gsplit.__file__, gsplit.rtlil.__file__, gsplit.cut.__file__, costs.__file__] + gsplit.GATESRC + vr.sources(design)
     if gsplit.fresh(pk, deps):
         try:
             sp = pickle.load(open(pk, "rb"))
@@ -864,8 +864,8 @@ def assemble(sp, tg, windows, ratios):
         name, n = gsplit.Split.signal_names(sp, p), ln * len(range(2, count, 4))
         for x, c in zip(sp.gate.get(sp.cls[p], {}).get("rates", ()), recs[p][3].tolist()):
             y = name(x)
-            if y:
-                rates[y] = max(rates.get(y, 0.0), round(c / n, 5))
+            for z in {y, gsplit.whole_name(y)} if y else ():     # (another split may cut a bus into other parts)
+                rates[z] = max(rates.get(z, 0.0), round(c / n, 5))
     A = {k: np.array(v, np.float32 if k in ("rW", "rS") else np.int32) for k, v in A.items()}
     A.update(work=np.array(work, complex).reshape(-1, 4), cost=cost / cyc, rO=np.array(rO), step=np.cumsum(st), ev=np.array(ev),
              win=np.array(win), wcyc=np.array(wcyc), rates=rates, est=est_)
@@ -1426,9 +1426,9 @@ def cmd_check(a):
         q = subprocess.run(cmd + (["--clock-ratio", a.clock_ratio] if a.clock_ratio else []), capture_output=True, text=True,
                            env=dict(os.environ, HDLPDES_NBAGATE="1"))
         out = [x for x in q.stdout.splitlines() if "monolithic" in x]
-        regs = [x for x in q.stdout.splitlines() if "compared by name" in x]
+        regs = [x for x in q.stdout.splitlines() if "registers and memories compared" in x]
         print("\n".join(out + regs if out and regs else [q.stdout[-500:] + q.stderr[-500:]]))
-        if not regs or not out or not all("MATCH" in x and "MISMATCH" not in x for x in out):
+        if not regs or not out or not all("MATCH" in x and "MISMATCH" not in x for x in out) or any("DIFFER" in x for x in regs):
             sys.exit(f"the split does not match ({name})")
         if q.returncode:                         # (a register that no clock and no reset ever reaches keeps the value it began with)
             print("some registers differ: is one of them more than an uninitialized one?")

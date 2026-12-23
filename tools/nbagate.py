@@ -631,6 +631,8 @@ class Model:
             s = ln.strip()
             if not s or s.startswith("//") or s in ("struct {", "};"):
                 continue
+            if s == "union {":
+                raise ValueError("a memory that is assigned in a long loop: Verilator queues the assignments")
             m = PORT.match(s.rstrip(";"))
             if m:
                 if m.group(1) == "INOUT":

@@ -7,13 +7,12 @@ Flow (roadmap phases 2-3):
     that it reproduces designs/netlists/<design>_rtl.net exactly, so partition files
     (one LP index per hdlpdes cell, from tools/partan.py or `hdlpdes --dump-partition`)
     map onto yosys cells one to one.
- 2. Tag every yosys cell with its partition and run `submod`: one flat module per
+ 2. Move every yosys cell to its partition (tools/cut.py): one flat module per
     partition, boundary signals become ports. Each module is verilated separately.
  3. Analyse each boundary output: the clocks of the flops / memory writes and the
     primary inputs in its combinational fan-in (its "support") tell when it can change.
-    A partition whose boundary output depends combinationally on a boundary input
-    (a combinational path through it) is rejected: it would need zero-lookahead
-    iteration between partitions.
+    A combinational path may lead through a partition (it takes a phase of the time
+    step, see 5.); a cycle of such paths between partitions is rejected.
  4. Generate a runtime. Per directed partition pair there is a channel carrying
     messages (time c, horizon h, packed boundary values): the sender publishes one at
     every time its outputs to that receiver can change, with h = the next such time.
@@ -40,6 +39,10 @@ Flow (roadmap phases 2-3):
     later, the run says so (what follows it reached other partitions one clock edge late);
     with "exact_resets": true in the spec, or HDLPDES_EXACT_RESETS=1, a split follows resets
     like any other signal.
+ 7. Before the first clock edge every register has its start value (from its declaration or an
+    initial block) and all logic has settled, also logic that follows a register of another
+    partition: the runtime builds the partitions again until the values they send at the start
+    do not change any more (startValues in the generated code).
 
 Stimulus, clock phases and reset are identical to tools/verilator_ref.py, so primary
 outputs are compared cycle by cycle against monolithic Verilator.
@@ -71,6 +74,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verilator_ref as vr  # noqa: E402
+import cut  # noqa: E402
 import icogate  # noqa: E402
 import nbagate  # noqa: E402
 import rtlil  # noqa: E402
@@ -81,6 +85,11 @@ VINC = vr.vinfo()[1]
 CFLAGS = "-O2 -march=native"
 SEQ = {"$dff": ("Q", "CLK", "CLK_POLARITY")}
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def whole_name(x):
+    "The signal that a name is a part of: foo of foo[7:4]."
+    return re.sub(r"\[\d+:\d+\]$", "", x)
 
 
 def fresh(target, deps):
@@ -242,7 +251,7 @@ def pbits(con, name):
 def clock_bits(F, top):
     """Bits of the top module that reach a clock pin (flop or memory clock, latch enable,
     or such a pin inside an instance) through combinational cells: a clock or something
-    that makes one. isolate() gives each its own boundary port, so that a bus carrying
+    that makes one. Each gets its own boundary port, so that a bus carrying
     several clocks (a clock manager's output struct) has one support per clock."""
     mods = F["modules"]
     memo = {}
@@ -297,118 +306,38 @@ def clock_bits(F, top):
     return marked(top)
 
 
-def isolate(F, top, single=frozenset(), split=None):
-    """Give every cross-partition driver its own wire: bits driven in partition p and
-    read elsewhere (or by a primary output) get a fresh bit inside p, joined to the
-    original bit by an untagged top-level $pos buffer. Without this, a wire driven
-    from several partitions (a bus of per-core signals) becomes an inout port.
-    split: {"cell|port": [[connection index, ...], ...]}: bits of one driver port that
-    become separate boundary ports (bits with different support, see Split._bit_splits)."""
-    split = split or {}
-    mods = F["modules"]
-    T = mods[top]
+def start_values(T):
+    """Registers that start with a value from their declaration or an initial block: Yosys has it on the names of nets. Here
+    it goes with the cell, as attribute start (digits like those of Q, the highest first), since its nets change."""
+    val = {}
+    for q in T["netnames"].values():
+        a = q.get("attributes", {}).get("init")
+        val.update((x, b) for x, b in zip(q["bits"], reversed(a or "")) if b in "01" and isinstance(x, int))
+    for c in T["cells"].values() if "1" in val.values() else ():
+        if c["type"] in SEQ_TYPES and c["type"] != "$mem_v2":
+            v = "".join(val.get(x, "x") for x in reversed(c["connections"]["Q"]))
+            if "1" in v:
+                c.setdefault("attributes", {})["start"] = v
 
-    def dirs(c):
-        if c["type"] in mods:
-            return {pn: q["direction"] for pn, q in mods[c["type"]]["ports"].items()}
-        return c.get("port_directions", {})
-    part = {cn: c["attributes"]["submod"] for cn, c in T["cells"].items()}
-    drv, readers = {}, collections.defaultdict(set)
-    for cn, c in T["cells"].items():
-        for pn, d in dirs(c).items():
-            for x in c["connections"].get(pn, []):
-                if isinstance(x, int):
-                    if d == "output":
-                        drv[x] = cn
-                    else:
-                        readers[x].add(part[cn])
-    outs = {x for q in T["ports"].values() if q["direction"] == "output" for x in q["bits"] if isinstance(x, int)}
-    need = set(x for x, cn in drv.items() if (readers[x] - {part[cn]}) or x in outs)
-    # a wire with drivers in several partitions becomes a port of each of them, so
-    # every bit of it must be isolated, even bits read only where they are driven
-    # ... and since isolated bits end up driven from the top level, any wire holding an
-    # isolated bit must be isolated entirely (to a fixpoint: bits can be in several wires)
-    wires = [[x for x in q["bits"] if isinstance(x, int) and x in drv] for q in T["netnames"].values()]
-    changed = True
-    while changed:
-        changed = False
-        for bits in wires:
-            if bits and (len({part[drv[x]] for x in bits}) > 1 or need.intersection(bits)) and \
-                    not need.issuperset(bits):
-                need.update(bits)
-                changed = True
-    nb = 1 + max([x for q in T["netnames"].values() for x in q["bits"] if isinstance(x, int)] +
-                 [x for c in T["cells"].values() for v in c["connections"].values() for x in v if isinstance(x, int)])
-    new, groups = {}, []
-    for cn, c in list(T["cells"].items()):        # one buffer per (driver, port)
-        for pn, d in dirs(c).items():
-            if d != "output":
-                continue
-            g = [x for x in c["connections"].get(pn, []) if isinstance(x, int) and x in need and x not in new]
-            for x in g:
-                new[x] = nb
-                nb += 1
-            rest = [x for x in g if x not in single]
-            sp = split.get(f"{cn}|{pn}")
-            if sp and rest:
-                v = c["connections"][pn]
-                gi = {v[i]: j for j, ix in enumerate(sp) for i in ix if i < len(v)}
-                sub = collections.defaultdict(list)
-                for x in rest:
-                    sub[gi.get(x, -1)].append(x)
-                groups += [sub[j] for j in sorted(sub)]
-            elif rest:
-                groups.append(rest)
-            groups += [[x] for x in g if x in single]     # a clock bit: a port of its own
-    for cn, c in T["cells"].items():
-        for pn, d in dirs(c).items():
-            v = c["connections"].get(pn, [])
-            if d == "output":
-                c["connections"][pn] = [new.get(x, x) if isinstance(x, int) else x for x in v]
-            else:
-                c["connections"][pn] = [new[x] if isinstance(x, int) and x in new and part[drv[x]] == part[cn]
-                                        else x for x in v]
-    for i, g in enumerate(groups):
-        w = str(bin(len(g)))[2:]
-        T["cells"][f"$iso${i}"] = {"hide_name": 1, "type": "$pos",
-                                   "parameters": {"A_SIGNED": "0", "A_WIDTH": w, "Y_WIDTH": w},
-                                   "attributes": {"keep": "1"}, "port_directions": {"A": "input", "Y": "output"},
-                                   "connections": {"A": [new[x] for x in g], "Y": g}}
-        T["netnames"][f"$isow${i}"] = {"hide_name": 1, "bits": [new[x] for x in g], "attributes": {}}
-    # submod names a boundary port after a wire holding its bits: a wire whose bits lie
-    # in several groups is split along them (each group gets its own ports)
-    if split:
-        gof = {}
-        for j, g in enumerate(groups):
-            for x in g:
-                gof[x] = gof[new[x]] = j
-        tp = {x for q in T["ports"].values() for x in q["bits"]}
-        for nn in [nn for nn, q in T["netnames"].items() if len(q["bits"]) > 1 and not tp.intersection(q["bits"])
-                   and len({gof.get(x, -1) for x in q["bits"]}) > 1]:
-            q = T["netnames"].pop(nn)
-            runs = []
-            for i, x in enumerate(q["bits"]):
-                if runs and gof.get(x, -1) == runs[-1][0] and runs[-1][2] == i - 1:
-                    runs[-1][1].append(x)
-                    runs[-1][2] = i
-                else:
-                    runs.append([gof.get(x, -1), [x], i])
-            for gj, bits, hi in runs:
-                lo = hi - len(bits) + 1
-                T["netnames"][f"{nn}[{hi}:{lo}]" if len(bits) > 1 else f"{nn}[{lo}]"] = \
-                    {"hide_name": q.get("hide_name", 0), "bits": bits, "attributes": {}}
-    # ... and a bus that holds a clock bit (a struct of clocks) is named bit by bit, so
-    # each clock gets its own port
-    if single:
-        sg = set(single) | {new[x] for x in single if x in new}
-        sg |= {y for g in groups if len(g) == 1 and g[0] in single for y in g}
-        tp = {x for q in T["ports"].values() for x in q["bits"]}
-        for nn in [nn for nn, q in T["netnames"].items()
-                   if len(q["bits"]) > 1 and sg.intersection(q["bits"]) and not tp.intersection(q["bits"])]:
-            q = T["netnames"].pop(nn)
-            for i, x in enumerate(q["bits"]):
-                T["netnames"][f"{nn}[{i}]"] = {"hide_name": q.get("hide_name", 0), "bits": [x], "attributes": {}}
-    return len(need)
+
+def direct_outputs(T):
+    """Primary outputs that no cell drives: a bit that is an input gets a buffer, for a partition to put it out. The others are 0."""
+    ins = {x for q in T["ports"].values() if q["direction"] == "input" for x in q["bits"]}
+    driven = {x for c in T["cells"].values() for pn, d in c["port_directions"].items() if d != "input" for x in c["connections"].get(pn, [])}
+    nb = 1 + max([x for g in ("ports", "netnames") for q in T[g].values() for x in q["bits"] if isinstance(x, int)] +
+                 [x for c in T["cells"].values() for v in c["connections"].values() for x in v if isinstance(x, int)], default=0)
+    for pn, q in T["ports"].items():
+        ix = [i for i, x in enumerate(q["bits"]) if q["direction"] == "output" and isinstance(x, int) and x not in driven]
+        thru = [i for i in ix if q["bits"][i] in ins]
+        if thru:
+            w = f"{len(thru):b}"
+            T["cells"][f"$thru${pn}"] = {"hide_name": 1, "type": "$pos", "parameters": {"A_SIGNED": "0", "A_WIDTH": w, "Y_WIDTH": w}, "attributes": {"keep": "1"},
+                                         "port_directions": {"A": "input", "Y": "output"},
+                                         "connections": {"A": [q["bits"][i] for i in thru], "Y": [*range(nb, nb + len(thru))]}}
+        for i in ix:
+            q["bits"][i] = "0"
+        for i in thru:
+            q["bits"][i], nb = nb, nb + 1
 
 
 SEQ_TYPES = {"$dff", "$dffe", "$sdff", "$sdffe", "$sdffce", "$adff", "$adffe", "$aldff", "$aldffe",
@@ -749,6 +678,7 @@ class Split:
         if spec.startswith(("inst:", "ipart:")):
             self._init_inst(design, spec, tag)
             self._check_mixed()
+            self._write_verilog()
             return
         d = prepare(design)
         yj = rtlil.load(os.path.join(d, "y.json"))
@@ -766,8 +696,9 @@ class Split:
             tj = self._tag_netlist(yj, mod, part)
         else:
             self.mode = mode = "rtl"
-        self._finish(tj)
+        self._finish(*tj)
         self._check_mixed()
+        self._write_verilog()
 
     def _init_inst(self, design, spec, tag):
         """inst:FILE (JSON {"units": {instance path: partition}}) or ipart:ALGO:K.
@@ -856,7 +787,7 @@ class Split:
         while True:
             self.notes = []
             log(f"round {rounds}: {len(expand)} expanded, {len(dup)} duplicated")
-            self._finish(self._tag_inst(units, expand, dup))
+            self._finish(*self._tag_inst(units, expand, dup))
             # a unit that derives clocks and clocks its own logic with them (a clock
             # manager) is expanded, so that _loopback can cut its clocks at the root
             cas = {P: q for P, q in self._cascade_units().items() if P not in expand}
@@ -926,7 +857,7 @@ class Split:
                 self.bitsplit = sp
                 log(f"bit split: {len(sp)} driver port(s)")
                 self.notes = []
-                self._finish(self._tag_inst(units, expand, dup))
+                self._finish(*self._tag_inst(units, expand, dup))
         # loopback cuts that change nothing can be dropped (each costs an eval() per edge)
         # (decided on the analysis with every loopback in place: which ones may go
         # depends on what the others clock). Opt-in (HDLPDES_PRUNE_LOOPBACKS=1): dropping
@@ -940,7 +871,7 @@ class Split:
                 self.noloop = nl
                 log(f"loopbacks not needed: {len(nl)}")
                 self.notes = []
-                self._finish(self._tag_inst(units, expand, dup))
+                self._finish(*self._tag_inst(units, expand, dup))
         if self.noloop:
             self.notes.append(f"{len(self.noloop)} derived clock(s) not looped back (nothing they clock "
                               "samples a value that changes earlier in the time step)")
@@ -967,18 +898,16 @@ class Split:
                    "cascade_expanded": sorted(ce), "bitsplit": self.bitsplit,
                    "noloop": sorted(self.noloop)}, open(seedf, "w"))
 
-    def _finish(self, tagged):
+    def _finish(self, F, single, split):
+        """Cut the design F (it is used up), whose cells have the names of their partitions, and find out what crosses the
+        cuts. single, split: which boundary bits get ports of their own (see cut.cut)."""
         design = self.design
-        pj = os.path.join(self.dir, "post.json")
-        script = f"read_rtlil {tagged}\nhierarchy -top {design}\nsubmod\nopt_clean\nwrite_json {pj}\n"
-        ys = os.path.join(self.dir, "submod.ys")
-        open(ys, "w").write(script)
-        # (what the last round knew about its netlist goes first: large designs need the memory)
-        self.post = self._memo = self._minfo = self._amemo = self._nmemo = self._ckmemo = self._lmemo = self._cdmemo = self._cklmemo = None
-        sh(["yosys", "-q", "-s", ys])
-        self.post = rtlil.load(pj)
+        try:
+            self.post = cut.cut(F, design, single, split)
+        except cut.Shared as e:
+            raise self._unsupported(str(e), *[[int(q[1:]) for q in g] for g in e.groups]) from None
         self._drop_dead()
-        self.k = sum(1 for c in self.post["modules"][design]["cells"].values() if c["type"] != "$pos")
+        self.k = len(self.post["modules"][design]["cells"])
         self.ins, self.outs, self.clocks, self.reset = vr.ports(design)
         self._memo, self._minfo, self._amemo, self._nmemo, self._ckmemo, self._lmemo = {}, {}, {}, {}, {}, {}
         self._cdmemo = {}
@@ -986,10 +915,9 @@ class Split:
         if os.environ.get("HDLPDES_NO_LOOPBACK") is None:
             self._loopback()
         self._analyse()
-        self._write_verilog()
 
     def _drop_dead(self):
-        "Renumber the partitions if opt_clean removed some of them (units whose outputs nobody reads)."
+        "Renumber the partitions if some of them have no cell left (units whose outputs nobody reads)."
         top = self.post["modules"][self.design]
         num = {cn: int(re.search(r"_p(\d+)$", c["type"]).group(1)) for cn, c in top["cells"].items() if re.search(r"_p\d+$", c["type"])}
         live = sorted(num.values())
@@ -1013,6 +941,7 @@ class Split:
         the partitions are compiled from a flat netlist, which Verilator runs slower)."""
         renum = {p: i for i, p in enumerate(sorted(set(part)))}
         ci = 0
+        start_values(mod)
         for c in mod["cells"].values():
             n = 1 + int(c["parameters"]["RD_PORTS"], 2) if c["type"] == "$mem_v2" else 1
             # a memory goes with its (majority) read ports, so that only its write port
@@ -1021,10 +950,11 @@ class Split:
             own = part[ci + 1:ci + n] or part[ci:ci + 1]
             c.setdefault("attributes", {})["submod"] = f"p{renum[collections.Counter(own).most_common(1)[0][0]]}"
             ci += n
-        isolate(yj, self.design)
-        tj = os.path.join(self.dir, "tagged.il")
-        rtlil.dump(yj, tj)
-        return tj
+        old = set(mod["cells"])
+        direct_outputs(mod)
+        for cn in mod["cells"].keys() - old:
+            mod["cells"][cn]["attributes"]["submod"] = "p0"
+        return yj, (), None
 
     def _elaborate(self):
         return elaborate(self.design)
@@ -1168,10 +1098,12 @@ class Split:
         return self._place(hj, H, units, name2part, glue_part)
 
     def _place(self, hj, H, units, name2part, glue_part, glue_hint=None, dup=()):
-        """Flatten everything but the units, place the glue cells, tag them for submod.
+        """Flatten everything but the units, place the glue cells, tag them for cut().
         units: path -> (module, partition or None: placed with its neighbours).
         glue_hint: instance path -> partition for the logic flattened from it."""
         design = self.design
+        # (what the last round knew about its netlist goes first: large designs need the memory)
+        self.post = self._memo = self._minfo = self._amemo = self._nmemo = self._ckmemo = self._lmemo = self._cdmemo = self._cklmemo = None
         unit_types = {t for t, _ in units.values()}
         fj = os.path.join(self.dir, "flat.json")
         ys = os.path.join(self.dir, "flat.ys")
@@ -1189,12 +1121,18 @@ class Split:
             self.flatkey = key
         F = rtlil.load(fj)
         top = F["modules"][design]
+        start_values(top)
+        direct_outputs(top)
         n = self.loose + loose_outputs(F["modules"])
         if n:
             self.notes.append(f"{n} output bit(s) have a constant as a second driver: their readers get the constant")
         nbyp = bypass_feedthroughs(H, top, units)
         if nbyp:
             self.notes.append(f"bypassed {nbyp} feedthrough bit(s) of unit instances (clock/reset distribution)")
+        memo = {}
+        for c in top["cells"].values():          # (a core gets the whole bus and reads its own part)
+            for pn, ix in cut.unread(F["modules"], c["type"], memo).items() if c["type"] in F["modules"] else ():
+                c["connections"][pn] = ["x" if i in ix else x for i, x in enumerate(c["connections"].get(pn, []))]
         bitname = {}
         for nm, v in sorted(top["netnames"].items(), key=lambda x: len(x[0])):
             if not v.get("hide_name"):
@@ -1330,15 +1268,12 @@ class Split:
         self.unit_assign = {cn: assign[cn] for cn in units if cn in assign}   # partition numbering of the spec
         self.glue_seq = {cn: rr[renum[q]] for cn, q in seq.items() if q in renum}   # flip-flops, memories of the glue
         self.H = H
-        isolate(F, design, clock_bits(F, design), getattr(self, "bitsplit", None))
-        tj = os.path.join(self.dir, "tagged.il")
-        rtlil.dump(F, tj)
-        return tj
+        return F, clock_bits(F, design), getattr(self, "bitsplit", None)
 
     def _bit_splits(self):
         """Boundary output ports whose bits have different support (a TL-UL device's
         response struct: a_ready follows the request combinationally, the response data
-        comes from flops): {"cell|port": [[connection index, ...], ...]} for isolate(),
+        comes from flops): {"cell|port": [[connection index, ...], ...]} for cut.cut,
         grouping the driver's bits by their support, so that each group gets a phase of
         its own instead of the whole port taking the largest one."""
         def canon(k):
@@ -1616,17 +1551,17 @@ class Split:
                 key = f"{mn}|{min(roots[x])}"
                 if key in skip:
                     continue                # not needed (see _loops_unneeded)
-                k = sum(1 for q in M["ports"] if q.startswith("lpi"))
-                self.loopkey[(mn, f"lpi{k}")] = key
+                k = sum(1 for q in M["ports"] if q.startswith("$lpi"))
+                self.loopkey[(mn, f"$lpi{k}")] = key
                 xi, tb = nb, nb + 1
                 nb += 2
-                M["ports"][f"lpi{k}"] = {"direction": "input", "bits": [xi]}
-                M["ports"][f"lpo{k}"] = {"direction": "output", "bits": [x]}
-                M["netnames"][f"lpi{k}"] = {"bits": [xi], "hide_name": 0, "attributes": {}}
+                M["ports"][f"$lpi{k}"] = {"direction": "input", "bits": [xi]}
+                M["ports"][f"$lpo{k}"] = {"direction": "output", "bits": [x]}
+                M["netnames"][f"$lpi{k}"] = {"bits": [xi], "hide_name": 0, "attributes": {}}
                 for cn, pin, i in roots[x]:
                     M["cells"][cn]["connections"][pin][i] = xi
-                pc["connections"][f"lpi{k}"] = [tb]
-                pc["connections"][f"lpo{k}"] = [tb]
+                pc["connections"][f"$lpi{k}"] = [tb]
+                pc["connections"][f"$lpo{k}"] = [tb]
                 top["netnames"][f"$lp${mn}${k}"] = {"bits": [tb], "hide_name": 1, "attributes": {}}
                 total += 1
         if total:
@@ -1691,14 +1626,14 @@ class Split:
                 key = self.loopkey.get((mn, lpi))
                 if key is None:
                     continue
-                ph = self.port_phase.get((p, "lpo" + lpi[3:]))
+                ph = self.port_phase.get((p, "$lpo" + lpi[4:]))
                 if ph is None:
                     continue
                 eck = (ph[0] + 1, 0)
                 # primary inputs of clock c's domain (and the reset, c = 0) change at c's
                 # falling edges, after that time's eval(): never when a clock that changes
                 # only at c's rising edges does
-                ce = [it for it in self.support.get((p, "lpo" + lpi[3:]), ()) if it[0] not in ("reset", "rstbnd")]
+                ce = [it for it in self.support.get((p, "$lpo" + lpi[4:]), ()) if it[0] not in ("reset", "rstbnd")]
                 quiet = lambda c: all(it[0] == "clk" and it[2] == 1 and self.clocks.index(it[1]) == c  # noqa: E731
                                       for it in ce) and bool(ce)
                 # forward along the clock path to what it clocks
@@ -1735,12 +1670,12 @@ class Split:
                                 # primary inputs and the reset change at falling edges, after
                                 # that time's eval(); with one primary clock and nothing on its
                                 # falling edge, never at a time the derived clock changes
-                                if P.startswith("lpi") and (mn, P) in self.loopkey:
+                                if P.startswith("$lpi") and (mn, P) in self.loopkey:
                                     # another looped-back clock's signal: fine if that loop
                                     # is dropped too (decided below, all together)
                                     lpird[key].add(self.loopkey[(mn, P)])
                                     continue
-                                if P.startswith("lpi") or ("reset" in kinds and not quiet(0)) or \
+                                if P.startswith("$lpi") or ("reset" in kinds and not quiet(0)) or \
                                         any(not quiet(self.dom[r[4]]) for r in self.pin[p]
                                             if r[1] == P and r[0] == "pi"):
                                     ok = False
@@ -1767,7 +1702,7 @@ class Split:
             # (at its clock's phase): always "kept" for the conflict check below
             ckp = self._ckports(mn)
             for P, q in M["ports"].items():
-                if q["direction"] != "input" or P.startswith("lpi") or P not in ckp:
+                if q["direction"] != "input" or P.startswith("$lpi") or P not in ckp:
                     continue
                 if not any(r[0] == "bnd" and r[1] == P for r in self.pin[p]):
                     continue
@@ -1955,12 +1890,7 @@ class Split:
                     src[x] = ("pi", pn, i)
         self.mods = {}     # partition -> module name
         insts = {}
-        alias = {}
         for cn, c in top["cells"].items():
-            if c["type"] == "$pos":
-                for a, y in zip(c["connections"]["A"], c["connections"]["Y"]):
-                    alias[y] = a
-                continue
             m = re.search(r"_p(\d+)$", c["type"])
             if not m:
                 sys.exit(f"unexpected top-level cell {cn} ({c['type']})")
@@ -1973,19 +1903,8 @@ class Split:
                     for i, x in enumerate(bits):
                         if isinstance(x, int):
                             src[x] = ("inst", p, pn, i)
-        for y, a in alias.items():
-            while a in alias:
-                a = alias[a]
-            if a in src:
-                src[y] = src[a]
         if sorted(self.mods) != list(range(self.k)):
-            sys.exit("submod produced an unexpected set of partitions")
-        for p, mn in self.mods.items():     # guard: no port may be driven from both sides
-            M, drv, inbit = self._modinfo(mn)
-            for pn, q in post["modules"][mn]["ports"].items():
-                if q["direction"] == "inout" or (q["direction"] == "input" and
-                                                 any(x in drv for x in q["bits"] if isinstance(x, int))):
-                    sys.exit(f"internal error: partition {p} port {pn} is driven inside the partition")
+            sys.exit("internal error: an unexpected set of partitions")
         # per partition: classify input port bits into runs
         self.pin = {p: [] for p in range(self.k)}    # (kind, dst port, dst lo, n, a, b)
         self.reads = collections.defaultdict(set)    # (A, B) -> A output ports read by B
@@ -2006,13 +1925,9 @@ class Split:
                             kind = "clock" if s[1] in clockset else "reset" if s[1] == rname else "pi"
                             key = (kind, s[1], s[2])
                         else:
-                            if s[1] == p and pn.startswith("lpi"):
+                            if s[1] == p and pn.startswith("$lpi"):
                                 key = ("bnd", (p, s[2]), s[3])      # a clock loopback
                                 self.reads[(p, p)].add(s[2])
-                            elif s[1] == p:
-                                # a bus this partition drives part of: after isolate() its
-                                # own readers use internal copies, so these bits are unused
-                                key = ("const", 0, None)
                             else:
                                 key = ("bnd", (s[1], s[2]), s[3])
                                 self.reads[(s[1], p)].add(s[2])
@@ -3107,8 +3022,16 @@ class Split:
                 self.pname[(p, pn)] = pren[pn]
             nn = {}
             self.nets[p] = {i: nm for i, nm in enumerate(m["netnames"]) if nm not in pren}
-            for i, (nm, v) in enumerate(m["netnames"].items()):
-                nn[pren.get(nm, f"n{i}")] = {"bits": v["bits"], "hide_name": 0, "attributes": {}}
+            start = {x: b for c in m["cells"].values() for x, b in zip(c["connections"].get("Q", ()), reversed(c.get("attributes", {}).get("start", "")))}
+            names, own = m["netnames"], {}
+            if start:                            # only the wire that becomes the register has its value: see name() in rtlil.py
+                names = {**names, **{pn: m["ports"][pn] for pn in order if pn not in names}}
+                for nm, v in [(pn, m["ports"][pn]) for pn in order] + [*reversed(names.items())]:
+                    for x in v["bits"]:
+                        own.setdefault(x, nm)
+            for i, (nm, v) in enumerate(names.items()):
+                init = "".join(start.get(x, "x") if own[x] == nm else "x" for x in reversed(v["bits"])) if start else ""
+                nn[pren.get(nm, f"n{i}")] = {"bits": v["bits"], "hide_name": 0, "attributes": {"init": init} if init.strip("x") else {}}
             self.netbits[p] = {k: v["bits"] for k, v in nn.items()}
             m["netnames"] = nn
             m["ports"] = {pren[pn]: m["ports"][pn] for pn in order}
@@ -3271,7 +3194,8 @@ class Split:
             '  // NR slots of whole cache lines, {number of the message + 1 | c, h, changed, words[nw]}: a receiver looks at the',
             '  // number of the slot it expects next, so a short message costs one cache miss',
             '  int nw = 1; uint64_t st = 8; uint64_t* buf = nullptr;',
-            '  void init(int n) { nw = n; st = (4 + n + 7) / 8 * 8; buf = (uint64_t*)aligned_alloc(64, NR * st * 8); memset(buf, 0, NR * st * 8); }',
+            '  std::vector<uint64_t> first;   // the values before the first clock edge, see startValues()',
+            '  void init(int n) { nw = n; st = (4 + n + 7) / 8 * 8; buf = (uint64_t*)aligned_alloc(64, NR * st * 8); memset(buf, 0, NR * st * 8); first.assign(n + 1, 0); }',
             '  uint64_t* slot(uint64_t i) const { return buf + (i & (NR - 1)) * st + 1; }',
             '  bool has(uint64_t i) const { return __atomic_load_n(slot(i) - 1, __ATOMIC_ACQUIRE) == i + 1; }',
             '  void pub(uint64_t i) { __atomic_store_n(slot(i) - 1, i + 1, __ATOMIC_RELEASE); prod.store(i + 1, std::memory_order_release); }',
@@ -3353,6 +3277,8 @@ class Split:
         for ci, ch in enumerate(self.chans):
             nw = max(1, (ch["bits"] + 63) // 64)
             L.append(f'  chan[{ci}].init({nw});')
+        if self.chans:
+            L.append('  startValues();')
         L += ['  if (getenv("HDLPDES_PROCS") && strchr(getenv("HDLPDES_PROCS"), \',\')) return dmain(pof);']
         # (trace builds: time in steps that got somewhere, within the windows)
         go = "any |= P[p]->step();" if not self.trace else \
@@ -3483,6 +3409,17 @@ class Split:
         for p in range(k):
             L.append(f'    case {p}: return new S{p};')
         L += ['  } return nullptr; }',
+              '// The values before the first clock edge. Registers can start with values of their own, and combinational logic in',
+              '// other partitions follows them: build every partition with the start values known so far, until none changes. (The',
+              '// partitions that run are built by their own threads and processes, from the result.)',
+              'static void startValues() {',
+              f'  std::vector<char> todo({k}, 1); int n = 0;',
+              '  for (bool any = true; any; n++) { any = false;',
+              f'    if (n > {k} + 64) {{ fprintf(stderr, "note: the values before the first clock edge do not settle\\n"); break; }}',
+              f'    for (int p = 0; p < {k}; p++) if (todo[p]) {{ todo[p] = 0; delete mkp(p);',
+              f'      for (int ci = 0; ci < {nch}; ci++) if (CS[ci] == p) {{ Chan& C = chan[ci]; const uint64_t* w = C.slot(0) + 3;',
+              '        if (memcmp(C.first.data(), w, 8 * C.nw)) { memcpy(C.first.data(), w, 8 * C.nw); todo[CD[ci]] = 1; any = true; } } } }',
+              '  for (Chan& C : chan) { memset(C.buf, 0, NR * C.st * 8); C.prod = 0; } }',
               '// frame: [records, messages], then per record either a changed message {c, h, 1, values}',
               '// or a run of unchanged messages {RUN | n}: the receiver regenerates their times and',
               '// horizons (consecutive messages of a channel fall on consecutive change times: nxt)',
@@ -3620,7 +3557,6 @@ class Split:
                         if isinstance(a_, int) and isinstance(y_, int):
                             out[y_] = a_
             return out
-        tb = bufmap(top)
         pcell = collections.defaultdict(list)          # top net bit -> (partition, port, index)
         for cn, c in top["cells"].items():
             mn = c["type"]
@@ -3633,16 +3569,7 @@ class Split:
                         pcell[x].append((ps[0], pn, i))
 
         def part_out(x, p):
-            seen = set()
-            while x not in seen:
-                seen.add(x)
-                for (pp, pn, i) in pcell.get(x, []):
-                    if pp == p and self.post["modules"][self.mods[p]]["ports"][pn]["direction"] == "output":
-                        return (pn, i)
-                if x not in tb:
-                    return None
-                x = tb[x]
-            return None
+            return next(((pn, i) for pp, pn, i in pcell.get(x, []) if pp == p and self.post["modules"][self.mods[p]]["ports"][pn]["direction"] == "output"), None)
         srcmap = {}
         for d in decl:
             for p, mn in self.mods.items():
@@ -4072,7 +3999,8 @@ class Split:
                  if gt else ['    const uint32_t ns[2] = {0, 0}; fwrite(ns, 4, 2, f);']) + \
                 ['    const uint64_t h_[4] = {stc, stn, trc, 0}; fwrite(h_, 8, 4, f);',
                  '    fwrite(tb.data(), 4, tb.size(), f); fclose(f); }']
-        # init: constants, settle, publish c = -1
+        # init: constants, the start values of the other partitions (before the first eval: a clock that is high from the
+        # start has no edge then), settle, publish c = -1
         L.append(f'  S{p}() {{ sync();')
         L.append(f'    imsg.assign({len(ins)}, 0); ichg.assign({len(ins)}, 0); ich = {{{", ".join(str(ci) for ci, _ in ins)}}};')
         for i, _ in enumerate(ins):
@@ -4083,11 +4011,14 @@ class Split:
                 L.append(f'    wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, {"~0ull" if r[4] else "0"});')
         if self.cls[p] in getattr(self, "gated", ()):
             L.append(f'    top.rootp->__VgOn = {"ngOn(%d) ? 4 : 0" % p if self.trace else "ngOn(%d)" % p}; top.rootp->__VgStat = getenv("HDLPDES_FNSTAT") != nullptr;')
-        L += ['    top.eval();']
+        L += [f'    apply{i}(chan[{ci}].first.data());' for i, (ci, _) in enumerate(ins)]
+        L.append('    top.eval();')
         for j, (ci, ch) in enumerate(outs):
             L.append(f'    publish{j}(-1);')
         if opt:
             L.append('    optInit();')
+        if self.trace:
+            L.append('    chg.clear();')
         L.append('  }')
         # (settled first: a gated model may have put off logic)
         L += ['#ifdef HDLPDES_STATE', f'  void state(FILE* f) override {{ top.eval(); V{self.cls[p]}_state(top.rootp, f); }}', '#endif']
@@ -4460,7 +4391,7 @@ class Split:
         cells, nets = self.cells[p], self.nets[p]
         ports = {b: pn for (q, pn), b in self.pname.items() if q == p and (q, pn) not in getattr(self, "early", {})}
 
-        def plain(nm):                           # (Yosys numbers the names it makes up differently in every run)
+        def plain(nm):                           # (a name that Yosys or cut() made up)
             return nm if nm and "$" not in nm else None
 
         def name(x):
@@ -4489,7 +4420,7 @@ class Split:
         def of(names):
             out = {}
             for x in names:
-                rs = [self.ratetab[y] for y in (f(x) for f in fs) if y in self.ratetab]
+                rs = [self.ratetab[y] for z in (f(x) for f in fs) if z for y in (z if z in self.ratetab else whole_name(z),) if y in self.ratetab]
                 if rs:                           # (partitions that share a model: the largest)
                     out[x] = tuple(map(max, zip(*rs)))
             return out
@@ -4711,7 +4642,7 @@ def main():
                     help="rtl: whole module instances compiled from source; netlist: flat word-level netlist; "
                          "auto (default): rtl unless the partition splits a leaf module")
     ap.add_argument("--no-mono", action="store_true", help="bench: skip the monolithic Verilator rows")
-    ap.add_argument("--state", action="store_true", help="xcheck: also compare all registers and memories at the end, by name")
+    ap.add_argument("--state", action="store_true", help="xcheck: also compare all registers and memories at the end")
     ap.add_argument("--out")
     a = ap.parse_args()
     sp = Split(a.design, a.partition, a.tag, a.flow, not a.no_replicate, a.expand_comb, a.dup_max / 100)
