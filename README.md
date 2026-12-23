@@ -149,6 +149,13 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   - *Expansion:* a clock manager that clocks its own registers with its divided clocks is expanded.
   - *Duplication:* a flop-free clock mux, or the latch and the AND gate of a clock gate that is flattened,
     is copied into the partitions that use it.
+- **Order within a time step.** A value that mixes registers of two clock levels changes twice in one step.
+  Where a flop samples it in between, the sender also publishes it after the lower level, on a channel of
+  its own. Data inputs change right after a clock has fallen; where something can still sample their old
+  values at that moment, they are events after those of all clocks. An asynchronous reset from another
+  partition has no place in this order, because it would tie nearly every channel to the reset logic. The run
+  reports how many words such a reset changed one clock edge late, and `"exact_resets": true` in the spec
+  makes resets signals like any other, if the split allows it.
 - **Verilator version** (`HDLPDES_VERILATOR`, default the `verilator` on the path). A build with
   another Verilator gets a directory of its own (suffix `_v<version>`). The runtime and both
   post-processing passes handle the code of 5.032 and of master (3dd6e3d, 5.055-devel). They are
@@ -564,6 +571,7 @@ Most options are environment variables, read when the split is generated or when
 | `HDLPDES_VTHREADS=a,b,…` | Verilator threads per partition (build time) |
 | `HDLPDES_ICOGATE=0` | disable change-gated ico (on by default with 5.032, off with 5.050 and later) |
 | `HDLPDES_NBAGATE=1` (or `a,b,…`, `auto`) | change-gated functions. At build time: a separate `_gated` build whose single-threaded partitions get both evaluation paths. At run time, for all partitions or per partition: 0 off, 1 adaptive, 2 and 3 every function ungated or gated, 4 adaptive without Verilator's own code, 5 a test that changes mode every few evals; `auto` is the choice `profile` saved |
+| `HDLPDES_EXACT_RESETS=1` | build time: asynchronous resets between partitions are signals like any other, as with `"exact_resets": true` in the spec. Builds go in directories of their own, suffix `_xrst` |
 | `HDLPDES_FNSTAT=file` | gated builds: every partition writes `file.<p>`, the runs and the time of each function |
 | `HDLPDES_EVALS=1`, `2` | monolithic Verilator: evaluate a falling clock edge and the data inputs that change with it together or one after the other. Default: together, if the model is triggered by rising edges of input clocks only |
 | `HDLPDES_PROF=1` | per-partition eval cost, evals per cycle, idle time, per-channel message and change counts |
@@ -632,6 +640,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL simulati
 | `clkgate` | `designs/rtl` | four small tiles behind clock gates that have a synchronizer inside, for the regression |
 | `loops` | `designs/rtl` | a chain of tiles whose buses depend on other bits of themselves, for the regression: logic that Verilator settles in a loop |
 | `twodrv` | `designs/rtl` | two blocks joined by nets with a constant as a second driver, for the regression |
+| `clkmux`, `latein`, `softrst` | `designs/rtl` | for the regression: a value sampled between two of its changes in one time step, data inputs that change after a sampling clock edge, a reset in mid-run |
 | `c910` | XuanTie C910 from RTLMeter (fetched) + `tools/gen_rtlmeter.py` | two out-of-order RV64GC cores, L2, PLIC, AXI, memory; one core runs CoreMark. Held out: no option or heuristic was chosen for it |
 | `c906` | XuanTie C906, likewise | one in-order RV64GCV core with caches, PLIC, AXI, memory, running CoreMark. Held out as well |
 | `piton4` | OpenPiton with Ariane (CVA6) cores, likewise | mesh of 2×2 tiles: an RV64GC core, private caches, a slice of the shared L2 and three routers in each; memory and I/O in a second clock domain behind asynchronous FIFOs; all four cores run Dhrystone. Held out as well |
@@ -651,6 +660,7 @@ tools/autosplit.py, autosplit.cpp   automatic partitioning: units, trace, search
 tools/icogate.py  change-gated ico rewrite of Verilator's generated C++
 tools/nbagate.py  change-gated logic functions: rewrite of Verilator's generated C++
 tools/regroup.py  cuts Verilator's functions by activity and instance, for nbagate.py
+tools/rtlil.py    writes netlists in Yosys' text format, which takes Yosys a fraction of the memory that JSON does
 tools/statecheck.py   compares all registers and memories of a split with those of monolithic Verilator (xcheck --state)
 tools/            ipart.py, autopart.py, cdcmap.py, activity.py, costs.py, costmodel.py, costdata.py,
                   search.py, procmap.py (partitioning and cost models); gen_ot.py, ot_workload.py,
