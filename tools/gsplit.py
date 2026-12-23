@@ -1192,6 +1192,11 @@ class Split:
         comes from flops): {"cell|port": [[connection index, ...], ...]} for isolate(),
         grouping the driver's bits by their support, so that each group gets a phase of
         its own instead of the whole port taking the largest one."""
+        def canon(k):
+            # (str() of a frozenset follows the hash seed: each run numbered the ports differently)
+            if isinstance(k, tuple) and isinstance(k[-1], frozenset):
+                return str((k[0], sorted(map(str, k[1]))))
+            return str(k)
         lab = collections.defaultdict(dict)       # driver key -> connection index -> label
         for (a, pn), sup in sorted(self.support.items()):
             if not any(it[0] in ("bnd", "ckbnd") for it in sup):
@@ -1231,7 +1236,7 @@ class Split:
                 keys = {k for k, _, _ in sig}
             if len(keys) < 2:
                 continue
-            order = {k: j for j, k in enumerate(sorted(keys, key=str))}
+            order = {k: j for j, k in enumerate(sorted(keys, key=canon))}
             for k, d, i in sig:
                 lab[d][i] = (pn, order[k])
         out = {}
@@ -1456,7 +1461,7 @@ class Split:
                 pc["connections"][f"lpi{k}"] = [tb]
                 pc["connections"][f"lpo{k}"] = [tb]
                 top["netnames"][f"$lp${mn}${k}"] = {"bits": [tb], "hide_name": 1, "attributes": {}}
-            total += len(roots)
+                total += 1
         if total:
             self.notes.append(f"looped back {total} clock(s) derived inside their partition")
             self._minfo, self._memo, self._amemo, self._nmemo, self._ckmemo, self._lmemo = {}, {}, {}, {}, {}, {}
