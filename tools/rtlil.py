@@ -6,14 +6,16 @@ OpenPiton tiles cut into units. Python's makes an integer of 32 bytes for each o
 
 Yosys' RTLIL reader starts a token over whenever it has read another 8 KB of it: the contents of a memory of one megabyte
 take 25 seconds. The steps that only move cells need not see them: dump() writes a name instead, and load() puts them back.
+(Only for those: of all other parameters Yosys checks the width. The priorities of 500 write ports are 250,000 bits.)
 """
 import array
 import json
 import sys
 
+_MEM = ("$mem", "$mem_v2")
 _ESC = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\t": "\\t"}
-LONG = 1 << 16                               # digits of a long constant
-_names, _long, _types = {}, {}, set()        # their names, the constants of these names, types of the cells that have any
+LONG = 1 << 16                               # digits of long memory contents
+_names, _long = {}, {}                       # their names, the contents of these names
 
 
 def load(path):
@@ -24,11 +26,11 @@ def load(path):
             return v
     with open(path) as f:
         F = json.load(f, parse_int=Ints().__getitem__)
-    if _types:
+    if _long:
         for m in F["modules"].values():
             for c in m["cells"].values():
-                if c["type"] in _types:
-                    c["parameters"].update((k, _long[v]) for k, v in c["parameters"].items() if v in _long)
+                if c["type"] in _MEM and c["parameters"]["INIT"] in _long:
+                    c["parameters"]["INIT"] = _long[c["parameters"]["INIT"]]
     return F
 
 
@@ -47,9 +49,8 @@ def _const(v):
     return '"' + "".join(_ESC.get(c, c if " " <= c < "\x7f" else "".join(f"\\{b:03o}" for b in c.encode())) for c in v) + '"'
 
 
-def _name(c, v):
-    "The name of a long constant in the cell c."
-    _types.add(c["type"])
+def _name(v):
+    "The name of long memory contents."
     n = _names.setdefault(v, f"long constant {len(_names)}")
     _long[n] = v
     return f'"{n}"'
@@ -58,7 +59,7 @@ def _name(c, v):
 def dump(F, path, full=False):
     """Writes the design F. What read_rtlil makes of the file is what read_json would make of the JSON, created in the same
     order (Yosys goes through its dictionaries backwards) and with the same names for nets that have none. Unless full is
-    set, long constants of Yosys' own cells are names, for load() in this process."""
+    set, long memory contents are names, for load() in this process."""
     auto = 0
     with open(path, "w") as f:
         for mn, m in reversed(F["modules"].items()):
@@ -153,8 +154,9 @@ def _module(f, mn, m, auto, full):
     for cn, c in reversed(cells.items()):
         attributes(c, C)
         C.append(f"  cell {_id(c['type'])} {_id(cn)}\n")
-        cut = LONG if c["type"][0] == "$" and not full else sys.maxsize
-        C.extend(f"    parameter {_id(k)} {_name(c, v) if isinstance(v, str) and len(v) > cut else _const(v)}\n" for k, v in reversed(c.get("parameters", {}).items()))
+        mem = c["type"] in _MEM and not full
+        C.extend(f"    parameter {_id(k)} {_name(v) if mem and k == 'INIT' and isinstance(v, str) and len(v) > LONG else _const(v)}\n"
+                 for k, v in reversed(c.get("parameters", {}).items()))
         C.extend(f"    connect {_id(k)} {signal(v)}\n" for k, v in reversed(c["connections"].items()))
         C.append("  end\n")
     M = []
