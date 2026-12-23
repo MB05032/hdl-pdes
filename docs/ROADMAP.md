@@ -1231,6 +1231,8 @@ point).
 - `split_run.py` compiled its partitions with the Verilator on the path, while its baseline followed
   `HDLPDES_VERILATOR`.
 - `gsplit.py bench --no-mono` printed a speedup over Verilator that compared the split with itself.
+- `search.py` looped without work until its time budget ended once every neighbour had been tried. It now
+  stops.
 
 ### Open findings
 
@@ -1267,7 +1269,6 @@ point).
 - `costs.py` and `activity.py` always call the Verilator on the path (5.032 here), while the partitions are
   compiled with `HDLPDES_VERILATOR`.
 - `procmap.py --alpha` defaults to 1 TSC cycle per byte. Gigabit Ethernet takes 8 ns per byte, about 25.
-- `search.py` loops without work until its time budget ends once no untried neighbour is left.
 
 *Interpreted kernels* (`src/`).
 
