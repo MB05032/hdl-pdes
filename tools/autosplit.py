@@ -469,7 +469,7 @@ def analysed(design, spec, trace=False):
     None, but Together is raised if it is the unit-level split."""
     name = os.path.basename(spec).replace(".json", "")
     pk = os.path.join(os.path.dirname(spec), f"{name}{'_trace' if trace else ''}{vr.vtag()}.pkl")
-    deps = [spec, gsplit.__file__, costs.__file__] + gsplit.GATESRC + vr.sources(design)
+    deps = [spec, gsplit.__file__, gsplit.rtlil.__file__, costs.__file__] + gsplit.GATESRC + vr.sources(design)
     if gsplit.fresh(pk, deps):
         try:
             sp = pickle.load(open(pk, "rb"))

@@ -73,6 +73,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verilator_ref as vr  # noqa: E402
 import icogate  # noqa: E402
 import nbagate  # noqa: E402
+import rtlil  # noqa: E402
 
 ROOT = vr.ROOT
 BUILD = os.path.join(ROOT, "build", "gsplit")
@@ -171,7 +172,7 @@ def elaborate(design):
         open(ys, "w").write(script)
         sh(["yosys", "-q", "-s", ys])
         os.replace(hj + ".tmp", hj)
-    return hj, json.load(open(hj))["modules"]
+    return hj, rtlil.load(hj)["modules"]
 
 
 def loose_outputs(mods):
@@ -750,7 +751,7 @@ class Split:
             self._check_mixed()
             return
         d = prepare(design)
-        yj = json.load(open(os.path.join(d, "y.json")))
+        yj = rtlil.load(os.path.join(d, "y.json"))
         mod = yj["modules"][design]
         ncells = sum(1 + int(c["parameters"]["RD_PORTS"], 2) if c["type"] == "$mem_v2" else 1
                      for c in mod["cells"].values())
@@ -966,14 +967,16 @@ class Split:
                    "cascade_expanded": sorted(ce), "bitsplit": self.bitsplit,
                    "noloop": sorted(self.noloop)}, open(seedf, "w"))
 
-    def _finish(self, tj):
+    def _finish(self, tagged):
         design = self.design
         pj = os.path.join(self.dir, "post.json")
-        script = f"read_json {tj}\nhierarchy -top {design}\nsubmod\nopt_clean\nwrite_json {pj}\n"
+        script = f"read_rtlil {tagged}\nhierarchy -top {design}\nsubmod\nopt_clean\nwrite_json {pj}\n"
         ys = os.path.join(self.dir, "submod.ys")
         open(ys, "w").write(script)
+        # (what the last round knew about its netlist goes first: large designs need the memory)
+        self.post = self._memo = self._minfo = self._amemo = self._nmemo = self._ckmemo = self._lmemo = self._cdmemo = self._cklmemo = None
         sh(["yosys", "-q", "-s", ys])
-        self.post = json.load(open(pj))
+        self.post = rtlil.load(pj)
         self._drop_dead()
         self.k = sum(1 for c in self.post["modules"][design]["cells"].values() if c["type"] != "$pos")
         self.ins, self.outs, self.clocks, self.reset = vr.ports(design)
@@ -1019,8 +1022,8 @@ class Split:
             c.setdefault("attributes", {})["submod"] = f"p{renum[collections.Counter(own).most_common(1)[0][0]]}"
             ci += n
         isolate(yj, self.design)
-        tj = os.path.join(self.dir, "tagged.json")
-        open(tj, "w").write(json.dumps(yj))   # (dumps: the C encoder)
+        tj = os.path.join(self.dir, "tagged.il")
+        rtlil.dump(yj, tj)
         return tj
 
     def _elaborate(self):
@@ -1174,17 +1177,17 @@ class Split:
         ys = os.path.join(self.dir, "flat.ys")
         key = (hj, os.path.getmtime(hj), frozenset(unit_types))
         if getattr(self, "flatkey", None) != key:    # (a later round often flattens the same instances)
-            HJ = json.load(open(hj))
+            HJ = rtlil.load(hj)
             for t in unit_types:
                 HJ["modules"][t].setdefault("attributes", {})["keep_hierarchy"] = "1"
             self.loose = loose_outputs(HJ["modules"])
-            kj = os.path.join(self.dir, "keep.json")
-            open(kj, "w").write(json.dumps(HJ))   # (dumps: the C encoder)
+            kj = os.path.join(self.dir, "keep.il")
+            rtlil.dump(HJ, kj)
             del HJ
-            open(ys, "w").write(f"read_json {kj}\nhierarchy -top {design}\nflatten\nopt_clean\nwrite_json {fj}\n")
+            open(ys, "w").write(f"read_rtlil {kj}\nhierarchy -top {design}\nflatten\nopt_clean\nwrite_json {fj}\n")
             sh(["yosys", "-q", "-s", ys])
             self.flatkey = key
-        F = json.load(open(fj))
+        F = rtlil.load(fj)
         top = F["modules"][design]
         n = self.loose + loose_outputs(F["modules"])
         if n:
@@ -1328,8 +1331,8 @@ class Split:
         self.glue_seq = {cn: rr[renum[q]] for cn, q in seq.items() if q in renum}   # flip-flops, memories of the glue
         self.H = H
         isolate(F, design, clock_bits(F, design), getattr(self, "bitsplit", None))
-        tj = os.path.join(self.dir, "tagged.json")
-        open(tj, "w").write(json.dumps(F))   # (dumps: the C encoder)
+        tj = os.path.join(self.dir, "tagged.il")
+        rtlil.dump(F, tj)
         return tj
 
     def _bit_splits(self):
@@ -3069,8 +3072,9 @@ class Split:
 
     def _write_verilog(self):
         """One Verilog file per partition, ports renamed to plain identifiers."""
-        post = json.loads(json.dumps(self.post))
         pm = set(self.mods.values())
+        # (the partitions with cells of their own; the lists of bits stay those of self.post)
+        post = {"modules": {mn: {**m, "cells": {cn: dict(c) for cn, c in m["cells"].items()}} for mn, m in self.post["modules"].items() if mn in pm}}
         units = 0
         for mn in pm:
             for c in post["modules"][mn]["cells"].values():
@@ -3088,7 +3092,6 @@ class Split:
                     c["parameters"] = dict(hm.get("parameter_default_values") or {})
                     c.pop("port_directions", None)
                     units += 1
-        post["modules"] = {mn: post["modules"][mn] for mn in pm}
         self.nunits = units
         # canonical names (ports bp<i>, wires n<i>, cells c<i>) so that structurally
         # identical partitions produce identical Verilog and share one compiled model
@@ -3117,11 +3120,11 @@ class Split:
                       for p, mn in self.mods.items() for pn in self.post["modules"][mn]["ports"]}
         for (p, v), pn in self.early.items():    # (the same member of the model)
             self.pname[(p, v)], self.width[(p, v)] = self.pname[(p, pn)], self.width[(p, pn)]
-        rj = os.path.join(self.dir, "parts.json")
-        open(rj, "w").write(json.dumps(post))   # (dumps: the C encoder)
+        rj = os.path.join(self.dir, "parts.il")
+        rtlil.dump(post, rj)
         tmp = {p: os.path.join(self.dir, f"{mn}.v") for p, mn in self.mods.items()}
         ys = os.path.join(self.dir, "write.ys")
-        L = [f"read_json {rj}"]
+        L = [f"read_rtlil {rj}"]
         for p, mn in self.mods.items():
             L += [f"select {mn}", f"write_verilog -noattr -selected {tmp[p]}", "select -clear"]
         open(ys, "w").write("\n".join(L) + "\n")
