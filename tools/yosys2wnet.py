@@ -246,6 +246,18 @@ def main():
         if lo == 0 and b in pubname and n not in w.netname:
             w.netname[n] = pubname[b]
 
+    # The interpreted kernels sample a register's inputs as they were before the time step.
+    # On a clock made by other registers that differs from Verilog, where the register sees
+    # the new values of the registers that change together with its clock.
+    inputs = {n for n, _ in w.inputs}
+    derived = [ci for ci, c in enumerate(w.cells) if c[0] in ("DFF", "DFFN", "MEMWR")
+               and not (len(c[4][-1]) == 1 and c[4][-1][0][0] in inputs)]
+    if derived:
+        print(f"warning: {top}: {len(derived)} registers or memory write ports on clocks that are not inputs "
+              f"(e.g. in {w.paths[derived[0]] or 'the top level'}). Where registers make the clock, the interpreted "
+              "kernels sample data from before the time step, unlike Verilog (docs/NETLIST_FORMAT.md, "
+              "Limitations). Use tools/gsplit.py for designs with derived clocks.", file=sys.stderr)
+
     with open(out, "w") as f:
         f.write("hdlpdes-netlist 2\n")
         f.write(f"design {top}\n")
