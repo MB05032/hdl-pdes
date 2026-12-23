@@ -11,17 +11,26 @@ partitions them like any other design; designs/defs/NAME.json describes them to 
          of the retired instructions and of the bus traffic, and the console.
   c906   XuanTie C906: one 5-stage in-order RV64GCV core with its caches, interrupt controller, AXI
          interconnect and peripherals, running CoreMark; made the same way.
+  piton4 OpenPiton: a mesh of 2 x 2 tiles, each with an Ariane (CVA6) RV64GC core, private caches, a slice
+         of the shared L2 cache and routers of three networks, connected through asynchronous FIFOs to
+         a chipset with memory, console, boot ROM and interrupt controllers in a second clock domain. All
+         four cores run Dhrystone. RTLMeter's memory model in C++ becomes one in Verilog, its boot sequence
+         a counter, its console and the program counters of the cores outputs (as signatures); sv2v turns
+         the SystemVerilog into Verilog. The original clocks are 1000 and 800 MHz: --clock-ratio clk=4,clk_io=5.
 
 The sources stay third-party files (each with its own licence) under designs/third_party/rtlmeter,
 which is not part of this repository. Output: build/rtlmeter/NAME/.
 
-usage: tools/gen_rtlmeter.py NAME [--iterations N]
+usage: tools/gen_rtlmeter.py NAME [--test T] [--iterations N]
 """
 import argparse
 import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gen_ot  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.join(ROOT, "designs", "third_party", "rtlmeter", "repo")
@@ -44,11 +53,14 @@ def fetch(folder):
     return d
 
 
-def sources(d):
-    """verilogSourceFiles of the design's descriptor, in order."""
-    t = open(os.path.join(d, "descriptor.yaml")).read()
-    m = re.search(r"\n  verilogSourceFiles:\n((?:    - .*\n)+)", t)
-    return [x.strip()[2:] for x in m.group(1).strip().split("\n")]
+def sources(d, key="verilogSourceFiles", conf=None):
+    """verilogSourceFiles (or verilogIncludeFiles) of the design's descriptor, in order, then those of a configuration."""
+    head, _, confs = open(os.path.join(d, "descriptor.yaml")).read().partition("\nconfigurations:\n")
+    out = []
+    for t in [head] + ([re.search(rf"\n  {conf}:\n(.*?)(?=\n  \w+:\n|\Z)", "\n" + confs, re.S).group(1)] if conf else []):
+        m = re.search(rf"\n *{key}:\n((?: +(?:- |#).*\n)+)", "\n" + t)
+        out += [x.strip()[2:] for x in m.group(1).split("\n") if x.strip().startswith("- ")]
+    return out
 
 
 def put(path, text):
@@ -131,14 +143,14 @@ def program(d, out, a):
     mem = [0] * 65536
     for f, base in (("inst.pat", 0), ("data.pat", 0x4000)):
         w = []
-        for ln in open(os.path.join(d, "tests", a.test, f)):
+        for ln in open(os.path.join(d, "tests", a.test or "cmark", f)):
             ln = ln.split("//")[0].strip()
             if ln.startswith("@"):
                 w += [0] * (int(ln.split()[0][1:], 16) - len(w))
                 ln = " ".join(ln.split()[1:])
             w += [int(x, 16) for x in ln.split()]
         if f == "data.pat":
-            w[0] = int.from_bytes(a.iterations.to_bytes(4, "little"), "big")
+            w[0] = int.from_bytes((a.iterations or 1000).to_bytes(4, "little"), "big")
         b = b"".join(x.to_bytes(4, "big") for x in w)
         if len(b) > 0x40000:
             sys.exit(f"{f}: too large")
@@ -222,11 +234,233 @@ assign obs_retired = {obs_v2, obs_v1, obs_v0, obs_pc2, obs_pc1, obs_pc0};
     print(f"{out}: {sum(t.count(chr(10)) for t in T):,} lines")
 
 
+PITON_MEM = """
+// Memory of 1 MB as lines of 64 bytes, with the program as initial contents (in place of the DPI functions)
+reg [511:0] mem [0:@LAST@];
+initial $readmemh("@HEX@", mem);
+wire [@AW@:0] mem_line = msg_addr[6 +: @AW@ + 1];
+wire [511:0] mem_rd = mem[mem_line];
+wire [63:0] mem_word = mem_rd[64 * msg_addr[5:3] +: 64] & write_mask;
+wire mem_st = msg_type == `MSG_TYPE_STORE_MEM, mem_ncst = msg_type == `MSG_TYPE_NC_STORE_REQ;
+reg [511:0] mem_mask, mem_wr;
+integer k;
+
+always @ *
+begin
+    mem_mask = 512'b0;
+    mem_wr = 512'b0;
+    for (k = 0; k < 8; k = k + 1)
+        if (mem_st || msg_data_size == `MSG_DATA_SIZE_64B)
+        begin
+            mem_mask[64 * k +: 64] = {64{1'b1}};
+            mem_wr[64 * k +: 64] = buf_in_mem_f[3 + k];
+        end
+        else if (msg_data_size == `MSG_DATA_SIZE_32B)
+        begin
+            mem_mask[64 * k +: 64] = {64{k / 4 == msg_addr[5]}};
+            mem_wr[64 * k +: 64] = buf_in_mem_f[3 + k % 4];
+        end
+        else if (msg_data_size == `MSG_DATA_SIZE_16B)
+        begin
+            mem_mask[64 * k +: 64] = {64{k / 2 == msg_addr[5:4]}};
+            mem_wr[64 * k +: 64] = buf_in_mem_f[3 + k % 2];
+        end
+        else
+        begin
+            mem_mask[64 * k +: 64] = k == msg_addr[5:3] ? write_mask : 64'b0;
+            mem_wr[64 * k +: 64] = buf_in_mem_f[3];
+        end
+end
+
+always @ (posedge clk)
+    if (mem_valid_in && mem_ready_in && (mem_st || mem_ncst))
+        mem[mem_line] <= (mem_rd & ~mem_mask) | (mem_wr & mem_mask);
+
+always @ *
+begin
+    for (k = 0; k < 8; k = k + 1)
+        msg_send_data[k] = mem_rd[64 * k +: 64];
+    msg_send_type = `MSG_TYPE_ERROR;
+    msg_send_length = 8'd0;
+    case (msg_type)
+    `MSG_TYPE_LOAD_MEM:
+    begin
+        msg_send_type = `MSG_TYPE_LOAD_MEM_ACK;
+        msg_send_length = 8'd8;
+    end
+    `MSG_TYPE_STORE_MEM:
+        msg_send_type = `MSG_TYPE_STORE_MEM_ACK;
+    `MSG_TYPE_NC_STORE_REQ:
+        msg_send_type = `MSG_TYPE_NC_STORE_MEM_ACK;
+    `MSG_TYPE_NC_LOAD_REQ:
+    begin
+        msg_send_type = `MSG_TYPE_NC_LOAD_MEM_ACK;
+        msg_send_length = 8'd1;
+        case (msg_data_size)
+        `MSG_DATA_SIZE_1B: msg_send_data[0] = {8{mem_word[63 - 8 * msg_addr[2:0] -: 8]}};
+        `MSG_DATA_SIZE_2B: msg_send_data[0] = {4{mem_word[63 - 16 * msg_addr[2:1] -: 16]}};
+        `MSG_DATA_SIZE_4B: msg_send_data[0] = {2{mem_word[63 - 32 * msg_addr[2] -: 32]}};
+        `MSG_DATA_SIZE_8B: msg_send_data[0] = mem_rd[64 * msg_addr[5:3] +: 64];
+        `MSG_DATA_SIZE_16B:
+        begin
+            msg_send_length = 8'd2;
+            for (k = 0; k < 2; k = k + 1)
+                msg_send_data[k] = mem_rd[128 * msg_addr[5:4] + 64 * k +: 64];
+        end
+        `MSG_DATA_SIZE_32B:
+        begin
+            msg_send_length = 8'd4;
+            for (k = 0; k < 4; k = k + 1)
+                msg_send_data[k] = mem_rd[256 * msg_addr[5] + 64 * k +: 64];
+        end
+        default: msg_send_length = 8'd8;
+        endcase
+    end
+    endcase
+end
+
+"""
+
+PITON_TOP = """// Generated by tools/gen_rtlmeter.py: OpenPiton, a mesh of 2 x 2 tiles with an Ariane core each, running Dhrystone on all four.
+module piton4(input clk, input clk_io, input rst_n, output [127:0] sig, output [31:0] sig_bus, output [8:0] con, output [3:0] done);
+  // the boot sequence of the original test bench
+  reg [8:0] t;
+  reg pll_rst_n, clk_en, sys_rst_n;
+  wire lock;
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) begin t <= 0; pll_rst_n <= 0; clk_en <= 0; sys_rst_n <= 0; end
+    else begin
+      if (t < 99 || (lock && t != 9'h1ff)) t <= t + 1;
+      pll_rst_n <= t >= 99;
+      clk_en <= t >= 109;
+      sys_rst_n <= t >= 209;
+    end
+  wire [259:0] pc;
+  wire [73:0] bus;
+  system system(.obs_pc(pc), .obs_bus(bus), .obs_con(con), .chip_io_slew(1'b1), .chip_io_impsel(2'b11), .core_ref_clk(clk), .io_clk(clk),
+                .chipset_clk(clk_io), .sys_rst_n(sys_rst_n), .pll_rst_n(pll_rst_n), .clk_en(clk_en), .pll_bypass(1'b1), .pll_rangea(5'b00001),
+                .pll_lock(lock), .clk_mux_sel(2'b00), .jtag_clk(1'b0), .jtag_rst_l(sys_rst_n), .jtag_modesel(1'b1), .jtag_datain(1'b0),
+                .jtag_dataout(), .async_mux(1'b1), .sw(8'b0), .leds());
+  genvar i;
+  generate
+    for (i = 0; i < 4; i = i + 1) begin : g
+      pc_sig s(.clk(clk), .rst_n(rst_n), .valid(pc[65 * i + 64]), .pc(pc[65 * i +: 64]), .sig(sig[32 * i +: 32]), .done(done[i]));
+    end
+  endgenerate
+  bus_sig b(.clk(clk), .rst_n(rst_n), .bus(bus), .sig(sig_bus));
+endmodule
+
+// signature of the instructions that a core retired; done: it reached the address where the program ends
+module pc_sig(input clk, input rst_n, input valid, input [63:0] pc, output reg [31:0] sig, output reg done);
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) begin sig <= 0; done <= 0; end
+    else if (valid) begin
+      sig <= {sig[30:0], sig[31] ^ sig[21] ^ sig[1] ^ sig[0]} ^ pc[31:0] ^ pc[63:32];
+      if (pc == 64'h80000220) done <= 1;
+    end
+endmodule
+
+// signature of the traffic between chip and chipset
+module bus_sig(input clk, input rst_n, input [73:0] bus, output reg [31:0] sig);
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) sig <= 0;
+    else sig <= {sig[30:0], sig[31] ^ sig[21] ^ sig[1] ^ sig[0]} ^ bus[31:0] ^ bus[63:32] ^ {22'b0, bus[73:64]};
+endmodule
+"""
+
+
+def piton4(a):
+    d = fetch("OpenPiton")
+    out = os.path.join(ROOT, "build", "rtlmeter", "piton4")
+    n, lines = 4, 16384                          # cores; memory: 1 MB in lines of 64 bytes
+    os.makedirs(os.path.join(out, "src"), exist_ok=True)
+    # the test's memory image (64-bit words, first byte on top), with the number of cores and iterations (little-endian)
+    b = bytearray(open(os.path.join(d, "tests", a.test or "dhry", "mem.bin"), "rb").read()).ljust(64 * lines, b"\0")
+    b[0x680:0x688] = n.to_bytes(8, "little")
+    b[0x688:0x690] = (a.iterations or 100000).to_bytes(8, "little")
+    hx = os.path.join(out, "program.hex")
+    put(hx, "".join(f"{sum(int.from_bytes(b[i + 8 * k:i + 8 * k + 8], 'big') << 64 * k for k in range(8)):0128x}\n"
+                    for i in range(0, len(b), 64)))
+    mem = PITON_MEM.replace("@LAST@", str(lines - 1)).replace("@AW@", str(lines.bit_length() - 2)).replace("@HEX@", hx)
+
+    def ports(pat, extra, inst="", con="", k=1):
+        """A patch: more ports for a module, and their connections in an instance inside it."""
+        def fn(t, what):
+            t = sub(t, pat, lambda m: m.group(0) + extra, what)
+            return sub(t, inst, lambda m: m.group(0) + con, what, k) if inst else t
+        return fn
+
+    def memory(t, what):
+        t = sub(t, r'import "DPI-C" function void load_memory.*?\nend\n(?=\nreg mem_valid_in;)', "", what)
+        return sub(t, r"\nalways @ \*\nbegin\n    // initialize to get rid of msim warnings.*?(?=\nl2_encoder encoder\()", lambda m: mem, what)
+
+    def uart(t, what):
+        t = ports(r"module fake_uart \(", "\n    output [8:0] obs_con,")(t, what)
+        return sub(t, r"integer file;.*?\nend\n\n?always .*?\nend\n",
+                   "assign obs_con = {m_axi_awvalid & m_axi_wvalid & (m_axi_awaddr[2:0] == 3'b0), m_axi_wdata[7:0]};\n", what)
+
+    def impl(t, what):
+        t = ports(r"\nmodule chipset_impl\(", "\n    output [8:0] obs_con,", r"fake_uart fake_uart \(", "\n    .obs_con(obs_con),")(t, what)
+        t = sub(t, r"\(`PITON_CORE\d+_INST_DONE\)", "(1'b0)", what, n)
+        return sub(t, r"\(`PITON_CORE\d+_PC_W\d+\)", "(64'b0)", what, n)
+
+    def system(t, what):
+        t = ports(r"\nmodule system\(", f"\n    output [{65 * n - 1}:0] obs_pc,\n    output [73:0] obs_bus,\n    output [8:0] obs_con,",
+                  r"\nchipset chipset\(", "\n    .obs_con(obs_con),")(t, what)
+        return sub(t, r"\nchip chip\(", "\nassign obs_bus = {intf_chip_data, intf_chip_channel, intf_chip_credit_back, chip_intf_data, chip_intf_channel, "
+                   "chip_intf_credit_back};\nchip chip(\n    .obs_pc(obs_pc),", what)
+
+    def chip(t, what):
+        t = ports(r"\nmodule chip\(", f"\n   output [{65 * n - 1}:0] obs_pc,")(t, what)
+        for i in range(n):
+            t = sub(t, rf"\ntile\s+(?:#\([^;]*?\)\s*)?tile{i} \(", lambda m: m.group(0) + f"\n    .obs_pc(obs_pc[{65 * i} +: 65]),", what)
+        return t
+
+    def cva6(t, what):
+        t = ports(r"\n\) \(\n", "  output logic [64:0] obs_pc,\n")(t, what)
+        return sub(t, r"\n`endif // PITON_ARIANE\n", "\n  assign obs_pc = {piton_pc_vld, piton_pc};\n`endif // PITON_ARIANE\n", what)
+
+    patches = {
+        "fake_mem_ctrl.v": memory, "fake_uart.v": uart, "chipset_impl.tmp.v": impl, "system.v": system, "chip.tmp.v": chip, "cva6.sv": cva6,
+        # (the packets that wake the threads of a SPARC core: none for Ariane)
+        "ciop_iob.tmp.v": lambda t, what: sub(t, r"\n\);\n.*endmodule", "\n);\nalways @ *\nbegin\n    noc_out_val = 1'b0;\n"
+                                              "    noc_out_data = `NOC_DATA_WIDTH'b0;\nend\nendmodule", what),
+        "chipset.v": ports(r"\nmodule chipset\(", "\n    output [8:0] obs_con,", r"\nchipset_impl    chipset_impl    \(", "\n    .obs_con(obs_con),"),
+        "tile.tmp.v": ports(r"\nmodule tile\(", "\n    output wire [64:0] obs_pc,", r"ariane_verilog_wrap #\([^;]*?\) core \(", "\n        .obs_pc      ( obs_pc ),"),
+        "ariane_verilog_wrap.sv": ports(r"\n\) \(\n", "  output [64:0] obs_pc,\n", r"\n  \) ariane \(\n", "    .obs_pc,\n"),
+        "ariane.sv": ports(r"\n\) \(\n", "  output logic [64:0] obs_pc,\n", r"\n  \) i_cva6 \(\n", "    .obs_pc,\n"),
+    }
+    F, inc = [], os.path.join(out, "inc")
+    for f in sources(d, conf="2x2"):
+        b = os.path.basename(f)
+        if b in ("top.v", "monitor.tmp.v", "pc_cmp.tmp.v", "instr_tracer.sv", "instr_tracer_if.sv", "nc_inv_chk.v"):
+            continue                             # (test bench)
+        F.append(os.path.join(d, f))
+        if b in patches:
+            t = patches.pop(b)(open(F[-1]).read(), b)
+            F[-1] = os.path.join(out, "src", b)
+            put(F[-1], t)
+    if patches:
+        sys.exit(f"not found: {', '.join(patches)}")
+    os.makedirs(inc, exist_ok=True)
+    for f in sources(d, "verilogIncludeFiles", "2x2"):
+        put(os.path.join(inc, os.path.basename(f)), open(os.path.join(d, f)).read() + "\n")     # (sv2v wants the last line to end)
+    core, new = (os.path.join(out, x) for x in ("piton4_core.v", "new.v"))
+    subprocess.run([gen_ot.fetch_sv2v(), "-DVERILATOR", "-DDSYNC_MUX", "-DDISABLE_ALL_MONITORS", "-I" + inc] + F
+                   + ["--top=system", "-w", new], check=True)
+    # (Yosys knows an asynchronous reset by its `if`)
+    put(core, sub(open(new).read(), r"(always @\(posedge \w+ or negedge (\w+)\)) (\S[^\n]*) <= \((~\2) \? ([^\n]*) : ([^\n]*)\);",
+                  r"\1 if (\4) \3 <= \5; else \3 <= \6;", "registers", 3))
+    os.remove(new)
+    put(os.path.join(out, "piton4.v"), PITON_TOP)
+    print(f"{out}: {open(core).read().count(chr(10)):,} lines")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("design", choices=["c910", "c906"])
-    ap.add_argument("--test", default="cmark")
-    ap.add_argument("--iterations", type=int, default=1000, help="CoreMark iterations (about 200,000 cycles each)")
+    ap.add_argument("design", choices=["c910", "c906", "piton4"])
+    ap.add_argument("--test", help="program of RTLMeter's descriptor (default: cmark; piton4: dhry)")
+    ap.add_argument("--iterations", type=int, help="default: enough for any run (a CoreMark iteration takes about 200,000 cycles, one of Dhrystone 250)")
     a = ap.parse_args()
     globals()[a.design](a)
 

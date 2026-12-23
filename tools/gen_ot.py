@@ -65,6 +65,10 @@ def fetch():
         env = dict(os.environ, PATH=os.path.join(VENV, "bin") + ":" + os.environ["PATH"])
         sh([os.path.join(VENV, "bin", "fusesoc"), "--cores-root=" + SRC, "run", "--flag=fileset_top",
             "--target=lint", "--setup", "--build-root=" + FS, CORE], env=env, stdout=subprocess.DEVNULL)
+    return py, fetch_sv2v()
+
+
+def fetch_sv2v():
     sv2v = os.path.join(OT, "tools", "sv2v-Linux", "sv2v")
     if not os.path.exists(sv2v):
         d = os.path.join(OT, "tools")
@@ -73,7 +77,7 @@ def fetch():
             "--clobber", "-D", d])
         zipfile.ZipFile(os.path.join(d, "sv2v-Linux.zip")).extractall(d)
         os.chmod(sv2v, 0o755)
-    return py, sv2v
+    return sv2v
 
 
 # sv2v-only workarounds in the fusesoc copy of the sources; behaviour-neutral, idempotent
