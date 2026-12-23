@@ -7,6 +7,11 @@ Wilsey's group at the University of Cincinnati: logical processes, optimistic
 execution with rollback, cancellation strategies, GVT, fossil collection, and
 bounded optimism.
 
+It covers the interpreted kernels in `src/`. The compiled, partitioned simulator that
+the current results come from (`tools/gsplit.py`: Verilator models under a conservative
+runtime) is described in the [README](../README.md#how-it-works) and, with its history,
+in the [ROADMAP](ROADMAP.md#progress).
+
 ## 1. Pipeline
 
 ```
@@ -40,7 +45,10 @@ netlist format is documented in [NETLIST_FORMAT.md](NETLIST_FORMAT.md).
   depend on the order events are processed within a timestep.
 * **Flops** are triggered only by their clock. On a rising (or falling) edge they
   sample D's value from *before* this timestep, so a D change at the same instant
-  cannot race with the edge.
+  cannot race with the edge. For a flop clocked by another flop (a divider) this differs
+  from Verilog, where the divided clock and data launched by the same edge both change
+  before the second flop samples, so that it sees the new data. No netlist in the suite
+  has such a flop, and `tools/yosys2wnet.py` warns about them.
 * **Stimulus** is a pure function of (seed, input bit index, phase): bit *i* in
   cycle *c* is bit *i mod 64* of `mix64(seed·K ⊕ (i/64)<<32 ⊕ c)`, so gate-level and
   word-level netlists of the same design (and the Verilator and Icarus testbenches)
@@ -290,10 +298,11 @@ Four independent checks, all automated:
   these) are not implemented.
 * **Interpretation vs compilation.** hdlpdes interprets netlists; Verilator compiles
   RTL to C++ and is 10–100× faster single-threaded on these designs. A PDES layer
-  over compiled per-partition code is the natural way to make the RTL path
-  competitive in absolute terms.
-* **No conservative kernel yet.** A Chandy-Misra-Bryant null-message or
-  YAWNS-style synchronous kernel would allow optimistic vs. conservative
-  comparisons on the same models. Gate delays give natural lookahead.
+  over compiled per-partition code makes the RTL path competitive in absolute terms.
+  It now exists as `tools/gsplit.py`.
+* **No conservative kernel for the netlist models.** The compiled partitions run under a
+  Chandy-Misra-Bryant runtime and have been compared with Time Warp there (ROADMAP,
+  *Optimism on gated splits*). The interpreted models have only the optimistic kernel;
+  gate delays would give a conservative one natural lookahead.
 * The stimulus is random-vector. Real testbenches with behavioral stimulus would
   require a stimulus LP that sends messages.
