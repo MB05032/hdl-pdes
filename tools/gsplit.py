@@ -3471,6 +3471,17 @@ class Split:
             out.append((P, "ck" if x["ck"] else "comb", need))
         return out
 
+    def same_step(self):
+        """Channels whose message of a time step the receiver waits for within that step:
+        the need sets of its phases (_schedule) and gated copies of primary clocks. Between
+        machines each one adds a network latency to the cycle (tools/procmap.py)."""
+        out = set()
+        for p in range(self.k):
+            ins = [(ci, ch) for ci, ch in enumerate(self.chans) if ch["dst"] == p]
+            out |= {ins[i][0] for _, _, need in self._schedule(p) for i in need}
+            out |= {ci for ci, ch in ins if ch["phase"] < (0, 0)}
+        return out
+
     def predict(self, vt, R=None, mono=1.36e6):
         """Predicted time per cycle (TSC) by replaying the runtime's schedule (see
         replay_schedule). The structure (per partition: main- and derived-clock work, the
@@ -4057,6 +4068,7 @@ def main():
         rows, res = profile(sp, a.cycles, a.clock_ratio, pth,     # (gated builds: with the choice just made)
                             {"HDLPDES_NBAGATE": "auto"} if NBAGATE and sp.gated else None)
         print(f"{pth} thread(s), {res['cycles']} cycles, {res['cycles'] / res['wall_sec']:,.0f} cycles/s (instrumented)")
+        same = sp.same_step()
         for r in rows:
             print(f"  p{r['p']}: {r['tsc_per_cycle']:>10,.0f} TSC/cycle ({100 * r['share']:4.1f}%): edge {r['edge']:,.0f}, "
                   f"fall {r['fall']:,.0f}, comb phase {r['comb']:,.0f}, inputs {r['inputs']:,.0f}; {r['evals_per_cycle']:.2f} evals/cycle"
@@ -4065,8 +4077,9 @@ def main():
             chg = sum(c for _, _, c in act) / max(1, sum(m for _, m, _ in act))
             print(f"      state {r['state_bytes'] / 1024:,.0f} KiB, checkpoint save {r['save_tsc']:,.0f} / restore "
                   f"{r['restore_tsc']:,.0f} TSC; inputs: {len(act)} channels, {100 * chg:.1f}% of messages change a value"
-                  + "".join(f"\n        ch{ci} p{sp.chans[ci]['src']} d{sp.chans[ci]['depth']} {sp.chans[ci]['bits']}b: "
-                            f"{100 * c / m:.1f}%" for ci, m, c in act))
+                  + "".join(f"\n        ch{ci} p{sp.chans[ci]['src']} l{sp.chans[ci]['phase'][0]} "
+                            f"d{sp.chans[ci]['depth']} {sp.chans[ci]['bits']}b: "
+                            f"{100 * c / m:.1f}%{' same-step' if ci in same else ''}" for ci, m, c in act))
         if a.out:
             with open(a.out, "a") as f:
                 f.write(json.dumps({"design": sp.design, "partition": os.path.basename(sp.dir), "kind": "profile",
