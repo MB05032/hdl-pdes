@@ -135,6 +135,19 @@ def dump(cmd, path):
     return out
 
 
+def kept(verilog, mn):
+    """Whether a member of a partition's model has the value of the signal it is named after. The module of the partition itself comes
+    from Yosys (the instances in it are the design's own source): a register that the design assigns in parts is several
+    registers there, and Verilator keeps the net that joins them only as far as something reads it. So of that module only
+    registers and inputs count."""
+    own = set(re.findall(r"^  (?:reg|input) (?:\[\d+:\d+\] )?(\w+)\b", open(verilog).read(), re.M))
+
+    def f(x):
+        x = x.split(mn + "__DOT__")[-1]
+        return "__DOT__" in x or x in own
+    return f
+
+
 def compare(sp, cycles, seed, ratios, threads):
     """The registers of split sp and of monolithic Verilator after so many cycles. Prints the result, returns the names that differ."""
     regs, d = Registers(sp.design), os.path.dirname(vr.build(sp.design, 1))
@@ -154,7 +167,8 @@ def compare(sp, cycles, seed, ratios, threads):
     tabs, var = [], {}
     for mn in dict.fromkeys(sp.cls.values()):
         ps = [p for p in range(sp.k) if sp.cls[p] == mn]
-        f, var[mn] = table(os.path.join(sp.dir, f"obj_{mn}"), mn, f"V{mn}_state", lambda x: any(regs.of(clean[p](x)) for p in ps))
+        real = kept(os.path.join(sp.dir, mn + ".v"), mn)
+        f, var[mn] = table(os.path.join(sp.dir, f"obj_{mn}"), mn, f"V{mn}_state", lambda x: real(x) and any(regs.of(clean[p](x)) for p in ps))
         tabs.append(f)
     dirs = [os.path.join(sp.dir, f"obj_{mn}") for mn in var]
     exe = os.path.join(sp.dir, "Vstate")
