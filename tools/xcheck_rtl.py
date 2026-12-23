@@ -58,6 +58,9 @@ def main():
     if rn != gn:
         sys.exit(f"output lists differ:\n rtl  {rn[:8]}...\n gate {gn[:8]}...")
     r, g = dump(rtl, cycles, seed, ratios), dump(gate, cycles, seed, ratios)
+    if not r or len(r) != len(g):       # (zip would compare the common part, or nothing, and report MATCH)
+        sys.exit(f"dumps differ in length: {len(r)} cycles from {os.path.basename(rtl)}, "
+                 f"{len(g)} from {os.path.basename(gate)}")
     bad = 0
     for cyc, (a, b) in enumerate(zip(r, g)):
         if a != b:

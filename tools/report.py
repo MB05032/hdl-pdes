@@ -303,8 +303,8 @@ def main():
                    f"<td>{dj['gates']:,}</td><td>{dj['flops']:,}</td>"
                    f"<td>{s['cycles']:,}</td><td>{sj['events'] / s['cycles']:,.0f}</td>"
                    f"<td>{s['wall']:.3f}s</td><td>{sj['events_per_sec'] / 1e6:.1f}</td>"
-                   f"<td>{b['speedup']:.2f}×</td><td>{esc(b['suite'])}: {esc(b['label'])}</td></tr>"
-                   if b else "<td>–</td><td></td></tr>")
+                   + (f"<td>{b['speedup']:.2f}×</td><td>{esc(b['suite'])}: {esc(b['label'])}</td></tr>"
+                      if b else "<td>–</td><td></td></tr>"))
     out.append("</table></div>")
 
     # Scaling chart

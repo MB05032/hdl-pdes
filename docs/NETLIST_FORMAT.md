@@ -73,8 +73,16 @@ An **operand** is a concatenation, LSB first, of net slices: `net` (the whole ne
 | MEMRD | ADDR | one asynchronous read port of `$mem_v2` |
 
 Semantics follow yosys's simulation library with X replaced by 0 (2-state; division by
-zero returns all ones / A). Operands wider than 64 bits are allowed only where the
-evaluator slices them (PMUX B, BMUX A, and the shifted operand of shifts).
+zero returns all ones / A, where Verilator returns 0 for both). Operands wider than 64
+bits are allowed only where the evaluator slices them (PMUX B, BMUX A, and the shifted
+operand of shifts).
 
-Limitations: one write port per memory (positive edge), asynchronous read ports only,
-no latches, cell outputs at most 64 bits wide.
+## Limitations
+
+* One write port per memory (positive edge), asynchronous read ports only, no latches,
+  cell outputs at most 64 bits wide.
+* Registers and memory write ports should be clocked by an input. On a clock made by
+  another register they load and run, but sample their data from before the time step,
+  while Verilog delivers the new value ([DESIGN.md](DESIGN.md), section 2).
+  `tools/yosys2wnet.py` warns, and `tools/partan.py` refuses such netlists. Designs with
+  derived clocks belong in `tools/gsplit.py`.

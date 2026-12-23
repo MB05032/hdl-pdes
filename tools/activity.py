@@ -35,18 +35,26 @@ def build(design, depth):
         return exe
     os.makedirs(d, exist_ok=True)
     tb = vr.testbench(design)
+
+    def patch(tb, old, new):
+        if tb.count(old) != 1:        # (a silent miss would trace nothing: every port idle)
+            sys.exit(f"tools/activity.py: {old.strip()!r} occurs {tb.count(old)} times in the testbench of "
+                     "tools/verilator_ref.py, expected once; adapt the patches to it")
+        return tb.replace(old, new)
     # trace into the file named by $HDLPDES_VCD during cycle windows from $HDLPDES_WIN
     # ("start:len,start:len"): dump after every eval at time t
-    tb = tb.replace('#include "verilated.h"', '#include "verilated.h"\n#include "verilated_vcd_c.h"\n#include <vector>\n#include <utility>')
-    tb = tb.replace(f'  V{design} top{{&ctx}};',
-                    f'  ctx.traceEverOn(true);\n  V{design} top{{&ctx}};\n'
-                    '  VerilatedVcdC* tfp = new VerilatedVcdC; top.trace(tfp, 99); tfp->open(getenv("HDLPDES_VCD"));\n'
-                    '  std::vector<std::pair<uint64_t, uint64_t>> win;\n'
-                    '  { const char* w = getenv("HDLPDES_WIN"); while (w && *w) { char* e; uint64_t a = strtoull(w, &e, 10);'
-                    ' uint64_t n = strtoull(e + 1, &e, 10); win.push_back({a, a + n}); w = *e ? e + 1 : e; } }\n'
-                    '  auto inwin = [&](uint64_t c) { for (auto& p : win) if (c >= p.first && c < p.second) return true; return false; };')
+    tb = patch(tb, '#include "verilated.h"',
+               '#include "verilated.h"\n#include "verilated_vcd_c.h"\n#include <vector>\n#include <utility>')
+    tb = patch(tb, f'  V{design} top{{&ctx}};',
+               f'  ctx.traceEverOn(true);\n  V{design} top{{&ctx}};\n'
+               '  VerilatedVcdC* tfp = new VerilatedVcdC; top.trace(tfp, 99); tfp->open(getenv("HDLPDES_VCD"));\n'
+               '  std::vector<std::pair<uint64_t, uint64_t>> win;\n'
+               '  { const char* w = getenv("HDLPDES_WIN"); while (w && *w) { char* e; uint64_t a = strtoull(w, &e, 10);'
+               ' uint64_t n = strtoull(e + 1, &e, 10); win.push_back({a, a + n}); w = *e ? e + 1 : e; } }\n'
+               '  auto inwin = [&](uint64_t c) { for (auto& p : win) if (c >= p.first && c < p.second) return true; return false; };')
     # dump after the final eval of each time step
-    tb = tb.replace('    top.eval();\n  }\n', '    top.eval();\n    if (inwin((t / r[0]) >> 1)) tfp->dump(t);\n  }\n  tfp->close();\n')
+    tb = patch(tb, '    top.eval();\n  }\n',
+               '    top.eval();\n    if (inwin((t / r[0]) >> 1)) tfp->dump(t);\n  }\n  tfp->close();\n')
     tbf = os.path.join(d, "tb.cpp")
     open(tbf, "w").write(tb)
     cmd = ["verilator", "--cc", "--exe", "--build", "-j", "4", "-O3", "--x-assign", "fast",
