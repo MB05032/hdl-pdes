@@ -68,6 +68,9 @@ GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threa
     ("regbank", "inst:designs/specs/regbank_2.json", 5000, "1,2", ""),        # decoders and memories, mostly idle (for the gate)
     ("loops", "inst:designs/specs/loops_3.json", 5000, "1,3", ""),            # logic that Verilator settles in a loop (for the gate)
     ("twodrv", "inst:designs/specs/twodrv_2.json", 5000, "1,2", ""),          # nets with a constant as a second driver
+    ("clkmux", "inst:designs/specs/clkmux_4.json", 5000, "1,4", ""),          # a switched clock, values sampled between two of their changes
+    ("latein", "inst:designs/specs/latein_4.json", 3000, "1,4", "clk=1,clkb=2"),   # data inputs that change at the moment of a derived clock's edge
+    ("softrst", "inst:designs/specs/softrst_3.json", 3000, "1,3", "", {"HDLPDES_EXACT_RESETS": "1"}),   # resets in mid-run
 ]
 AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock ratios, partitions)
     ("mdsoc_2x2", "2000:12000", "", "3"),
@@ -77,6 +80,9 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
     ("regbank", "2000:12000", "", "2"),
     ("clkgate", "2000:12000", "", "3"),
     ("loops", "2000:12000", "", "3"),
+    ("clkmux", "2000:12000", "", "3"),
+    ("latein", "2000:12000", "clk=1,clkb=2", "2"),
+    ("softrst", "500:6500", "", "2"),            # (finds out by itself that resets have to be followed exactly)
 ]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
@@ -134,8 +140,8 @@ def main():
                 fails += not ok
                 print(f"{'PASS' if ok else 'FAIL'}  split  {line}", flush=True)
     if "--split" in sys.argv:
-        for (d, part, n, th, r), g in itertools.product(GSPLIT, ("1", "5") if "--gated" in sys.argv else ("",)):
-            env = dict(os.environ, HDLPDES_NBAGATE=g) if g else None
+        for (d, part, n, th, r, *more), g in itertools.product(GSPLIT, ("1", "5") if "--gated" in sys.argv else ("",)):
+            env = dict(os.environ, **(more[0] if more else {}), **({"HDLPDES_NBAGATE": g} if g else {}))
             out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsplit.py"), "xcheck", d, part,
                                   str(n), "--threads", th, "--state"] + (["--clock-ratio", r] if r else []),
                                  capture_output=True, text=True, env=env)
@@ -144,6 +150,12 @@ def main():
                 ok = out.returncode == 0 and ("MATCH" in line or "all equal" in line)
                 fails += not ok
                 print(f"{'PASS' if ok else 'FAIL'}  gsplit {line}{' (gate mode 5)' if g == '5' else ''}", flush=True)
+        # without HDLPDES_EXACT_RESETS, a reset in mid-run comes one clock edge late: the run has to say so
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsplit.py"), "xcheck", "softrst",
+                              "inst:designs/specs/softrst_3.json", "3000", "--threads", "1"], capture_output=True, text=True)
+        ok = "another partition asserted a reset" in out.stdout
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  gsplit softrst: a reset in mid-run is {'' if ok else 'NOT '}reported", flush=True)
     if "--auto" in sys.argv:
         for d, w, r, k in AUTO:
             out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "autosplit.py"), "run", d, "--window", w, "--parts", k, "--tag", "_test",

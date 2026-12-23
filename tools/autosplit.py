@@ -420,7 +420,7 @@ def ancestors(tree, P):
 # ------------------------------------------------------------------------------ analysed splits
 KEEP = ("design", "mode", "trace", "k", "cls", "mods", "chans", "pin", "clocks", "dom", "reset", "width", "unit_part", "unit_of",
         "glue_seq", "expand_all", "duplicated", "dir", "skipfall", "gated", "comb_through", "notes", "nclasses", "exe", "G",
-        "cells", "nets", "pname")
+        "cells", "nets", "pname", "early", "exact_resets")
 
 
 class Light:
@@ -443,6 +443,10 @@ class Together(Exception):
     def __init__(self, text, groups):
         super().__init__(text)
         self.groups = groups
+
+
+class LateReset(SystemExit):
+    """A split is not exact because another partition asserted a reset in mid-run (see gsplit.py, 6.)."""
 
 
 def analyse(design, spec, trace):
@@ -654,7 +658,7 @@ class Graph:
             lat = sp._latchports(sp.mods[p])
             ckp = {(sp.chans[ci]["src"], pn) for ci in eck for pn in sp.chans[ci]["ports"]}
             self.latch += sorted({(self.ix[tuple(r[4])], p) for r in sp.pin[p]
-                                  if r[0] == "bnd" and r[1] in lat and tuple(r[4]) not in ckp})
+                                  if r[0] in ("bnd", "early") and r[1] in lat and tuple(r[4]) not in ckp})
             v = 0
             for r in sp.pin[p]:
                 if r[0] == "clock":
@@ -683,7 +687,7 @@ class Graph:
                         only[i] += w
             of = dict(zip(inp, zip(tot, only)))
             for r in sp.pin[p]:
-                if r[0] == "bnd":
+                if r[0] in ("bnd", "early"):
                     a, b = self.cone.get((self.ix[tuple(r[4])], p), (0.0, 0.0))
                     w, o = of[r[1]]
                     self.cone[(self.ix[tuple(r[4])], p)] = (a + w, b + o)
@@ -726,7 +730,7 @@ def read_trace(sp, G, p, path):
     off += 4 * nr
     off += 32                                    # (time and number of steps)
     a = np.frombuffer(raw[off:], "<u4")
-    port = {ri: G.ix[(r[4][0], r[4][1])] for ri, r in enumerate(sp.pin[p]) if r[0] == "bnd"}
+    port = {ri: G.ix[(r[4][0], r[4][1])] for ri, r in enumerate(sp.pin[p]) if r[0] in ("bnd", "early")}
     recs, i, lv = [], 0, G.levels[p]
     aa = a.tolist()
     n = len(aa)
@@ -1009,6 +1013,8 @@ def spec_of(sp, tree, part, note="", coarse=False, rates=None):
     spec = {"units": dict(sorted(units.items())), "from": note}
     if rates:
         spec["rates"] = rates
+    if sp.exact_resets:
+        spec["exact_resets"] = True
     for k, v in (("glue", dict(sorted(g.items()))), ("expand", dict(sorted(expand.items()))), ("dup", dup)):
         if v:
             spec[k] = v
@@ -1082,14 +1088,16 @@ def exact(design, b, name, cycles, ratios):
     split is a bug of these tools, and its speed means nothing (cores that go astray do less work)."""
     ref = reference(design, name, cycles, ratios)
     po = b["spec"][:-5] + ".po"
-    subprocess.run([b["exe"], str(cycles), "1", po, str(b["k"])] + list(vr.ratio_args(design, ratios)),
-                   env=dict(os.environ, HDLPDES_NBAGATE="1"), check=True, capture_output=True)
+    r = subprocess.run([b["exe"], str(cycles), "1", po, str(b["k"])] + list(vr.ratio_args(design, ratios)),
+                       env=dict(os.environ, HDLPDES_NBAGATE="1"), check=True, capture_output=True, text=True)
     got = digest(po)
     if got != ref:
         bad = next((i for i, (x, y) in enumerate(zip(ref[1], got[1])) if x != y), None)
-        sys.exit(f"{design} {os.path.basename(b['spec'])}: NOT EXACT in workload {name}: "
-                 + (f"outputs differ within cycles {1000 * bad} to {1000 * (bad + 1)}" if bad is not None else f"{got[0]} cycles instead of {ref[0]}")
-                 + f" (outputs kept in {po})")
+        late = "another partition asserted a reset" in r.stderr
+        raise (LateReset if late else SystemExit)(
+            f"{design} {os.path.basename(b['spec'])}: NOT EXACT in workload {name}: "
+            + (f"outputs differ within cycles {1000 * bad} to {1000 * (bad + 1)}" if bad is not None else f"{got[0]} cycles instead of {ref[0]}")
+            + (", after resets in mid-run (exact_resets, see tools/gsplit.py)" if late else "") + f" (outputs kept in {po})")
     os.remove(po)
 
 
@@ -1196,6 +1204,8 @@ def cmd_units(a):
         spec["expand"] = {q: min(u for cn, u in glue.items() if cn.startswith(q + ".")) for q in leaves}
     if a.refine:
         spec["rates"] = write_rates(a.design, a.names.split(","))
+    if a.exact_resets or os.path.exists(P["units"]) and json.load(open(P["units"])).get("exact_resets"):
+        spec["exact_resets"] = True
     write_if_changed(P["units"], json.dumps(spec, indent=1))
     big = sorted(items, key=lambda q: -tot[q])
     print(f"{a.design}: {len(set(items.values()))} units of {len(items)} instances, {100 * (1 - sum(tot[q] for q in items) / T):.1f}% of the {kind} "
@@ -1259,7 +1269,15 @@ def cmd_trace(a):
         r = record(sp, tg, win, a.clock_ratio, a.threads, load)
         A = assemble(sp, tg, win, a.clock_ratio)
         pickle.dump(A, open(trace_file(a.design, name), "wb"), protocol=5)
-        exact(a.design, {"spec": P["units"], "exe": sp.exe, "k": a.threads}, name, hi, a.clock_ratio)   # (every unit a partition: the hardest case)
+        try:
+            exact(a.design, {"spec": P["units"], "exe": sp.exe, "k": a.threads}, name, hi, a.clock_ratio)   # (every unit a partition: the hardest case)
+        except LateReset as e:
+            if sp.exact_resets:
+                raise
+            print(f"{e}\n{a.design}: resets are signals like any other from here on", flush=True)
+            write_if_changed(P["units"], json.dumps(dict(json.load(open(P["units"])), exact_resets=True), indent=1))
+            cmd_build(a)
+            return cmd_trace(a)
         for p in range(sp.k if not a.raw else 0):
             os.remove(f"{tg}.{p}")
         c = in_split(A["cost"], machine(), a.parts)
@@ -1538,6 +1556,8 @@ def main():
     ap.add_argument("--units", type=int, default=100, help="at most about this many units: tiny instances share one")
     ap.add_argument("--refine", action="store_true", help="units: choose them again, by the costs measured in the traces --names")
     ap.add_argument("--open", default="", help="further instances to open (comma-separated)")
+    ap.add_argument("--exact-resets", action="store_true", help="units: follow asynchronous resets between partitions like any other signal "
+                    "(slower; trace turns it on by itself if a design asserts resets in mid-run and its outputs change)")
     ap.add_argument("--window", default="2000:42000", help="cycles A:B the workload is sampled and measured in")
     ap.add_argument("--windows", type=int, default=16, help="sampled windows (as many again for each other measurement)")
     ap.add_argument("--len", type=int, default=128, help="cycles per window")
