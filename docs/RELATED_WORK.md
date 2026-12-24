@@ -39,9 +39,9 @@ here, and they cannot be compared directly with each other or with this reposito
 4. **That gating does not help on Rocket is probably a limit of the gate, not of the design.**
    `tools/nbagate.py` skips whole functions as Verilator emits them, and on Rocket only 1–9% of the
    function runs change nothing. GSIM skips much smaller groups, 20 to 50 nodes at most, and reports that
-   this "significantly improves performance for all designs", Rocket among them. The `autosplit` branch
-   (not merged) follows the same idea from its own measurements: its `tools/regroup.py` cuts Verilator's
-   functions by activity before gating them.
+   this "significantly improves performance for all designs", Rocket among them. The automatic flow follows
+   the same idea from its own measurements: `tools/regroup.py` cuts Verilator's functions by activity before
+   gating them.
 
 5. **A conservative protocol is a sound choice at this grain.** The well-known negative result (Soulé and
    Gupta, 1991) is about one logical process per logic element. Here a logical process is a compiled
@@ -104,7 +104,7 @@ WSE-2 at up to 18.5× Verilator. FoldSim folds repeated instances onto one FPGA.
 | same-step channels stay in one process (`procmap`) | Lotus: "any two tasks that communicate with a same-cycle edge must be placed on the same FPGA" |
 | lookahead from a pipeline of registers | Lotus: coarsening and temporal unrolling, found by its compiler. Here the spec declares it |
 
-P²SIM is closest to the automatic partitioner on the `autosplit` branch. The differences: P²SIM partitions
+P²SIM is closest to the automatic partitioner here (`tools/autosplit.py`). The differences: P²SIM partitions
 a graph whose weights come from co-activity signatures, while `autosplit` searches by replaying the
 asynchronous runtime on a trace. P²SIM's units are blocks of logic, while `autosplit` starts from module
 instances. P²SIM profiles the first 2% of the cycles, which on Earl Grey would be mostly boot.
@@ -152,8 +152,9 @@ instances. P²SIM profiles the first 2% of the cycles, which on Earl Grey would 
 - **Load balance after gating.** Lotus reports the effect seen here: skipping inactive work cut the
   instructions 3.3× on its multicore benchmark but gave only 2.3× in speed, because idle time grew to 60%,
   "primarily due to load imbalance". P²SIM gains 20–30% from balancing by activity.
-- **Designs.** The real designs here are two SoCs. RTLMeter is the benchmark suite of Verilator's own
-  developers, and results on it would be easier to compare. The `autosplit` branch has begun to use it.
+- **Designs.** RTLMeter is the benchmark suite of Verilator's own developers. Five of the designs here come
+  from it, with its programs: C906, C910, EH1, OpenPiton and Vortex. They run in this repository's own test
+  bench, though, so their speeds cannot be set against results published for RTLMeter.
 
 ## Protocols: what changed since the 1990s
 

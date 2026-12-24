@@ -155,7 +155,7 @@ predicted) they were slower than one machine with two cores: 17.1k against 22.8k
 In this hand-made split one partition holds everything outside the four tiles. A second machine brings
 1.3× at best, so prediction has little to win.
 
-The automatic partitioner on branch `autosplit` balances Rocket much better: 6.9 µs per cycle on two
+The automatic partitioner (`tools/autosplit.py`, an early version) balances Rocket much better: 6.9 µs per cycle on two
 cores and 3.6 µs on four. That split was not run on two machines. A replay with perfect prediction gives
 1.6× over the best alternative at 2 µs and 2.2× from 6 µs on. With the overhead seen above, 1.4–1.7× is
 more likely (an estimate). A design this fast is in the range where waiting is no option.
