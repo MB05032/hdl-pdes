@@ -4591,9 +4591,11 @@ class Split:
                     early = []
                 if early:
                     src = sorted({self.chans[c]["src"] for c in early})
-                    raise self._unsupported(f"partition {p}: an output at phase {P} depends combinationally on input(s) from "
-                                            f"p{', p'.join(map(str, src))} that also clock logic here one level later; not "
-                                            "supported", [p] + src)
+                    e = self._unsupported(f"partition {p}: an output at phase {P} depends combinationally on input(s) from "
+                                          f"p{', p'.join(map(str, src))} that also clock logic here one level later; not "
+                                          "supported", [p] + src)
+                    e.loops = {(p, pn) for c in early if self.chans[c]["src"] == p for pn in self.chans[c]["ports"]}
+                    raise e
             out.append((P, "ck" if x["ck"] else "comb", need))
         # A value and its earlier versions (_early_versions) are one input. A message says so if its value is the one that
         # an earlier version of the same moment has brought: whoever waits for the later one needs that one too.
