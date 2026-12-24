@@ -17,7 +17,7 @@
               The time that each partition spent in evals corrects the costs of the units in it, and the search
               runs again.
 
-usage (docs/ROADMAP.md, "General partitioning"):
+usage (how it works, what it was measured on and where it ends: docs/PARTITIONING.md):
   tools/autosplit.py units|build DESIGN ...            (compute-heavy)
   tools/autosplit.py trace DESIGN --window 150000:400000   (needs a quiet machine)
   tools/autosplit.py search DESIGN --parts 4 ...       (compute-heavy)
@@ -64,6 +64,14 @@ FITTED = ("lat", "msg", "word", "app", "appw", "step", "pi")
 
 def enc(ph):
     return 64 * (ph[0] + 1) + min(ph[1], 63)
+
+
+def ran(cmd, **kw):
+    """Runs a command to its end; one that fails (a runtime that stands still, say) ends this program with what it said."""
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode:
+        sys.exit(f"{cmd[0]} failed ({r.returncode}):\n{r.stdout[-1000:]}{r.stderr[-4000:]}")
+    return r
 
 
 def out_dir(design):
@@ -612,11 +620,7 @@ class Graph:
         self.version = Graph.version
         self.nodes = sorted(sp.port_deps)
         self.ix = {n: i for i, n in enumerate(self.nodes)}
-        spec = {}
-        for ch in sp.chans:
-            m, _ = sp._evmask([sp.chans.index(ch)])
-            for pn in ch["ports"]:
-                spec[(ch["src"], pn)] = spec.get((ch["src"], pn), 0) | m
+        at = {n: sum(1 << (2 * c + (0 if e else 1)) for c, e in ev if c >= 0) for n, ev in sp.port_events.items()}
         self.src, self.base, self.words, self.mask, self.uph = [], [], [], [], []
         self.deps, self.readers = [], []
         for a, pn in self.nodes:
@@ -627,7 +631,7 @@ class Graph:
             self.src.append(a)
             self.base.append(enc((max(lv), 0)) if lv else -1)
             self.words.append((sp.width[(a, pn)] + 63) // 64)
-            self.mask.append(spec.get((a, pn), 0))
+            self.mask.append(at[(a, pn)])
             self.uph.append(enc(sp.port_phase[(a, pn)]))
             self.deps.append(sorted(self.ix[d] for d in comb if d in self.ix))
             self.readers.append([])
@@ -655,10 +659,8 @@ class Graph:
                 self.ck.append((p, enc(P), m, sorted({self.ix[(sp.chans[ci]["src"], pn)] for ci in need
                                                       for pn in sp.chans[ci]["ports"]}),
                                 {self.ix[(sp.chans[ci]["src"], pn)] for ci in cks for pn in sp.chans[ci]["ports"]}))
-            lat = sp._latchports(sp.mods[p])
             ckp = {(sp.chans[ci]["src"], pn) for ci in eck for pn in sp.chans[ci]["ports"]}
-            self.latch += sorted({(self.ix[tuple(r[4])], p) for r in sp.pin[p]
-                                  if r[0] in ("bnd", "early") and r[1] in lat and tuple(r[4]) not in ckp})
+            self.latch += sorted((self.ix[n], p) for n in sp.latchpin[p] if n not in ckp and self.mask[self.ix[n]])
             v = 0
             for r in sp.pin[p]:
                 if r[0] == "clock":
@@ -708,8 +710,7 @@ def record(sp, out, windows, ratios, threads, load=None):
             tmap[u] = q = ld.index(min(ld))
             ld[q] += load[u]
         env["HDLPDES_MAP"] = ",".join(map(str, tmap))
-    r = subprocess.run([sp.exe, str(start + period * (count - 1) + ln + 4), "1", "-", str(threads)] + list(vr.ratio_args(sp.design, ratios)),
-                       env=env, capture_output=True, text=True, check=True)
+    r = ran([sp.exe, str(start + period * (count - 1) + ln + 4), "1", "-", str(threads)] + list(vr.ratio_args(sp.design, ratios)), env=env)
     if r.stderr:
         print(r.stderr.strip()[:1000], file=sys.stderr)
     return json.loads(r.stdout.strip().splitlines()[-1])
@@ -919,8 +920,9 @@ def engine():
 
 
 def machine(fitted=True):
-    """Machine constants of the replay (TSC cycles); those of this machine, if there are any."""
-    p = {"lat": 150, "msg": 60, "word": 4, "app": 120, "appw": 12, "step": 60, "fix": 150, "cin": 5, "pi": 25, "cold": 0.2, "cold1": 0.6, "big": 30000}
+    """Machine constants of the replay (TSC cycles): those that `calibrate` fitted on this machine, or else those of a Core i5-3450."""
+    p = {"lat": 189.74, "msg": 96.0, "word": 8.1, "app": 52.72, "appw": 2.93, "step": 23.44, "fix": 148.79, "cin": 2.28, "pi": 25,
+         "cold": 0.21, "cold1": 0.51, "big": 1024.0}
     if fitted and os.path.exists(MACHINE):
         p.update(json.load(open(MACHINE)))
     return p
@@ -948,9 +950,8 @@ class Replay:
 
 
 def search(trace, params, K, effort, secs, threads, seeds=(), starts=16, keep=12, stride=1, seed=1):
-    out = subprocess.run([engine(), trace, "search", f"K={K}", f"effort={effort}", f"secs={secs}", f"threads={threads}", f"keep={keep}",
-                          f"stride={stride}", f"seed={seed}", f"starts={starts}"] + pargs(params),
-                         input="\n".join(" ".join(map(str, p)) for p in seeds) + "\n", capture_output=True, text=True, check=True)
+    out = ran([engine(), trace, "search", f"K={K}", f"effort={effort}", f"secs={secs}", f"threads={threads}", f"keep={keep}",
+               f"stride={stride}", f"seed={seed}", f"starts={starts}"] + pargs(params), input="\n".join(" ".join(map(str, p)) for p in seeds) + "\n")
     return [json.loads(x) for x in out.stdout.splitlines()], out.stderr.strip()
 
 
@@ -1047,8 +1048,7 @@ def run_split(design, exe, k, window, ratios, threads=None, prof=False, stat=Non
         env.pop(x, None)
         if v:
             env[x] = v
-    out = subprocess.run([exe, str(hi), "1", "-", str(threads or k)] + list(vr.ratio_args(design, ratios)), env=env,
-                         capture_output=True, text=True, check=True).stdout.strip().splitlines()
+    out = ran([exe, str(hi), "1", "-", str(threads or k)] + list(vr.ratio_args(design, ratios)), env=env).stdout.strip().splitlines()
     res = json.loads(out[-1])
     r = {"wall": res["tsc"] / res["cycles"], "hz": res["tsc"] / res["wall_sec"], "msgs": res["messages"] / res["cycles"]}
     if prof:
@@ -1088,15 +1088,20 @@ def exact(design, b, name, cycles, ratios):
     split is a bug of these tools, and its speed means nothing (cores that go astray do less work)."""
     ref = reference(design, name, cycles, ratios)
     po = b["spec"][:-5] + ".po"
-    r = subprocess.run([b["exe"], str(cycles), "1", po, str(b["k"])] + list(vr.ratio_args(design, ratios)),
-                       env=dict(os.environ, HDLPDES_NBAGATE="1"), check=True, capture_output=True, text=True)
+    # (a run that records the outputs settles all logic before every rising edge: one that does not, as those that are timed, has
+    # to publish the same values)
+    r, q = (ran([b["exe"], str(cycles), "1", f, str(b["k"])] + list(vr.ratio_args(design, ratios)),
+                env=dict(os.environ, HDLPDES_NBAGATE="1", HDLPDES_SUM="1")) for f in (po, "-"))
+    s1, s2 = (json.loads(x.stdout.strip().splitlines()[-1]).get("sums", []) for x in (r, q))
     got = digest(po)
-    if got != ref:
+    if got != ref or s1 != s2:
         bad = next((i for i, (x, y) in enumerate(zip(ref[1], got[1])) if x != y), None)
         late = "another partition asserted a reset" in r.stderr
         raise (LateReset if late else SystemExit)(
             f"{design} {os.path.basename(b['spec'])}: NOT EXACT in workload {name}: "
-            + (f"outputs differ within cycles {1000 * bad} to {1000 * (bad + 1)}" if bad is not None else f"{got[0]} cycles instead of {ref[0]}")
+            + (f"outputs differ within cycles {1000 * bad} to {1000 * (bad + 1)}" if bad is not None else
+               f"{got[0]} cycles instead of {ref[0]}" if got != ref else "partition(s) "
+               f"{', '.join(str(p) for p, (x, y) in enumerate(zip(s1, s2)) if x != y)} publish other values when the outputs are not recorded")
             + (", after resets in mid-run (exact_resets, see tools/gsplit.py)" if late else "") + f" (outputs kept in {po})")
     os.remove(po)
 

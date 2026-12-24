@@ -650,6 +650,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL simulati
 | `loops` | `designs/rtl` | a chain of tiles whose buses depend on other bits of themselves, for the regression: logic that Verilator settles in a loop |
 | `twodrv` | `designs/rtl` | two blocks joined by nets with a constant as a second driver, for the regression |
 | `clkmux`, `latein`, `softrst` | `designs/rtl` | for the regression: a value sampled between two of its changes in one time step, data inputs that change after a sampling clock edge, a reset in mid-run |
+| `negclk`, `latches`, `idle` | `designs/rtl` | for the regression: a clock that one module inverts and another one uses, latches that are open when their data changes, partitions that hardly ever look at their inputs |
 | `corner` | `designs/rtl` | for the regression: registers with a start value and no reset, a derived clock that is high from the start, a three-state bus with drivers in two blocks, an output that is an input, an undriven one, memories with contents and with 301 write ports |
 | `c910` | XuanTie C910 from RTLMeter (fetched) + `tools/gen_rtlmeter.py` | two out-of-order RV64GC cores, L2, PLIC, AXI, memory; one core runs CoreMark. Held out: no option or heuristic was chosen for it |
 | `c906` | XuanTie C906, likewise | one in-order RV64GCV core with caches, PLIC, AXI, memory, running CoreMark. Held out as well |

@@ -108,19 +108,20 @@ struct Result {
 
 struct Engine {
   const Trace& T; Param A;
-  struct Wait { int q, k; };
+  struct Wait { int q, k, f; };                  // eval k of partition q; f: this value also changes at falling edges
   struct Ev { int ph, P, k, mask; };
   vector<int> ph, cross, seen, ridx, rstep, lastR, firstI, vis, nofall, nin;
   vector<uint64_t> piP; vector<double> pi;       // per primary input: the partitions that read it; per partition: the cost of its own
   vector<vector<int>> phases, applyIdx;          // per partition: extra phases, sorted; per port: eval that applies it (0: the next step's first)
   vector<vector<vector<Wait>>> wait;             // [P][k]: what eval k waits for
-  vector<vector<double>> pub, rcv;               // [P][k]: cost of publishing, of receiving
+  vector<vector<std::array<double, 2>>> pub, rcv;     // [P][k][falling edge]: cost of publishing, of receiving
   vector<Ev> evs;
   int stamp = 0, nmsg = 0, maxn = 0, clash = 0;
   vector<int> eck, est; int estamp = 0;          // per port: the eval that runs what it clocks in the partition looked at (if est is the stamp)
   vector<float> Cw, Cx; vector<u8> has, rclk;     // rclk: the record's work follows a clock edge in the fused partition
   Engine(const Trace& t, const Param& a) : T(t), A(a), ph(t.nP), cross(t.nP), seen(t.nP, 0), ridx(t.nR), rstep(t.nR), lastR(t.nU, -1), firstI(t.nU), eck(t.nP), est(t.nP, 0), rclk(t.nR) {}
 
+  static const int FALL = 0xaaaaaaaa;            // (events: bit 2c clock c rises, 2c + 1 it falls)
   static int kOf(const vector<int>& v, int p) { return 1 + int(std::lower_bound(v.begin(), v.end(), p) - v.begin()); }
 
   void structure(const vector<int>& part) {
@@ -154,7 +155,7 @@ struct Engine {
       const int n = v.size() + 1;                      // the step's first eval, extra phases
       maxn = std::max(maxn, n);
       applyIdx[P].assign(T.nP, 0);
-      wait[P].assign(n, {}); pub[P].assign(n, 0.0); rcv[P].assign(n, 0.0); act[P].assign(n, 0);
+      wait[P].assign(n, {}); pub[P].assign(n, {}); rcv[P].assign(n, {}); act[P].assign(n, 0);
     }
     // need sets: backwards from what each eval publishes or clocks, through ports inside the partition
     vector<vector<vector<int>>> roots(K);
@@ -200,36 +201,39 @@ struct Engine {
           if (ph[x] >= at) continue;                   // (changes later in the step: sampled at the next one)
           if (est[x] == estamp && eck[x] > at) early.push_back(x);
           if (!applyIdx[P][x]) applyIdx[P][x] = k;
-          wait[P][k].push_back({Q, ph[x] <= Z ? 0 : kOf(phases[Q], ph[x])});
+          wait[P][k].push_back({Q, ph[x] <= Z ? 0 : kOf(phases[Q], ph[x]), (T.mask[x] & FALL) != 0});
         } else for (int i = T.depO[x]; i < T.depO[x + 1]; i++) stk.push_back(T.dep[i]);
       }
       if (early.size() && between(part, P, at)) clash++;
      }
     }
     // the first eval of a step: every message of earlier steps; publish costs per (sender eval, receiver)
-    vector<std::set<std::array<int, 3>>> ch(K);          // (phase, receiver, clocks something): one channel each
+    vector<std::map<std::array<int, 3>, std::array<int, 2>>> ch(K);     // (phase, receiver, clocks something): one channel each (words, events)
     for (int x = 0; x < T.nP; x++) if (cross[x]) {
-      const int P = part[T.src[x]], k = ph[x] <= Z ? 0 : kOf(phases[P], ph[x]);
+      const int P = part[T.src[x]];
       uint64_t done = 0, clk = 0;
       for (int i = T.rdO[x]; i < T.rdO[x + 1]; i++) if (T.rdC[i]) clk |= 1ull << part[T.rd[i]];
       for (int i = T.rdO[x]; i < T.rdO[x + 1]; i++) {
         const int Q = part[T.rd[i]];
         if (Q == P || (done >> Q & 1)) continue;
         done |= 1ull << Q; nin[Q]++;
-        wait[Q][0].push_back({P, k});
-        pub[P][k] += A.word * T.words[x];
-        if (ch[P].insert({ph[x], Q, int(clk >> Q & 1)}).second) pub[P][k] += A.msg;
+        auto& c = ch[P][{ph[x], Q, int(clk >> Q & 1)}]; c[0] += T.words[x]; c[1] |= T.mask[x];
       }
     }
+    nmsg = 0;
+    for (int P = 0; P < K; P++) for (auto& [key, c] : ch[P]) {
+      const int k = key[0] <= Z ? 0 : kOf(phases[P], key[0]), f = (c[1] & FALL) != 0;
+      wait[key[1]][0].push_back({P, k, f}); nmsg++;
+      for (int e = 0; e <= f; e++) pub[P][k][e] += A.msg + A.word * c[0];
+    }
     for (int P = 0; P < K; P++) for (auto& w : wait[P]) {
-      std::sort(w.begin(), w.end(), [](const Wait& a, const Wait& b) { return a.q != b.q ? a.q < b.q : a.k < b.k; });
+      std::sort(w.begin(), w.end(), [](const Wait& a, const Wait& b) { return a.q != b.q ? a.q < b.q : a.k != b.k ? a.k < b.k : a.f > b.f; });
       w.erase(std::unique(w.begin(), w.end(), [](const Wait& a, const Wait& b) { return a.q == b.q && a.k == b.k; }), w.end());
     }
-    nmsg = 0; for (auto& c : ch) nmsg += c.size();
     // each message is received once, by the first eval that waits for it
     for (int P = 0; P < K; P++) { std::set<std::pair<int, int>> got;
       for (size_t i = 1; i <= wait[P].size(); i++) { const size_t k = i % wait[P].size();
-        for (auto& w : wait[P][k]) if (got.insert({w.q, w.k}).second) rcv[P][k] += A.app; } }
+        for (auto& w : wait[P][k]) if (got.insert({w.q, w.k}).second) for (int e = 0; e <= w.f; e++) rcv[P][k][e] += A.app; } }
     evs.clear();
     for (int P = 0; P < K; P++) for (size_t k = 0; k < phases[P].size(); k++) evs.push_back({phases[P][k], P, (int)k + 1, act[P][k + 1]});
     std::sort(evs.begin(), evs.end(), [](const Ev& a, const Ev& b) { return a.ph != b.ph ? a.ph < b.ph : a.P < b.P; });
@@ -311,37 +315,38 @@ struct Engine {
       if (s + 1 == T.win[w + 1]) std::fill(lastR.begin(), lastR.end(), -1);
     }
     if (detail) { R.per.assign(K, vector<double>(maxn + 1, 0)); R.phs = phases; }
-    vector<double> tp(K), t0(K), done(row);
+    vector<double> tp(K), t0(K); vector<std::array<double, 2>> done(row);     // when what an eval published last at a rising, at a falling edge was there
     double total = 0;
-    auto cost = [&](size_t at, int P, int k, bool pubs) {
-      double c = Cx[at] + (pubs ? pub[P][k] + rcv[P][k] : 0.0) + (k == 0 ? A.step + (pubs ? 0.0 : pi[P]) : 0.0);
+    auto cost = [&](size_t at, int P, int k, bool rising) {
+      double c = Cx[at] + pub[P][k][!rising] + rcv[P][k][!rising] + (k == 0 ? A.step + (rising ? 0.0 : pi[P]) : 0.0);
       if (has[at]) { const double e = fx[P] + Cw[at]; c += e; R.evals_t[P] += e; R.nev[P]++; }
       return c; };
+    auto there = [&](const Wait& w) { const auto& d = done[w.q * maxn + w.k]; return (w.f ? std::max(d[0], d[1]) : d[0]) + A.lat; };
     si = 0;
     for (int w = off; w < T.nW; w += stride) {
-      std::fill(tp.begin(), tp.end(), 0.0); std::fill(done.begin(), done.end(), 0.0);
+      std::fill(tp.begin(), tp.end(), 0.0); std::fill(done.begin(), done.end(), std::array<double, 2>{});
       for (int s = T.win[w]; s < T.win[w + 1]; s++, si++) {
         const int ev = T.ev[s]; const size_t b = si * row;
         const bool rising = ev & 0x55555555;
         for (int P = 0; P < K; P++) {
           double t = tp[P];
-          if (vis[P] & ev) for (const Wait& q : wait[P][0]) t = std::max(t, done[q.q * maxn + q.k] + A.lat);
+          if (vis[P] & ev) for (const Wait& q : wait[P][0]) t = std::max(t, there(q));
           t0[P] = t;
         }
         for (int P = 0; P < K; P++) {
           R.idle[P] += t0[P] - tp[P];
           const double c = cost(b + P * maxn, P, 0, rising);
           R.busy[P] += c; if (detail) R.per[P][rising ? 0 : maxn] += c;
-          tp[P] = t0[P] + c; if (rising) done[P * maxn] = tp[P];
+          tp[P] = done[P * maxn][!rising] = t0[P] + c;
         }
         for (const Ev& e : evs) {
           if (!(e.mask & ev)) continue;
           double t = tp[e.P];
-          for (const Wait& q : wait[e.P][e.k]) t = std::max(t, done[q.q * maxn + q.k] + A.lat);
+          for (const Wait& q : wait[e.P][e.k]) t = std::max(t, there(q));
           R.idle[e.P] += t - tp[e.P];
           const double c = cost(b + e.P * maxn + e.k, e.P, e.k, true);
           R.busy[e.P] += c; if (detail) R.per[e.P][e.k] += c;
-          tp[e.P] = done[e.P * maxn + e.k] = t + c;
+          tp[e.P] = done[e.P * maxn + e.k][!rising] = t + c;
         }
       }
       total += *std::max_element(tp.begin(), tp.end());

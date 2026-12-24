@@ -1,0 +1,1 @@
+{"sources": ["designs/rtl/latches.v"], "clocks": ["clk"], "reset": ["rst", 1]}

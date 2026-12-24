@@ -15,6 +15,7 @@ measure) and compares the results with monolithic Verilator."""
 import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -72,6 +73,9 @@ GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threa
     ("clkmux", "inst:designs/specs/clkmux_4.json", 5000, "1,4", ""),          # a switched clock, values sampled between two of their changes
     ("latein", "inst:designs/specs/latein_4.json", 3000, "1,4", "clk=1,clkb=2"),   # data inputs that change at the moment of a derived clock's edge
     ("softrst", "inst:designs/specs/softrst_3.json", 3000, "1,3", "", {"HDLPDES_EXACT_RESETS": "1"}),   # resets in mid-run
+    ("negclk", "inst:designs/specs/negclk_3.json", 5000, "1,3", ""),          # an inverted clock, a reset that ends at a falling edge
+    ("idle", "inst:designs/specs/idle_4.json", 3000, "1,4", "clk=1,cks=200", {"HDLPDES_RING": "2"}),    # partitions that hardly ever look at their inputs
+    ("latches", "inst:designs/specs/latches_2.json", 5000, "1,2", ""),        # latches that are open when their data changes
 ]
 AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock ratios, partitions)
     ("mdsoc_2x2", "2000:12000", "", "3"),
@@ -85,6 +89,8 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
     ("clkmux", "2000:12000", "", "3"),
     ("latein", "2000:12000", "clk=1,clkb=2", "2"),
     ("softrst", "500:6500", "", "2"),            # (finds out by itself that resets have to be followed exactly)
+    ("negclk", "500:6500", "", "2"),
+    ("latches", "500:6500", "", "2"),            # (merges a register with the latch it closes in the moment its data changes)
 ]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
@@ -158,6 +164,13 @@ def main():
         ok = "another partition asserted a reset" in out.stdout
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  gsplit softrst: a reset in mid-run is {'' if ok else 'NOT '}reported", flush=True)
+        # what follows a reset that ends at a falling edge changes at rising edges only
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsplit.py"), "xcheck", "negclk",
+                              "inst:designs/specs/negclk_3.json", "100", "--threads", "1"], capture_output=True, text=True)
+        got = re.findall(r"p2 -> p1: .*changes on (.*)", out.stdout)
+        ok = len(got) == 1 and "↓" not in got[0]
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  gsplit negclk: {'no' if ok else 'UNNEEDED'} messages at falling edges", flush=True)
     if "--auto" in sys.argv:
         for d, w, r, k in AUTO:
             out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "autosplit.py"), "run", d, "--window", w, "--parts", k, "--tag", "_test",
