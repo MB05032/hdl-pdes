@@ -1122,7 +1122,7 @@ def exact(design, b, name, cycles, ratios):
                f"{got[0]} cycles instead of {ref[0]}" if got != ref else "partition(s) "
                f"{', '.join(str(p) for p, (x, y) in enumerate(zip(s1, s2)) if x != y)} publish other values when the outputs are not recorded")
             + (", after resets in mid-run (exact_resets, see tools/gsplit.py)" if late else "")
-            + (", after the reset at time 0 changed enables of latches in other partitions" if "the reset at time 0" in r.stderr else "") + f" (outputs kept in {po})")
+            + (", after the reset at time 0 changed values for latches in other partitions" if "the reset at time 0" in r.stderr else "") + f" (outputs kept in {po})")
     os.remove(po)
 
 

@@ -2545,8 +2545,9 @@ class Split:
         [(partition, that of the enable)]), and a clock that the partition loops back is not looped back (self.looptie: {(partition,
         its output port)}, see _free_loops).
         The assertion of the reset at time 0 is not covered: it changes all registers with an asynchronous reset in one moment, whatever
-        clocks they have. What a latch keeps that it closes then is a leftover of the zeros that a simulation starts with. A run says
-        whether it changed enables from other partitions (self.latchens: {partition: these ports})."""
+        clocks they have. What a latch keeps that it closes then is a leftover of the zeros that a simulation starts with. Registers of
+        this partition close it before anything that comes from others (see _stepper). A run says whether the reset changed enables from
+        other partitions, or data that follows the inputs of the design at once (self.latchens: {partition: these ports})."""
         self.latchpin, self.openlatch, self.latchpairs, self.latchlate, self.looptie, ties = {}, {}, {}, {}, set(), set()
         self.latchens = {}
         early = collections.defaultdict(list)
@@ -2593,6 +2594,8 @@ class Split:
                        for it in E0 for r in [self._source(p, it[1])[0]] if r[0] == "bnd" for n in [r[4]]}
                 need |= set(ens)
                 self.latchens[p] |= {n for n in ens if (-1, 0) in self.port_events[n]}
+                if any(it[0] == "clk" and it[3] > 0 for it in E):
+                    self.latchens[p] |= {r[4] for it in D if it[0] == "in" for r in [self._source(p, it[1])[0]] if r[0] == "bnd" and follows(r[4])}
                 closes = {(None,) if q is None else (self._canon(p, q[1])[0], q[2] ^ self._canon(p, q[1])[1], 1) for q in self._lmemo[("shut", mn)][E]}
                 pis = [any(it[0] != "rst" and self._source(p, it[1])[0][0] == "pi" for it in X) for X in (E0, E0 | D)]
                 for n, (a, b, _) in ens.items():
@@ -2797,7 +2800,7 @@ class Split:
     def _inlevels(self, a, P):
         """Clock levels of partition a's input port P: -1 for a primary clock, the
         source's levels for a boundary input, 0 for a primary input, none for the reset
-        or a constant."""
+        or a constant (a level of their own for late ones, see _late_inputs)."""
         out = set()
         P, i = (P.rsplit("#", 1)[0], int(P.rsplit("#", 1)[1])) if "#" in P else (P, None)
         for r in self.pin[a]:
@@ -2806,8 +2809,8 @@ class Split:
                     out.add(-1)
                 elif r[0] == "bnd":
                     out |= self._cklevels(*r[4])
-                elif r[0] == "pi":
-                    out.add(0)
+                elif r[0] == "pi" or r[4] in self.latein:
+                    out.add(self.latein.get(r[4], 0))
         return out
 
     def _comb_units(self):
@@ -3649,8 +3652,13 @@ class Split:
         pb = self.post["modules"][self.mods[p]]["ports"][port]["bits"]
         # per bit, through instances too (a unit's response struct holds both registered
         # and combinational bits); memoized per net, so a wide port costs one cone walk
-        sup = set().union(*[self._netsup(self.mods[p], x, 1) for x in pb if isinstance(x, int)])
+        pb = [x for x in pb if isinstance(x, int)]
+        sup = set().union(*[self._netsup(self.mods[p], x, 1) for x in pb])
+        # (exact_resets: registers keep their values when the reset ends, which can be after all clock events of a time step, see
+        # _late_inputs. Only what follows it some other way changes then)
+        now = set().union(*[self._netsup(self.mods[p], x, 2) for x in pb]) if self.exact_resets and self.reset else sup
         for item in sup:
+            kept = item not in now
             bits = [x for x in pbits(inst["connections"], item[1]) if isinstance(x, int)]
             item = (item[0], pname(item[1])) + tuple(item[2:])
             if item[0] == "clk":
@@ -3683,7 +3691,7 @@ class Split:
                 elif nm in self.clocks:
                     out.add(("clockdata", nm))
                 elif self.reset and nm == self.reset[0]:
-                    out.add(("rstdata", nm))
+                    out.add(("reset",) if kept else ("rstdata", nm))
                 else:
                     out.add(("pi", nm))
         return out
@@ -3926,7 +3934,7 @@ class Split:
             '  uint64_t evc[4] = {}, evn[4] = {}; uint64_t idle = 0;',
             '  std::vector<uint64_t> imsg, ichg, ich;   // per input channel: messages, messages changing a value',
             '  uint64_t late = 0;   // words published before a reset that they follow arrived',
-            '  uint64_t shut0 = 0;   // enables of latches from other partitions that the reset changed at t = 0',
+            '  uint64_t shut0 = 0;   // values for latches from other partitions that the reset changed at t = 0',
             '  uint64_t sum = 0;    // see sums',
             '  virtual void ckpt(uint64_t& bytes, double& save, double& restore) { bytes = 0; save = restore = 0; }',
             '  virtual void optStats(uint64_t& a, uint64_t& b, uint64_t& c) { a = b = c = 0; }',
@@ -4066,7 +4074,7 @@ class Split:
         L += ['  for (int p = 0; p < (int)P.size(); p++) if (P[p]->late) fprintf(stderr, "note: partition %d: another partition asserted a reset "',
               '    "after the design had started; %llu output word(s) changed one clock edge late (HDLPDES_EXACT_RESETS=1 avoids that)\\n", p,',
               '    (unsigned long long)P[p]->late);',
-              '  for (int p = 0; p < (int)P.size(); p++) if (P[p]->shut0) fprintf(stderr, "note: partition %d: the reset at time 0 changed %llu enable(s) of latches "',
+              '  for (int p = 0; p < (int)P.size(); p++) if (P[p]->shut0) fprintf(stderr, "note: partition %d: the reset at time 0 changed %llu value(s) for latches "',
               '    "that come through channels; a latch that it closed can hold another value than in one model, until it opens again\\n", p,',
               '    (unsigned long long)P[p]->shut0);']
         # PO merge
@@ -4572,6 +4580,14 @@ class Split:
                                   and iidx[ci] not in need and eck.get(ci, Z) < late]:
                     need = sorted(set(need) | {i for i, (ci, ch) in enumerate(ins)
                                                if ch["phase"] < P and eck.get(ci, Z) <= P})
+                    # (but not if one of these outputs is the value from before that clock's registers change, see _early_versions)
+                    mixed = {ch["dst"] for _, _, ch in x["outs"] for pn in ch["ports"] if (p, pn) in self.early
+                             for c in early for n in self.port_deps[(p, self.early[(p, pn)])][1]
+                             if n[0] == self.chans[c]["src"] and n[1] in self.chans[c]["ports"]}
+                    if mixed:
+                        raise self._unsupported(f"partition {p}: p{', p'.join(map(str, sorted(mixed)))} samples a value that follows a clock from "
+                                                f"p{', p'.join(str(self.chans[c]['src']) for c in early)} at once and through registers on it; not "
+                                                "supported between partitions", sorted({p} | mixed))
                     early = []
                 if early:
                     src = sorted({self.chans[c]["src"] for c in early})
@@ -5138,6 +5154,9 @@ class Split:
             else:
                 L += ['      if (e && !up) { EV(3); pend = d = false; }']
         L.append('      if (d) pend = true;')
+        if rst and self._haslatch(mn):
+            # (a latch that the reset closes here does so before registers of other partitions, which it sets too, change its data)
+            L.append(f'      if (t == 0) {{ {settle} }}')
         if plain:
             now = chg([ci for _, ci, _ in plain])
             L.append(f'      if ((pend || owesOut()) && ({now})) {{ top.rootp->__VgAsk = {ask[p, None]}; EV(2); top.rootp->__VgAsk = 0; pend = false; }}'
