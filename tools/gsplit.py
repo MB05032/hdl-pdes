@@ -2175,16 +2175,13 @@ class Split:
                 byph[(phase[(a, pn)], (a, pn, b2) in clockish, self.latchlate.get((b2, (a, pn)), (0, 0)))].append(pn)
             mports = self.post["modules"][self.mods[a]]["ports"]
             for (ph, _, late), ports in sorted(byph.items()):
-                off, lay = 0, {}
-                for pn in ports:
-                    w = len(mports[self.early.get((a, pn), pn)]["bits"])
-                    lay[pn] = (off, w)
-                    off += w
                 for pn in ports:
                     key[(a, b2, pn)] = len(self.chans)
-                self.chans.append({"src": a, "dst": b2, "ports": ports, "layout": lay, "bits": off,
+                self.chans.append({"src": a, "dst": b2, "ports": ports,
+                                   "layout": {pn: (0, len(mports[self.early.get((a, pn), pn)]["bits"])) for pn in ports},
                                    "spec": sorted(set().union(*(events[(a, pn)] for pn in ports))), "phase": ph, "depth": ph[1], "late": late,
                                    "lmin": min(lmin[(a, pn)] for pn in ports)})
+        self._layouts()
         for ch in self.chans:
             ds, cs = set(), {}
             for pn in ch["ports"]:
@@ -2198,6 +2195,29 @@ class Split:
             ch["ckdeps"] = sorted(cs)
         self.ncomb = sum(1 for ch in self.chans if ch["deps"])
         self._clock_inputs()
+
+    def _layouts(self):
+        """The bits of every message: what only this channel brings comes first ("own": its number of words), then what other channels
+        bring other versions of (see _early_versions), in words of their own ("blocks": [(these channels, first word, words)]). A
+        block is the same in all of its channels, so that one copy of the last values serves them all (see _stepper)."""
+        by = collections.defaultdict(list)                 # (sender, receiver, signal) -> its channels
+        for ci, ch in enumerate(self.chans):
+            for pn in ch["ports"]:
+                by[(ch["src"], ch["dst"], self.early.get((ch["src"], pn), pn))].append(ci)
+        for ch in self.chans:
+            sig, groups, off, lay, blocks = lambda pn: self.early.get((ch["src"], pn), pn), collections.defaultdict(list), 0, {}, []
+            for pn in ch["ports"]:
+                groups[tuple(by[(ch["src"], ch["dst"], sig(pn))])].append(pn)
+            for cs, ports in sorted(groups.items(), key=lambda x: (len(x[0]) > 1, x[0])):
+                off = (off + 63) // 64 * 64
+                w0 = off // 64
+                for pn in sorted(ports, key=sig):
+                    lay[pn] = (off, ch["layout"][pn][1])
+                    off += lay[pn][1]
+                if len(cs) > 1:
+                    blocks.append((cs, w0, (off + 63) // 64 - w0))
+            ch["layout"], ch["bits"], ch["blocks"] = lay, off, blocks
+            ch["own"] = blocks[0][1] if blocks else max(1, (off + 63) // 64)
 
     def _events(self):
         """The clock edges (clock, 1: it rises) at which every boundary port can change, and (-1, 0) for the reset (which changes
@@ -3796,7 +3816,7 @@ class Split:
         for ch in self.chans:
             spec = ", ".join("reset" if c < 0 else f"{self.clocks[c]}{'↑' if e else '↓'}"
                              for c, e in ch["spec"]) or "constant"
-            L.append(f"  p{ch['src']} -> p{ch['dst']}: {ch['bits']} bits in {len(ch['ports'])} port(s); "
+            L.append(f"  p{ch['src']} -> p{ch['dst']}: {sum(w for _, w in ch['layout'].values())} bits in {len(ch['ports'])} port(s); "
                      f"changes on {spec}" + (f" at phase {ch['phase']}" if ch["phase"] != (0, 0) else "")
                      + (f"; combinational from p{', p'.join(str(self.chans[d]['src']) for d in ch['deps'])}"
                         if ch["deps"] else "")
@@ -3860,6 +3880,8 @@ class Split:
             '    uint32_t m = (uint32_t)(msk(take) << s); v[b >> 5] = (v[b >> 5] & ~m) | ((uint32_t)((x >> done) << s) & m);',
             '    done += take; } }',
             '// n bits of a port (of W bits) from bit lo, all known at compile time',
+            '// the ports in the struct of a model (Verilator 5.050 and later: in a struct of their own, unless the change gate has laid it out)',
+            'template <class T> static inline auto& ports(T& r) { if constexpr (requires { r.__VprimaryPorts; }) return r.__VprimaryPorts; else return r; }',
             'template <unsigned lo, unsigned n, unsigned W, class T> static inline void wrc(T& v, uint64_t x) {',
             '  if constexpr (lo == 0 && n == W && W <= 64) v = (T)x; else wr(v, lo, n, x); }',
             'template <unsigned lo, unsigned n, class T> static inline uint64_t rdc(const T& v) { return ((uint64_t)v >> lo) & msk(n); }',
@@ -3931,7 +3953,7 @@ class Split:
             'static VerilatedContext* vthreads(VerilatedContext* c, unsigned n) { if (n > 1) c->threads(n); return c; }',
             'struct Stepper { virtual bool step() = 0; virtual bool drain() { return false; } virtual ~Stepper() {} bool done = false; std::string po;',
             '  int why = 0; virtual void stuck(int p) const = 0; virtual int64_t at() const = 0;   // what it waits for (an input, or room in output ~why), its time',
-            '  uint64_t evc[4] = {}, evn[4] = {}; uint64_t idle = 0;',
+            '  uint64_t evc[4] = {}, evn[4] = {}; uint64_t idle = 0, nev = 0;   // (nev: evals so far)',
             '  std::vector<uint64_t> imsg, ichg, ich;   // per input channel: messages, messages changing a value',
             '  uint64_t late = 0;   // words published before a reset that they follow arrived',
             '  uint64_t shut0 = 0;   // values for latches from other partitions that the reset changed at t = 0',
@@ -3955,7 +3977,7 @@ class Split:
             '      v.push_back(atoi(s.substr(i, j - i).c_str())); i = j + 1; }',
             '    return v; }();',
             '  return v[std::min<size_t>(p, v.size() - 1)]; }',
-            '#define EV(k) do { if (prof) { uint64_t a_ = __rdtsc(); top.eval(); evc[k] += __rdtsc() - a_; evn[k]++; } \\',
+            '#define EV(k) do { nev++; if (prof) { uint64_t a_ = __rdtsc(); top.eval(); evc[k] += __rdtsc() - a_; evn[k]++; } \\',
             '                   else top.eval(); } while (0)']
         if self.trace:
             # HDLPDES_TRACE=FILE:START:LEN:PERIOD:COUNT (cycles): COUNT windows of LEN cycles, one every PERIOD cycles.
@@ -3968,7 +3990,7 @@ class Split:
                   'static int64_t trWin(int64_t c) { c -= trs; return c >= 0 && c / trp < trn && c % trp < trl ? c / trp : -1; }',
                   'static void trInit() { const char* e = getenv("HDLPDES_TRACE"); if (!e) return; std::string s = e; size_t i = s.find(\':\');',
                   '  trf = s.substr(0, i); if (i != std::string::npos) sscanf(s.c_str() + i, ":%ld:%ld:%ld:%ld", &trs, &trl, &trp, &trn); }',
-                  '#undef EV', '#define EV(k) trEv(k)']
+                  '#undef EV', '#define EV(k) do { nev++; trEv(k); } while (0)']
         for ci, ch in enumerate(self.chans):
             spec = ch["spec"]
             if spec:
@@ -4339,7 +4361,7 @@ class Split:
                         if b in near:
                             srcmap[(p, pn, i)] = [part_out(top["ports"][d["state"]]["bits"][k], p) for k in d["future"]]
         for ci, ch in enumerate(self.chans):
-            if len(ch["spec"]) != 1 or ch["spec"][0][1] != 1 or ch["spec"][0][0] < 0 or ch["phase"] != (0, 0):
+            if len(ch["spec"]) != 1 or ch["spec"][0][1] != 1 or ch["spec"][0][0] < 0 or ch["phase"] != (0, 0) or ch["blocks"]:
                 continue
             fm = {}
             for pn in ch["ports"]:
@@ -4713,13 +4735,19 @@ class Split:
         opt = bool(os.environ.get("HDLPDES_OPT")) and vthreads(p) == 1 and not defer
         if opt and (self.early or self.latein):
             sys.exit("HDLPDES_OPT: boundary values that are published several times in a time step, or after all of its clock events, are not supported")
-        # signals of this partition that a receiver gets several times in a step, all for the same input: {(receiver, signal): [(channel's
-        # number among the outputs, offset there)]}. A message says "changed" if its values are not those which the receiver has,
-        # so what one of these channels sends is noted as the last value of the others too
-        twin = collections.defaultdict(list)
-        for j, (_, ch) in enumerate(outs):
-            for pn in ch["ports"]:
-                twin[(ch["dst"], self.early.get((p, pn), pn))].append((j, ch["layout"][pn][0]))
+        # Signals of this partition that a receiver gets several times in a step, all for the same input: the channels share the
+        # last values (bo: sent, bi: received; see _layouts). So a message says "changed" if its values are not those which the
+        # receiver has, whichever channel brought them.
+        blocks = {"o": sorted({b[0] for _, ch in outs for b in ch["blocks"]}), "i": sorted({b[0] for _, ch in ins for b in ch["blocks"]})}
+
+        def parts(x, n, ch):
+            "Where the words of a message are kept: [(first word, words, array, its number)] (x: o sent, i received; n: the channel's number there)"
+            return [(0, ch["own"], f"{'last' if x == 'o' else 'li'}{n}", n)] * bool(ch["own"]) + \
+                [(w0, nb, f"b{x}{blocks[x].index(cs)}", blocks[x].index(cs)) for cs, w0, nb in ch["blocks"]]
+
+        def kept(x, n, ch, k):
+            "C++ expression: word k of the last message"
+            return next(f"{a}[{k - w0}]" for w0, nb, a, _ in parts(x, n, ch) if w0 <= k < w0 + nb)
         NI, NO = max(1, len(ins)), max(1, len(outs))
         L = [f'struct S{p} final : Stepper {{',
              '  VerilatedContext ctx;',
@@ -4814,6 +4842,8 @@ class Split:
             L.append('  void ngClear() override { auto& R = *top.rootp; if (!R.__VgStat) return; R.__VgSmp = 0; R.__VgAe = 0;')
             L.append('    for (auto& x : R.__VgSum) x = 0; for (auto& x : R.__VgAt) x = 0; for (auto& x : R.__VgAn) x = 0; }')
         # publish
+        size = {cs: n for _, ch in ins + outs for cs, _, n in ch["blocks"]}
+        L += [f'  uint64_t bo{b}[{size[cs]}] = {{}}, boe{b} = ~0ull;   // ... of what channels {", ".join(map(str, cs))} send' for b, cs in enumerate(blocks["o"])]
         for j, (ci, ch) in enumerate(outs):
             nw_ = max(1, (ch["bits"] + 63) // 64)
             if opt:
@@ -4824,29 +4854,31 @@ class Split:
             else:
                 # every word is put together in a register and compared with the previous message's; a message whose
                 # values equal the previous one's says so and carries none (most do not change from cycle to cycle)
-                pieces, more = collections.defaultdict(list), []
+                pieces = collections.defaultdict(list)
                 for pn in ch["ports"]:
                     off, wdt = ch["layout"][pn]
-                    more += [f"      put(last{j2}, {o2 + lo}, {min(64, wdt - lo)}, rdc<{lo}, {min(64, wdt - lo)}>(top.{pn_(pn)}));"
-                             for j2, o2 in twin[(ch["dst"], self.early.get((p, pn), pn))] if j2 != j for lo in range(0, wdt, 64)]
                     lo = 0
                     while lo < wdt:                # (a piece ends at a message word or after 64 bits of the port)
                         o = off + lo
                         n = min(64 - (o & 63), wdt - lo)
-                        x = f"rdc<{lo}, {n}>(top.{pn_(pn)})"
+                        x = f"rdc<{lo}, {n}>(R.{pn_(pn)})"
                         pieces[o >> 6].append(f"{x} << {o & 63}" if o & 63 else x)
                         lo += n
-                L += [f'  void publish{j}(int64_t c) {{', '    uint64_t df = 0;']
-                for k_, xs in sorted(pieces.items()):
-                    L.append(f'    {{ const uint64_t a = {" | ".join(xs)}; df |= a ^ last{j}[{k_}]; last{j}[{k_}] = a; }}')
-                L += ["    if (df != 0) {", *more, "    }"] if more else []
+                L += [f'  void publish{j}(int64_t c) {{', '    const auto& R = ports(*top.rootp); uint64_t df = 0;']
+                mem = parts("o", j, ch)
+                for w0, n, a, b in mem:                # (without an eval since the last time nothing can have changed)
+                    e_ = f"le{b}" if a.startswith("last") else f"boe{b}"
+                    L.append(f'    if ({e_} != nev) {{ {e_} = nev;')
+                    L += [f'      {{ const uint64_t a = {" | ".join(pieces[k_])}; df |= a ^ {a}[{k_ - w0}]; {a}[{k_ - w0}] = a; }}' for k_ in range(w0, w0 + n)]
+                    L.append('    }')
                 if ci not in self._lookahead():
-                    L.append(f'    if (sums && c >= 0) {{ sum = (sum ^ (uint64_t)c) * 0x9e3779b97f4a7c15ull; for (const uint64_t x : last{j}) sum = ((sum ^ x) * 0x9e3779b97f4a7c15ull) ^ (sum >> 32); }}')
+                    L.append('    if (sums && c >= 0) { sum = (sum ^ (uint64_t)c) * 0x9e3779b97f4a7c15ull; ' +
+                             " ".join(f'for (const uint64_t x : {a}) sum = ((sum ^ x) * 0x9e3779b97f4a7c15ull) ^ (sum >> 32);' for _, _, a, _ in mem) + ' }')
                 L += [f'    uint64_t* s = chan[{ci}].slot(pr[{j}]); const bool d = c < 0 || df != 0;',
                       f'    s[0] = (uint64_t)c; s[1] = (uint64_t)(c == t ? {nxt(ci)} : nxt{ci}(c)); s[2] = d;',
-                      f'    {"" if nw_ <= 4 else "if (d) "}memcpy(s + 3, last{j}, {8 * nw_});',   # (up to 4 words: the same cache line)
+                      f'    {"" if nw_ <= 4 else "if (d) "}{{ ' + " ".join(f"memcpy(s + {3 + w0}, {a}, {8 * n});" for w0, n, a, _ in mem) + ' }',   # (up to 4 words: the same cache line)
                       f'    chan[{ci}].pub(pr[{j}]++);', '  }',
-                      f'  uint64_t last{j}[{nw_}] = {{}};']
+                      *([f'  uint64_t last{j}[{ch["own"]}] = {{}}, le{j} = ~0ull;   // the last values sent, and after which eval they were read'] if ch["own"] else [])]
                 continue
             for pn in ch["ports"]:
                 off, wdt = ch["layout"][pn]
@@ -4883,13 +4915,13 @@ class Split:
             L += ['    }',
                   f'    const bool d = memcmp(w, last{j}, {8 * nw}) != 0;',
                   f'    s[2] = d; if (d) memcpy(last{j}, w, {8 * nw});',
-                  f'    chan[{ci}].pub(pr[{j}]++);', '  }']
+                  f'    chan[{ci}].pub(pr[{j}]++); le{j} = ~0ull;', '  }']
         resets = set() if opt else self._asyncports(mn)
         if resets & {r[1] for r in self.pin[p] if r[0] == "bnd"}:
             # A reset from another partition sets no phase: outputs do not wait for it (see _trace). While the design
             # starts, everything is held in reset anyway. When one is asserted later, the outputs that follow it have been
             # published for that time already: the others see the change one clock edge late. late counts such messages
-            L += ['  bool rch = false;', '  uint64_t differs() const {', '    uint64_t n = 0;']
+            L += ['  bool rch = false;', '  uint64_t differs() const {', '    const auto& R = ports(*top.rootp); uint64_t n = 0;']
             for j, (ci, ch) in enumerate(outs):
                 pieces, mask = collections.defaultdict(list), collections.defaultdict(int)
                 for pn in ch["ports"] if ci not in self._lookahead() else ():
@@ -4898,23 +4930,23 @@ class Split:
                     while lo < wdt and (p, pn) not in self.early:
                         o = off + lo
                         n = min(64 - (o & 63), wdt - lo)
-                        pieces[o >> 6].append(f"rdc<{lo}, {n}>(top.{pn_(pn)}) << {o & 63}")
+                        pieces[o >> 6].append(f"rdc<{lo}, {n}>(R.{pn_(pn)}) << {o & 63}")
                         mask[o >> 6] |= ((1 << n) - 1) << (o & 63)
                         lo += n
-                L += [f'    n += (({" | ".join(xs)}) ^ last{j}[{k_}]) & {mask[k_]:#x}ull ? 1 : 0;' for k_, xs in sorted(pieces.items())]
+                L += [f'    n += (({" | ".join(xs)}) ^ {kept("o", j, ch, k_)}) & {mask[k_]:#x}ull ? 1 : 0;' for k_, xs in sorted(pieces.items())]
             L += ['    return n; }']
         else:
             resets = set()
         # apply
-        vers = collections.defaultdict(set)                  # signal of another partition -> the inputs that bring a version of it
-        for i, (_, ch) in enumerate(ins):
-            for v in ch["ports"]:
-                vers[(ch["src"], self.early.get((ch["src"], v), v))].add(i)
+        L += [f'  uint64_t bi{b}[{size[cs]}] = {{}}; bool biv{b} = false;   // the last of what channels {", ".join(map(str, cs))} bring' for b, cs in enumerate(blocks["i"])]
         for i, (ci, ch) in enumerate(ins):
             nw = max(1, (ch["bits"] + 63) // 64)
             runs = collections.defaultdict(list)             # message words -> assignments that read them
-            both = []                                        # to inputs that another channel writes too (see _early_versions), to resets
-            shared = {q: vers[(ch["src"], q)] - {i} for v in ch["ports"] for q in [self.early.get((ch["src"], v), v)] if len(vers[(ch["src"], q)]) > 1}
+            both = []                                        # to resets
+
+            def old(cs):
+                # (messages are not taken in the order of time across channels: a later version of these values may be here already)
+                return " || ".join(f"at{k} >{'=' if k > i else ''} mt" for k in sorted(iidx[c] for c in cs if c != ci))
             for ri, r in enumerate(self.pin[p]):
                 if r[0] not in ("bnd", "early") or r[4][0] != ch["src"] or r[4][1] not in ch["layout"]:
                     continue
@@ -4923,42 +4955,48 @@ class Split:
                 off = ch["layout"][spn][0] + slo
                 for lo in range(0, r[3], 64):
                     n = min(64, r[3] - lo)
-                    if self.early.get(r[4], spn) in shared or r[1] in resets:
-                        # (messages are not taken in the order of time across channels: a later version may be here already)
-                        old = " || ".join(f"at{k} >{'=' if k > i else ''} mt" for k in sorted(shared.get(self.early.get(r[4], spn), ())))
-                        both.append(('    ' + f'if (!({old}))' if old else '   ') + f' {{ const uint64_t v = get(w, {off + lo}, {n}); if (rd(top.{pn_(r[1])}, {r[2] + lo}, {n}) != v) '
-                                    f'{{ wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, v); c = true;{" rch = true;" if r[1] in resets else ""}{note} }} }}')
+                    if r[1] in resets:
+                        g = old(next((cs for cs, w0, nb in ch["blocks"] if w0 <= off >> 6 < w0 + nb), ()))
+                        both.append(('    ' + f'if (!({g}))' if g else '   ') + f' {{ const uint64_t v = get(w, {off + lo}, {n}); if (rd(R.{pn_(r[1])}, {r[2] + lo}, {n}) != v) '
+                                    f'{{ wr(R.{pn_(r[1])}, {r[2] + lo}, {n}, v); c = true; rch = true;{note} }} }}')
                         continue
                     runs[((off + lo) >> 6, (off + lo + n - 1) >> 6)].append(
-                        f'v = get(w, {off + lo}, {n}); if (rd(top.{pn_(r[1])}, {r[2] + lo}, {n}) != v) '
-                        f'{{ wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, v); c = true;{note} }}' if opt or self.trace else
-                        f'wrc<{r[2] + lo}, {n}, {self.width[(p, r[1])]}>(top.{pn_(r[1])}, get(w, {off + lo}, {n}));')
-            if both:
-                L += [f'  uint64_t li{i}[{nw}] = {{}}; bool lv{i} = false;   // the last message applied',
-                      f'  int64_t at{i} = INT64_MIN;   // and its time',
-                      f'  bool apply{i}(const uint64_t* w, int64_t mt) {{', f'    const bool all = !lv{i}; bool c = false; lv{i} = true;' + (' uint64_t v;' if self.trace else '')] + both
-                for (a_, b_), xs in sorted(runs.items()):
-                    L.append(f'    if (all || w[{a_}] != li{i}[{a_}]' + (f' || w[{b_}] != li{i}[{b_}]' if b_ != a_ else '') + ') {')
-                    L += ['      ' + x for x in xs] + ([] if self.trace else ['      c = true;']) + ['    }']
-                L += [f'    memcpy(li{i}, w, {8 * nw}); at{i} = mt;', '    return c;', '  }']
+                        f'v = get(w, {off + lo}, {n}); if (rd(R.{pn_(r[1])}, {r[2] + lo}, {n}) != v) '
+                        f'{{ wr(R.{pn_(r[1])}, {r[2] + lo}, {n}, v); c = true;{note} }}' if opt or self.trace else
+                        f'wrc<{r[2] + lo}, {n}, {self.width[(p, r[1])]}>(R.{pn_(r[1])}, get(w, {off + lo}, {n}));')
+            if both or ch["blocks"]:
+                # (a changed word means that a signal changed: no need to look which)
+                L += [f'  int64_t at{i} = INT64_MIN;   // the time of the last message applied, and its words'] + \
+                    ([f'  uint64_t li{i}[{ch["own"]}] = {{}}; bool lv{i} = false;'] if ch["own"] else []) + \
+                    [f'  bool apply{i}(const uint64_t* w, int64_t mt) {{', '    auto& R = ports(*top.rootp); bool c = false;' + (' uint64_t v;' if self.trace else '')] + both
+                for w0, nb, a, b in parts("i", i, ch):
+                    seen_ = f"lv{i}" if a == f"li{i}" else f"biv{b}"
+                    g = old(next((cs for cs, w, _ in ch["blocks"] if w == w0), ()) if a != f"li{i}" else ())
+                    L.append('    ' + (f'if (!({g})) ' if g else '') + f'{{ const bool all = !{seen_}; {seen_} = true;')
+                    for (a_, b_), xs in sorted(runs.items()):
+                        if w0 <= a_ < w0 + nb:
+                            L.append(f'      if (all || w[{a_}] != {a}[{a_ - w0}]' + (f' || w[{b_}] != {a}[{b_ - w0}]' if b_ != a_ else '') + ') {')
+                            L += ['        ' + x for x in xs] + ([] if self.trace else ['        c = true;']) + ['      }']
+                    L.append(f'      memcpy({a}, w + {w0}, {8 * nb}); }}')
+                L += [f'    at{i} = mt;', '    return c;', '  }']
                 continue
-            if not (opt or self.trace):                      # (a changed word means that a signal changed: no need to look which)
+            if not (opt or self.trace):
                 if nw == 1:
-                    L += [f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{'] + ['    ' + x for xs in runs.values() for x in xs] + ['    return true;', '  }']
+                    L += [f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{', '    auto& R = ports(*top.rootp);'] + ['    ' + x for xs in runs.values() for x in xs] + ['    return true;', '  }']
                     continue
                 L += [f'  uint64_t li{i}[{nw}] = {{}}; bool lv{i} = false;   // the last message applied',
-                      f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{', f'    const bool all = !lv{i}; bool c = all; lv{i} = true;']
+                      f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{', f'    auto& R = ports(*top.rootp); const bool all = !lv{i}; bool c = all; lv{i} = true;']
                 for (a_, b_), xs in sorted(runs.items()):
                     L.append(f'    if (all || w[{a_}] != li{i}[{a_}]' + (f' || w[{b_}] != li{i}[{b_}]' if b_ != a_ else '') + ') {')
                     L += ['      ' + x for x in xs] + ['      c = true;', '    }']
                 L += [f'    memcpy(li{i}, w, {8 * nw});', '    return c;', '  }']
                 continue
             if opt or nw == 1:                               # (a rollback would have to restore the words)
-                L += [f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{', '    bool c = false; uint64_t v;']
+                L += [f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{', '    auto& R = ports(*top.rootp); bool c = false; uint64_t v;']
                 L += ['    ' + x for xs in runs.values() for x in xs] + ['    return c;', '  }']
                 continue
             L += [f'  uint64_t li{i}[{nw}] = {{}}; bool lv{i} = false;   // the last message applied',
-                  f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{', f'    bool c = false; uint64_t v; const bool all = !lv{i}; lv{i} = true;']
+                  f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{', f'    auto& R = ports(*top.rootp); bool c = false; uint64_t v; const bool all = !lv{i}; lv{i} = true;']
             for (a_, b_), xs in sorted(runs.items()):
                 L.append(f'    if (all || w[{a_}] != li{i}[{a_}]' + (f' || w[{b_}] != li{i}[{b_}]' if b_ != a_ else '') + ') {')
                 L += ['      ' + x for x in xs] + ['    }']
