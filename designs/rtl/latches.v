@@ -95,19 +95,48 @@ module latches_tie (
     if (rst) q <= 32'd0; else q <= q ^ k;
 endmodule
 
+// a gate for a clock from another module, which clocks registers here too: the clock closes the latch in the moment in which a third
+// module changes the latch's data
+module latches_div (
+  input  wire        clk,
+  input  wire        rst,
+  output reg         ck2
+);
+  always @(posedge clk or posedge rst)
+    if (rst) ck2 <= 1'b0; else ck2 <= ~ck2;
+endmodule
+
+module latches_div_gate (
+  input  wire        ck2,
+  input  wire        rst,
+  input  wire [31:0] a,
+  output reg  [31:0] q
+);
+  reg [31:0] c;
+  reg        en;
+  wire       gck = ck2 & en;
+  always @(posedge ck2 or posedge rst)
+    if (rst) c <= 32'd4; else c <= c * 32'd69069 + a;
+  always @* if (!ck2) en = a[3] ^ a[17];
+  always @(posedge gck or posedge rst)
+    if (rst) q <= 32'd0; else q <= {q[23:0], q[31:24]} ^ c;
+endmodule
+
 module latches (
   input  wire        clk,
   input  wire        rst,
   input  wire [31:0] din,
   output wire [31:0] out
 );
-  wire [31:0] h, l, g, i, t;
-  wire        en;
+  wire [31:0] h, l, g, i, t, d;
+  wire        en, ck2;
   latches_hi   hi (.clk(clk), .rst(rst), .a(g), .q(h));
   latches_lo   lo (.clk(clk), .rst(rst), .a(h), .q(l));
   latches_gate ga (.clk(clk), .rst(rst), .a(l), .q(g));
   latches_in   di (.clk(clk), .rst(rst), .din(din), .a(t), .q(i));
   latches_sel  se (.clk(clk), .rst(rst), .en(en));
   latches_tie  ti (.clk(clk), .rst(rst), .en(en), .a(i), .q(t));
-  assign out = h ^ l ^ g ^ i ^ t;
+  latches_div      dv (.clk(clk), .rst(rst), .ck2(ck2));
+  latches_div_gate dg (.ck2(ck2), .rst(rst), .a(h), .q(d));
+  assign out = h ^ l ^ g ^ i ^ t ^ d;
 endmodule

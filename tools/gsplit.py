@@ -707,7 +707,7 @@ class Unsupported(SystemExit):
 
     def __init__(self, text, groups):
         super().__init__(text)
-        self.groups = groups
+        self.groups, self.loops = groups, set()          # (loops: see Split._free_loops)
 
 
 class Loop:
@@ -1800,6 +1800,11 @@ class Split:
         before in the same time step; otherwise the partitions which these come from have to be one with this one."""
         cyclic = {n for c in self.cycles if all(x[0] == c[0][0] and x[1].startswith("$lpo") for x in c) for n in c}
         nodes = cyclic | {(a, pn) for a, pn, b in self.mixedck if a == b and pn.startswith("$lpo")} | self.looptie
+        for p in self.mods if self.loopkey and not self.cycles else ():
+            try:
+                self._schedule(p)
+            except Unsupported as e:
+                nodes |= e.loops
         level = {self.loopkey[(self.mods[a], "$lpi" + pn[4:])]: math.inf if (a, pn) in cyclic else self.port_phase[(a, pn)][0] for a, pn in nodes}
         if not level:
             return False
@@ -2047,7 +2052,7 @@ class Split:
             for pn in ports:
                 if (a, pn) not in self.support:
                     self.support[(a, pn)] = self._support(a, insts[a], pn)
-        self.latein = {}                             # see _late_inputs
+        self.latein, self._runs, self._cnmemo = {}, {}, ({}, {})             # see _late_inputs, _source, _canon
         self._channels()
 
     def _channels(self):
@@ -2094,7 +2099,7 @@ class Split:
                         items.append((-1, 0))
                         lv.append(-1)
                     else:       # primary input, (asynchronous) reset: sampled data, level 0
-                        items.append((self.latein.get(sitem[1], 0) if k == "pi" else 0, 0))
+                        items.append((self.latein.get(sitem[1], 0) if k in ("pi", "rstdata") else 0, 0))
                 pdeps[(a, pn)] = (comb, ck)
                 base[(a, pn)] = (max(items), min(lv) if lv else None) if items else None
                 own[(a, pn)] = lv
@@ -2134,6 +2139,7 @@ class Split:
             return self._channels()
         self._early_versions(own, ckall)
         events = self._events()
+        self._latch_inputs()
         self.chans = []
         key = {}
         # ports that clock something in their receiver get channels of their own: a
@@ -2148,9 +2154,9 @@ class Split:
         for (a, b2) in sorted(self.reads):
             byph = collections.defaultdict(list)
             for pn in sorted(self.reads[(a, b2)]):
-                byph[(phase[(a, pn)], (a, pn, b2) in clockish)].append(pn)
+                byph[(phase[(a, pn)], (a, pn, b2) in clockish, self.latchlate.get((b2, (a, pn)), (0, 0)))].append(pn)
             mports = self.post["modules"][self.mods[a]]["ports"]
-            for (ph, _), ports in sorted(byph.items()):
+            for (ph, _, late), ports in sorted(byph.items()):
                 off, lay = 0, {}
                 for pn in ports:
                     w = len(mports[self.early.get((a, pn), pn)]["bits"])
@@ -2159,7 +2165,7 @@ class Split:
                 for pn in ports:
                     key[(a, b2, pn)] = len(self.chans)
                 self.chans.append({"src": a, "dst": b2, "ports": ports, "layout": lay, "bits": off,
-                                   "spec": sorted(set().union(*(events[(a, pn)] for pn in ports))), "phase": ph, "depth": ph[1],
+                                   "spec": sorted(set().union(*(events[(a, pn)] for pn in ports))), "phase": ph, "depth": ph[1], "late": late,
                                    "lmin": min(lmin[(a, pn)] for pn in ports)})
         for ch in self.chans:
             ds, cs = set(), {}
@@ -2189,7 +2195,7 @@ class Split:
                     e |= {(c, 0), (c, 1)} if it[2] is None else {(c, it[2])}
                 elif it[0] in ("pi", "ckpi"):
                     e.add((self.dom[it[1]], 0))
-                elif it[0] in ("reset", "ckreset"):
+                elif it[0] in ("reset", "rstdata", "ckreset"):
                     e.add((-1, 0))
                 elif it[0] == "clockdata":
                     e |= {(self.clocks.index(it[1]), 0), (self.clocks.index(it[1]), 1)}
@@ -2205,26 +2211,113 @@ class Split:
         self.port_events = ev                              # (used by tools/autosplit.py)
         return ev
 
+    def _source(self, p, P):
+        "The run of self.pin behind bit P (named as in _netsup) of partition p's inputs, and the position of that bit in its source."
+        if p not in self._runs:
+            self._runs[p] = collections.defaultdict(list)
+            for r in self.pin[p]:
+                if r[0] != "early":
+                    self._runs[p][r[1]].append(r)
+        nm, i = pname(P), int(P.rsplit("#", 1)[1]) if "#" in P else 0
+        return next((r, (r[5] or 0) + i - r[2]) for r in self._runs[p][nm] if r[2] <= i < r[2] + r[3])
+
+    def _root(self, p, P):
+        "What bit P of partition p's inputs is a copy of, clock gates included, and whether it is inverted."
+        r, i = self._source(p, P)
+        if r[0] != "bnd":
+            return (r[0], r[4]), 0
+        a, pn = r[4]
+        M, _, inbit = self._modinfo(self.mods[a])
+        x = M["ports"][pn]["bits"][i]
+        if not isinstance(x, int):
+            return ("const", None), 0
+        y, inv = self._galias(self.mods[a], x)
+        if y not in inbit:
+            return ("net", a, y), inv
+        b = M["ports"][inbit[y]]["bits"]
+        q, v = self._root(a, f"{inbit[y]}#{b.index(y)}" if len(b) > 1 else inbit[y])
+        return q, inv ^ v
+
+    def _canon(self, p, x):
+        """(Number of the function that net bit x of partition p's module is, whether it is inverted). Copies of the same logic in
+        other partitions have the same one: a clock multiplexer, say, that every partition has for itself."""
+        memo, ids = self._cnmemo
+        if not isinstance(x, int):
+            return ids.setdefault(("const", x), len(ids)), 0
+        mn = self.mods[p]
+        y, inv = self._galias(mn, x)
+        if (p, y) not in memo:
+            memo[(p, y)] = ids.setdefault(("net", p, y), len(ids)), 0       # (what it is if nothing better is known, or in a loop)
+            M, drv, inbit = self._modinfo(mn)
+            f = None
+            if y in inbit:
+                b = M["ports"][inbit[y]]["bits"]
+                r, i = self._source(p, f"{inbit[y]}#{b.index(y)}" if len(b) > 1 else inbit[y])
+                f = self._canon(r[4][0], self.post["modules"][self.mods[r[4][0]]]["ports"][r[4][1]]["bits"][i]) if r[0] == "bnd" else (r[0], r[4], 0 if r[0] == "const" else i)
+            elif y in drv:
+                cn, opn = drv[y]
+                c = M["cells"][cn]
+                t, con = c["type"], c["connections"]
+                if t in self.post["modules"]:
+                    sup = sorted(self._instsup(t, con, opn, y, 2), key=str)
+                    if sup and all(it[0] == "in" for it in sup):
+                        f = (t, opn, con[opn].index(y)) + tuple(self._canon(p, z) for it in sup for z in pbits(con, it[1]))
+                elif t not in SEQ_TYPES:
+                    k = self._bitkids(mn, cn, opn, y)
+                    at = None if k is not None else con[opn].index(y)
+                    k = [z for pn, d in sorted(c.get("port_directions", {}).items()) if d == "input" for z in con[pn]] if k is None else k
+                    f = (t, str(sorted(c.get("parameters", {}).items())), at) + tuple(self._canon(p, z) for z in k)
+            if f is not None:
+                memo[(p, y)] = f if isinstance(f[0], int) else (ids.setdefault(f, len(ids)), 0)
+        n, v = memo[(p, y)]
+        return n, inv ^ v
+
+    def _clocksof(self, p, x):
+        """The clocks of the registers that net bit x of partition p's module follows, those of other partitions too: {(number of the
+        clock's function, see _canon, edge, dl)}. (None, ...): something else."""
+        memo = self._cnmemo[0]
+        if ("clocks", p, x) not in memo:
+            memo[("clocks", p, x)] = set()                   # (a loop adds nothing)
+            out = set()
+            for it in self._netsup(self.mods[p], x, 3) if isinstance(x, int) else ():
+                if it[0] == "net":
+                    n, inv = self._canon(p, it[1])
+                    out.add((n, None if it[2] is None else it[2] ^ inv, it[3]))
+                elif it[0] == "in":
+                    r, i = self._source(p, it[1])
+                    if r[0] == "bnd":
+                        out |= self._clocksof(r[4][0], self.post["modules"][self.mods[r[4][0]]]["ports"][r[4][1]]["bits"][i])
+                    elif r[0] != "const":
+                        out.add((None, r[0], r[4]))
+            memo[("clocks", p, x)] = out
+        return memo[("clocks", p, x)]
+
+    def _behind(self, n, clocks=False):
+        "Boundary port n and those that it follows combinationally (clocks: or through registers they clock)."
+        seen, stk = {n}, [n]
+        while stk:
+            comb, ck = self.port_deps[stk.pop()]
+            new = (comb | set(ck) if clocks else comb) - seen
+            seen |= new
+            stk += new
+        return seen
+
     def _late_inputs(self):
         """Data inputs change right after their clock has fallen, after all clock events of that moment (see the test bench in
         verilator_ref.py). Usually no logic samples anything then, and a partition can take them over with the events of
         level 0. But if a derived clock can have an edge at the same moment (its divider works on falling edges, or on
         another input clock), what samples an input on that clock must still see the value from before. Such an input is an
-        event of its own level, above those of all clocks: self.latein = {input: level}. True if there are any new ones."""
+        event of its own level, above those of all clocks: self.latein = {input: level}. True if there are any new ones.
+        The reset is released at such a moment too, and is one of them if a clock from another partition can have an edge then."""
         if self.latein:
             return False
-        phase, deps, sup = self.port_phase, self.port_deps, self.support
-
-        def behind(n, clocks):
-            "Boundary port n and those that it follows combinationally (clocks: or through registers they clock)."
-            seen, stk = {n}, [n]
-            while stk:
-                comb, ck = deps[stk.pop()]
-                new = (comb | set(ck) if clocks else comb) - seen
-                seen |= new
-                stk += new
-            return seen
+        phase, sup, reset = self.port_phase, self.support, self.reset[0] if self.reset else None
         found, top = {}, max(P[0] for P in phase.values()) if phase else 0
+
+        def meets(n, nm):
+            "Can boundary port n change with a clock at the moment at which input nm changes?"
+            own = self.clocks[self.dom[nm]]
+            return any(it[0] == "clockdata" or it[0] == "clk" and (it[1] != own or it[2] != 1) for x in self._behind(n, True) for it in sup[x])
         for b, mn in self.mods.items():
             ckp, runs = self._ckports(mn), collections.defaultdict(list)
             for r in self.pin[b]:
@@ -2233,21 +2326,39 @@ class Split:
                 if r[0] != "bnd" or r[1] not in ckp:
                     continue
                 top = max(top, phase[r[4]][0] + ckp[r[1]][1])
-                its = {it for n in behind(r[4], True) for it in sup[n]}
+                its = {it for n in self._behind(r[4], True) for it in sup[n]}
                 falls = {it[1] for it in its if it[0] == "clk" and it[2] != 1 or it[0] == "clockdata"}
                 other = {it[1] for it in its if it[0] in ("clk", "clockdata")}
                 if phase[r[4]][0] + ckp[r[1]][1] < 1:
                     continue
+                if (self.clocks[0] in falls or other - {self.clocks[0]}) and any(q[0] == "reset" for q in self.pin[b]):
+                    found[reset] = 1
                 for q in {q for P in self._sampled(b, {r[1]}) for q in runs[P]}:
-                    for nm in {q[4]} if q[0] == "pi" else {it[1] for n in behind(q[4], False) for it in sup[n] if it[0] == "pi"} \
+                    for nm in {q[4]} if q[0] == "pi" else {it[1] for n in self._behind(q[4]) for it in sup[n] if it[0] in ("pi", "rstdata")} \
                             if q[0] == "bnd" else ():
-                        own = self.clocks[self.dom[nm]]
+                        own = self.clocks[self.dom.get(nm, 0)]
                         if own in falls or other - {own}:
                             found[nm] = 1
+            # ... nor may a latch see it before another partition's enable closes the latch in this moment (or the enable before the data)
+            for E, D in self._latches(mn).items():
+                es, ds = ([self._source(b, it[1])[0] for it in X if it[0] != "rst" and (it[0] == "in" or it[3] == 0)] for X in (E, D))
+                for r, others in [(r, es) for r in ds] + [(r, es + ds) for r in es]:
+                    if r[0] == "pi" and any(q[0] == "bnd" and meets(q[4], r[4]) for q in others):
+                        found[r[4]] = 1
+        for _ in found and self.mods:                    # (the inputs that open a latch, and those that are its data, together)
+            for b, mn in self.mods.items():
+                for E, D in self._latches(mn).items():
+                    ns = {r[4] for it in E | D if it[0] == "in" or it[0] == "clk" and it[3] == 0 for r in [self._source(b, it[1])[0]] if r[0] == "pi"}
+                    found.update(dict.fromkeys(ns if ns & set(found) else (), 1))
+        if found and reset:                              # (it changes together with the data inputs)
+            found[reset] = 1
+        if set(found) == {reset} and os.environ.get("HDLPDES_OPT"):      # (no late events there: wrong for a divider without a reset)
+            found = {}
         self.latein = {nm: top + 1 for nm in sorted(found)}
-        if found:
-            self.notes.append(f"{len(found)} data input(s) can change at the same moment as a derived clock that samples them: they "
-                              f"are applied after all clock events of a time step ({', '.join(sorted(found))[:200]})")
+        names = sorted(set(found) - {reset})
+        if names:
+            self.notes.append(f"{len(names)} data input(s) can change at the same moment as a derived clock that samples them: they "
+                              f"are applied after all clock events of a time step ({', '.join(names)[:200]})")
         return bool(found)
 
     def _early_versions(self, own, ckall):
@@ -2291,6 +2402,15 @@ class Split:
             memo[(n, L)] = r
             return r
 
+        def levels(n):
+            "The levels of a time step at which port n can change, from 0 on."
+            L, out = phase[n][0], set()
+            while L >= 0:
+                out.add(L)
+                q = below(n, L)
+                L = q[0] if q and q[0] < L else -1
+            return out
+
         def version(n, L):
             "The port that carries port n's value after the levels below L."
             return n if phase[n][0] < L else (n[0], f"{n[1]}~{below(n, L)[0] + 1}")
@@ -2315,6 +2435,14 @@ class Split:
                     src[r[1]].add(r[4])
             if not src:
                 continue
+            for E, D in self._latches(mn).items():       # a latch keeps the value from before the level at which it is closed
+                es, ds = ({r[4] for it in X if it[0] != "rst" and (it[0] == "in" or it[3] == 0) for r in [self._source(b, it[1])[0]] if r[0] == "bnd"}
+                          for X in (E, D))
+                es = {n for n in es if self._cklevels(*n) != {-1}}                   # (without copies of a primary clock)
+                for L in sorted({L for n in es for L in levels(n) if L > 0}):
+                    for n in sorted(es | ds):
+                        if phase[n][0] >= L and below(n, L):
+                            request(n, L, b)
             ckp, at = self._ckports(mn), collections.defaultdict(set)
             for r in self.pin[b]:
                 if r[0] == "bnd" and r[1] in ckp:
@@ -2375,9 +2503,10 @@ class Split:
                         # buffers are duplicated here instead (only the enables cross)
                         self.localck.append((r[4][0], r[4][1], p))
             self.ckin[p], self.ckcascade[p] = ck, casc
-        self._latch_inputs()
+        self.latchorder = {}
         for p, ns in self.latchpin.items():
             self.latchin[p] = {bykey[(a, p, pn)] for a, pn in ns}
+            self.latchorder[p] = {(bykey[(a, p, pn)], bykey[(b, p, qn)]) for (a, pn), (b, qn) in self.latchpairs[p]}
 
     def _latch_inputs(self):
         """What the latches of the partitions need, from the clock edges that close them and those that change their data. A latch
@@ -2390,93 +2519,128 @@ class Split:
         - A partition with other data of its own (registers on another edge or clock, primary inputs that change after the last
           eval before the edge) settles everything that is pending or was put off before anything of the next time step
           (self.openlatch: {partition: (whether a data input or the reset closes such a latch, what they are)}).
-        An enable from another partition can change in the same moment as data that is here before it. The latch would keep the
-        new data then, where the monolithic model's keeps the old (self.latchtie: [(partition, that of the enable)]). So it would
-        with an enable that is looped back (self.looptie: {(partition, its output port)}, see _free_loops)."""
-        self.latchpin, self.openlatch, self.looptie, ties, maybe = {}, {}, set(), set(), set()
-        runs = {p: collections.defaultdict(list) for p in self.mods}
-        for p in self.mods:
-            for r in self.pin[p]:
-                if r[0] != "early":
-                    runs[p][r[1]].append(r)
-
-        def source(p, P):
-            "The run of self.pin behind bit P (named as in _netsup) of partition p's inputs, and the bit in its source."
-            nm, i = pname(P), int(P.rsplit("#", 1)[1]) if "#" in P else 0
-            return next((r, (r[5] or 0) + i - r[2]) for r in runs[p][nm] if r[2] <= i < r[2] + r[3])
-
-        def root(p, P):
-            "What bit P of partition p's inputs is a copy of, clock gates included, and whether it is inverted."
-            r, i = source(p, P)
-            if r[0] != "bnd":
-                return (r[0], r[4]), 0
-            a, pn = r[4]
-            M, _, inbit = self._modinfo(self.mods[a])
-            x = M["ports"][pn]["bits"][i]
-            if not isinstance(x, int):
-                return ("const", None), 0
-            y, inv = self._galias(self.mods[a], x)
-            if y not in inbit:
-                return ("net", a, y), inv
-            b = M["ports"][inbit[y]]["bits"]
-            q, v = root(a, f"{inbit[y]}#{b.index(y)}" if len(b) > 1 else inbit[y])
-            return q, inv ^ v
+        If an enable changes in the same moment as the data, at the same level, the monolithic model's latch keeps what it had. So data
+        from a channel is not applied before an enable of its level that comes through another one, nor one such enable before the others,
+        unless the edge that closes the latch triggers the registers that the data comes from: then the latch is closed already
+        (self.latchpairs: {partition: {(port, enable)}}, self.latchlate: {(partition, port): the phase at which it is applied therefore}).
+        Registers of the same partition change before that enable is there: then the two partitions have to be one (self.latchtie:
+        [(partition, that of the enable)]), and a clock that the partition loops back is not looped back (self.looptie: {(partition,
+        its output port)}, see _free_loops).
+        The assertion of the reset at time 0 is not covered: it changes all registers with an asynchronous reset in one moment, whatever
+        clocks they have. What a latch keeps that it closes then is a leftover of the zeros that a simulation starts with. A run says
+        whether it changed enables from other partitions (self.latchens: {partition: these ports})."""
+        self.latchpin, self.openlatch, self.latchpairs, self.latchlate, self.looptie, ties = {}, {}, {}, {}, set(), set()
+        self.latchens = {}
+        early = collections.defaultdict(list)
+        for v, pn in self.early.items():
+            early[(v[0], pn)].append(v)
 
         def events(n):
             return {e for e in self.port_events[n] if e[0] >= 0}
 
-        def tie(p, n, ph, ev):
-            "Data changes at the edges ev, at phase ph: in the time steps, and before the phase, at which the enable n does?"
-            if (0, 0) <= self.port_phase[n] > ph:
-                if ev & events(n):
-                    (self.looptie if n[0] == p else ties).add(n if n[0] == p else (p, n[0]))
-                elif {c for c, _ in ev} - {c for c, _ in events(n)}:
-                    maybe.add((p, n[0]))
+        def meet(a, b):
+            "Can edges a and b be at the same time? (Those of two clocks can.)"
+            return any(c != d or e == f for c, e in a for d, f in b)
+
+        def level(n):
+            return self.port_phase[n][0]
+
+        def follows(n):
+            "Is there a combinational path from a data input, or from the reset, to port n?"
+            return any(it[0] in ("pi", "rstdata") for x in self._behind(n) for it in self.support[x])
         for p, mn in self.mods.items():
-            need, opens, own = set(), set(), {r[4] for r in self.pin[p] if r[0] == "clock"}
+            need, opens, pairs, own = set(), set(), set(), {r[4] for r in self.pin[p] if r[0] == "clock"}
+            self.latchens[p] = set()
+            mine = {r[4] for r in self.pin[p] if r[0] == "early"}
+            ckp, lo = self._ckports(mn), {}              # by how many levels the first eval on a clock from a channel comes after it
+            for r in self.pin[p]:
+                if r[0] == "bnd" and r[1] in ckp:
+                    lo[r[4]] = min(lo.get(r[4], ckp[r[1]][0]), ckp[r[1]][0])
+
+            def versions(n):
+                return [n] + [v for v in early[n] if v in mine]
+
+            def tie(n):
+                (self.looptie if n[0] == p else ties).add(n if n[0] == p else (p, n[0]))
             for E, D in self._latches(mn).items():
-                E = {it for it in E if it[3] == 0 and root(p, it[1])[0][0] != "const"}          # (what it follows at once)
-                if not E:
+                E0 = {it for it in E if it[3] == 0 and self._root(p, it[1])[0][0] != "const"}         # (what it follows at once)
+                if not E0:
                     continue
-                shut = {(root(p, it[1])[0], None if it[2] is None else 1 ^ it[2] ^ root(p, it[1])[1]) for it in E}
-                kinds, ens = {source(p, it[1])[0][0] for it in E}, {source(p, it[1])[0][4] for it in E if source(p, it[1])[0][0] == "bnd"}
-                need |= ens
+                shut = {(self._root(p, it[1])[0], None if it[2] is None else 1 ^ it[2] ^ self._root(p, it[1])[1]) for it in E0}
+                kinds = {self._source(p, it[1])[0][0] for it in E0}
                 (what, edge), one = min(shut, key=str), len(shut) == 1 and None not in {e for _, e in shut}
-                at = {(self.clocks.index(what[1]), edge)} if one and kinds == {"clock"} else set()     # the clock edge that closes it
-                for it in D:
-                    r, _ = source(p, it[1])
+                at = {(self.clocks.index(what[1]), edge)} if one and what[0] == "clock" else set()   # the clock edge that closes it
+                # its enables from channels: {port: (the lowest and the highest level at which it changes, the edges at which it can close the latch)}
+                ens = {n: (-1 if self._cklevels(*n) == {-1} else self.port_lmin[n], level(n), at if at and E == E0 else events(n))
+                       for it in E0 for r in [self._source(p, it[1])[0]] if r[0] == "bnd" for n in [r[4]]}
+                need |= set(ens)
+                self.latchens[p] |= {n for n in ens if (-1, 0) in self.port_events[n]}
+                closes = {(None,) if q is None else (self._canon(p, q[1])[0], q[2] ^ self._canon(p, q[1])[1], 1) for q in self._lmemo[("shut", mn)][E]}
+                pis = [any(it[0] != "rst" and self._source(p, it[1])[0][0] == "pi" for it in X) for X in (E0, E0 | D)]
+                for n, (a, b, _) in ens.items():
+                    if a < 0 <= b and self._cklevels(*n) != {-1} or pis[1] and follows(n):
+                        tie(n)                           # (there is no message between the levels -1 and 0, and none that is in step with an input)
+
+                def order(d, ev):
+                    "Port d, which changes at the edges ev, is not applied before the enables of its level."
+                    for n, (a, b, shuts) in ens.items():
+                        if n == d or b < 0 or not meet(ev, shuts):
+                            continue
+                        if self.port_lmin[d] < 0 and (a < 0 or a == 0 <= level(d)):
+                            tie(n)
+                        pairs.update((x, y) for x in versions(d) for y in versions(n)
+                                     if level(x) == level(y) or a < 0 and y == n and level(x) < b)
+                for n in ens:
+                    order(n, events(n))
+                for it in E | D:
+                    r, _ = self._source(p, it[1])
+                    if it in E and (it[3] == 0 or r[0] == "const"):
+                        continue
                     if r[0] in ("const", "reset") or r[0] == "clock" and it[0] == "in":                # (the reset: see _stepper)
                         continue
                     if it[0] == "in" and r[0] == "bnd":
-                        if not (at and events(r[4]) <= at):
+                        if not (at and kinds == {"clock"} and events(r[4]) <= at):
                             need.add(r[4])
-                            for n in ens:
-                                if self.port_phase[n][0] == self.port_phase[r[4]][0]:
-                                    tie(p, n, self.port_phase[r[4]], events(r[4]))
+                            x = self.post["modules"][self.mods[r[4][0]]]["ports"][r[4][1]]["bits"][self._source(p, it[1])[1]]
+                            if len(closes) != 1 or self._clocksof(r[4][0], x) != closes:
+                                order(r[4], events(r[4]))
+                                if pis[0] and follows(r[4]):
+                                    tie(r[4])
                         continue
                     if it[0] == "in":                        # a data input: it changes right after its clock has fallen
-                        ok = at and r[4] not in self.latein and self.clocks[self.dom[r[4]]] == what[1] and \
+                        ok = at and kinds == {"clock"} and r[4] not in self.latein and self.clocks[self.dom[r[4]]] == what[1] and \
                             (edge == 0 or own == {what[1]} and not self._falling(p))
                     elif r[0] == "pi":
                         ok = False
                     else:                                    # registers of this partition
-                        c, inv = root(p, it[1])
+                        c, inv = self._root(p, it[1])
                         ev = events(r[4]) if c[0] != "clock" else \
                             {(self.clocks.index(c[1]), e) for e in ((0, 1) if it[2] is None else (it[2] ^ inv,))}
-                        ok = at and ev <= at or one and c == what and it[2] is not None and it[2] ^ inv == edge
-                        for n in () if ok else ens:
-                            tie(p, n, ((self.port_phase[r[4]][0] if r[0] == "bnd" else -1) + it[3], -1), ev)
-                    if not ok:
+                        ok = at and kinds == {"clock"} and ev <= at or one and c == what and it[2] is not None and it[2] ^ inv == edge
+                        L = (level(r[4]) if r[0] == "bnd" else -1) + it[3]
+                        for n, (a, b, shuts) in ens.items():
+                            if a <= L <= b and meet(ev, shuts) and (it in E or not ok):
+                                tie(n)
+                    if not ok and it in D:
                         opens.add((bool(kinds & {"pi", "reset"}), f"closed by {' '.join(map(str, what[1:]))}, data from "
                                    f"{'registers on ' if it[0] == 'clk' else ''}{r[4] if r[0] != 'bnd' else 'p%d.%s' % r[4]}"))
             need |= {r[4] for r in self.pin[p] if r[0] == "early" and (r[4][0], self.early[r[4]]) in need}
-            self.latchpin[p] = need
+            self.latchpin[p], self.latchpairs[p] = need, pairs
             if opens:
                 self.openlatch[p] = (any(x for x, _ in opens), sorted(x for _, x in opens))
-        self.latchtie, maybe = sorted(ties), sorted(maybe - ties)
-        if maybe:
-            self.notes.append("a latch keeps its new data if another partition closes it in the same moment as they change, which might "
-                              f"happen here: {', '.join(f'p{a} (closed by p{b})' for a, b in maybe[:4])}")
+
+            def first(n):
+                return (level(n) + lo[n], 0) if n in lo else (level(n), self.port_phase[n][1] + 1)
+            when, again = {n: first(n) for x in pairs for n in x}, True
+            while again:
+                again = False
+                for d, n in pairs:
+                    if when[d] < when[n]:
+                        when[d], again = when[n], True
+            self.latchlate.update({(p, n): P for n, P in when.items() if P > first(n)})
+        self.latchtie = sorted(ties)
+        if self.latchlate:
+            self.notes.append(f"{len(self.latchlate)} value(s) for latches wait for an enable that changes in the same moment")
 
     def _level_ties(self):
         """Values that follow the level of a primary clock at once (it opens a latch, or is read as data) and are taken by flip-flops at
@@ -2981,11 +3145,20 @@ class Split:
                 out.add(("clk", it[1], it[2], it[3] + dl))
         return out
 
+    def _clocknet(self, m, x, pol, dl=1):
+        """As _clockitems, but as the net of module m that x is a copy of, clock gates included: {("net", its bit, polarity, dl)}. Two
+        registers with the same one change together, whatever makes that clock."""
+        if not isinstance(x, int):
+            return set()
+        g, inv = self._galias(m, x)
+        return {("net", g, None if pol is None else pol ^ inv, dl)}
+
     def _netsup(self, m, x, ck=0):
         """Support of net bit x of module m. ck 1: through instances per output bit (exact
         for a clock taken from a bus of clocks), 0: per output port (cheaper for data);
         2: as 1, for a clock's level: a flop's asynchronous reset is not followed (it
-        changes a divider's output only while a reset sequence runs)."""
+        changes a divider's output only while a reset sequence runs); 3: as 2, with the clocks of registers as nets of
+        this module (see _clocknet)."""
         prog = self.__dict__.setdefault("_nprog", set())
         if (m, x, ck) in prog:
             return frozenset()      # (a clock that depends on itself: none expected)
@@ -3054,22 +3227,23 @@ class Split:
         c = M["cells"][cn]
         t, con = c["type"], c["connections"]
         sup, kids = set(), []
+        clocked = self._clocknet if ck == 3 else self._clockitems
         if t in self._AND or t in self.post["modules"]:
             g = self._galias(m, x)[0]
             if g != x:                            # a (gated) copy of another net
                 return sup, [(g, r)]
         if t in self.post["modules"]:            # submodule instance
-            for item in (self._instsup(t, con, opn, x, ck) if ck else self._modsup(t, opn)):
+            for item in (self._instsup(t, con, opn, x, min(ck, 2)) if ck else self._modsup(t, opn)):
                 if item[0] in ("in", "rst"):
                     kids += [(y, r or item[0] == "rst") for y in pbits(con, item[1]) if isinstance(y, int)]
                 elif not r:
-                    sup |= self._clockitems(m, (pbits(con, item[1]) or [None])[0], item[2], item[3])
+                    sup |= clocked(m, (pbits(con, item[1]) or [None])[0], item[2], item[3])
             return sup, kids
         if t in self.EDGE or t in self.ASYNC:
             pol = int(c["parameters"]["CLK_POLARITY"], 2) & 1
             if not r:
-                sup |= self._clockitems(m, con["CLK"][0], pol)
-            for a in (self.ASYNC.get(t, []) if ck != 2 else []):
+                sup |= clocked(m, con["CLK"][0], pol)
+            for a in (self.ASYNC.get(t, []) if ck < 2 else []):
                 kids += [(y, r or not self.exact_resets) for y in con[a] if isinstance(y, int)]
             return sup, kids
         if t == "$mem_v2":
@@ -3077,7 +3251,7 @@ class Split:
             for w in range(int(par["WR_PORTS"], 2)):
                 pol = (int(par["WR_CLK_POLARITY"], 2) >> w) & 1
                 if not r:
-                    sup |= self._clockitems(m, con["WR_CLK"][w], pol)
+                    sup |= clocked(m, con["WR_CLK"][w], pol)
             nrd = int(par["RD_PORTS"], 2)
             abits = int(par["ABITS"], 2)
             own = con["RD_DATA"].index(x) // int(par["WIDTH"], 2)
@@ -3085,7 +3259,7 @@ class Split:
                 if (int(par["RD_CLK_ENABLE"], 2) >> rd) & 1:
                     pol = (int(par["RD_CLK_POLARITY"], 2) >> rd) & 1
                     if not r:
-                        sup |= self._clockitems(m, con["RD_CLK"][rd], pol)
+                        sup |= clocked(m, con["RD_CLK"][rd], pol)
                 elif rd == own:                      # a read port depends on its own address only
                     kids += [(y, r) for y in con["RD_ADDR"][rd * abits:(rd + 1) * abits] if isinstance(y, int)]
             return sup, kids
@@ -3294,27 +3468,48 @@ class Split:
     def _latches(self, m):
         """The latches in module m and below, put together by what opens them: {items of _clockitems for the edges that do (dl 0: an
         input port at once, more: through registers): the support of their data, as _netsup with ck = 2}. Without those that
-        nobody reads while they are closed."""
+        nobody reads while they are closed, and without data from registers which the edge that closes the latch triggers itself:
+        whenever these change, the latch has closed one level before, and if its enable changes again in this moment, it
+        opens. (self._lmemo[("shut", m)]: {items: these edges, as _clocknet gives them; None: not known}.)"""
         if ("latches", m) in self._lmemo:
             return self._lmemo[("latches", m)]
         res = self._lmemo[("latches", m)] = {}
+        shuts = self._lmemo[("shut", m)] = collections.defaultdict(set)
         for cn, c in self.post["modules"][m]["cells"].items():
             t, con = c["type"], c["connections"]
             if t == "$dlatch":
                 if self._unread(m, cn):
                     continue
-                E = frozenset(self._clockitems(m, con["EN"][0], int(c["parameters"]["EN_POLARITY"], 2) & 1, 0))
-                res.setdefault(E, set()).update(*(self._netsup(m, x, 2) for x in con["D"] if isinstance(x, int)))
+                pol = int(c["parameters"]["EN_POLARITY"], 2) & 1
+                E, shut = frozenset(self._clockitems(m, con["EN"][0], pol, 0)), self._clocknet(m, con["EN"][0], 1 ^ pol)
+                res.setdefault(E, set()).update(*(self._latchdata(m, x, shut) for x in con["D"]))
+                shuts[E] |= shut
             elif t in self.post["modules"]:
+                def net(it):
+                    return (pbits(con, it[1]) or [None])[0]
                 for E, D in self._latches(t).items():
-                    e = frozenset().union(*(self._clockitems(m, (pbits(con, it[1]) or [None])[0], it[2], it[3]) for it in E))
+                    e = frozenset().union(*(self._clockitems(m, net(it), it[2], it[3]) for it in E))
                     d = res.setdefault(e, set())
+                    one = next(iter(E)) if len(E) == 1 else (0, 0, None, 0)       # (else the enable is no copy of one net out here)
+                    shut = self._clocknet(m, net(one), 1 ^ one[2]) if one[2] is not None and one[3] == 0 else set()
+                    shuts[e] |= shut or {None}
                     for it in D:
                         if it[0] == "clk":
-                            d |= self._clockitems(m, (pbits(con, it[1]) or [None])[0], it[2], it[3])
+                            if not (shut and self._clocknet(m, net(it), it[2], it[3]) == shut):
+                                d |= self._clockitems(m, net(it), it[2], it[3])
                         elif it[0] == "in":
-                            d.update(*(self._netsup(m, x, 2) for x in pbits(con, it[1]) if isinstance(x, int)))
+                            d.update(*(self._latchdata(m, x, shut) for x in pbits(con, it[1])))
         return res
+
+    def _latchdata(self, m, x, shut):
+        "Support of net bit x of module m, without the registers that the edge `shut` triggers (as _clocknet gives it)."
+        out = set()
+        for it in self._netsup(m, x, 3) if isinstance(x, int) else ():
+            if it[0] != "net":
+                out.add(it)
+            elif it not in shut:
+                out |= self._clockitems(m, *it[1:])
+        return out
 
     def _asyncports(self, m):
         """Input ports of module m that reach an asynchronous input of a flop (a reset) combinationally or through the
@@ -3470,7 +3665,7 @@ class Split:
                 elif nm in self.clocks:
                     out.add(("clockdata", nm))
                 elif self.reset and nm == self.reset[0]:
-                    out.add(("reset",))
+                    out.add(("rstdata", nm))
                 else:
                     out.add(("pi", nm))
         return out
@@ -3713,6 +3908,7 @@ class Split:
             '  uint64_t evc[4] = {}, evn[4] = {}; uint64_t idle = 0;',
             '  std::vector<uint64_t> imsg, ichg, ich;   // per input channel: messages, messages changing a value',
             '  uint64_t late = 0;   // words published before a reset that they follow arrived',
+            '  uint64_t shut0 = 0;   // enables of latches from other partitions that the reset changed at t = 0',
             '  uint64_t sum = 0;    // see sums',
             '  virtual void ckpt(uint64_t& bytes, double& save, double& restore) { bytes = 0; save = restore = 0; }',
             '  virtual void optStats(uint64_t& a, uint64_t& b, uint64_t& c) { a = b = c = 0; }',
@@ -3851,7 +4047,10 @@ class Split:
               '  uint64_t msgs = 0; for (auto& c : chan) msgs += c.prod.load(); msgs -= msg0;']
         L += ['  for (int p = 0; p < (int)P.size(); p++) if (P[p]->late) fprintf(stderr, "note: partition %d: another partition asserted a reset "',
               '    "after the design had started; %llu output word(s) changed one clock edge late (HDLPDES_EXACT_RESETS=1 avoids that)\\n", p,',
-              '    (unsigned long long)P[p]->late);']
+              '    (unsigned long long)P[p]->late);',
+              '  for (int p = 0; p < (int)P.size(); p++) if (P[p]->shut0) fprintf(stderr, "note: partition %d: the reset at time 0 changed %llu enable(s) of latches "',
+              '    "that come through channels; a latch that it closed can hold another value than in one model, until it opens again\\n", p,',
+              '    (unsigned long long)P[p]->shut0);']
         # PO merge
         L += ['  if (pof) {', '    FILE* f = fopen(pof, "w");',
               f'    std::vector<size_t> w({k});',
@@ -4285,7 +4484,7 @@ class Split:
             if P > Z:
                 extra[P]["ck"].append(ci)
         for ci in self.latchin[p]:
-            P = (self.chans[ci]["phase"][0], self.chans[ci]["phase"][1] + 1)
+            P = max((self.chans[ci]["phase"][0], self.chans[ci]["phase"][1] + 1), self.chans[ci]["late"])
             if ci in eck and eck[ci] > P:
                 continue      # it also clocks logic here: applied (to the latch too) at that phase
             if P > Z:
@@ -4362,6 +4561,14 @@ class Split:
                                             f"p{', p'.join(map(str, src))} that also clock logic here one level later; not "
                                             "supported", [p] + src)
             out.append((P, "ck" if x["ck"] else "comb", need))
+        # the data of a latch not before its enable (see _latch_inputs)
+        at = {ins[i][0]: n for n in range(len(out) - 1, -1, -1) for i in out[n][2]}
+        bad = {self.chans[e]["src"] for d, e in self.latchorder[p] if at.get(d, len(out)) < at.get(e, len(out))}
+        if bad:
+            e = self._unsupported(f"partition {p}: an output depends on data of a latch that is closed in the same moment by p{', p'.join(map(str, sorted(bad)))}; not "
+                                  "supported between partitions", sorted({p} | bad))
+            e.loops = {(p, pn) for d, c in self.latchorder[p] if self.chans[c]["src"] == p and at.get(d, len(out)) < at.get(c, len(out)) for pn in self.chans[c]["ports"]}
+            raise e
         return out
 
     def same_step(self):
@@ -4460,12 +4667,13 @@ class Split:
         opt = bool(os.environ.get("HDLPDES_OPT")) and vthreads(p) == 1 and not defer
         if opt and (self.early or self.latein):
             sys.exit("HDLPDES_OPT: boundary values that are published several times in a time step, or after all of its clock events, are not supported")
-        # signals of this partition that a receiver gets several times in a step: {(receiver, signal): number}
-        twin = {}
-        for _, ch in outs:
+        # signals of this partition that a receiver gets several times in a step, all for the same input: {(receiver, signal): [(channel's
+        # number among the outputs, offset there)]}. A message says "changed" if its values are not those which the receiver has,
+        # so what one of these channels sends is noted as the last value of the others too
+        twin = collections.defaultdict(list)
+        for j, (_, ch) in enumerate(outs):
             for pn in ch["ports"]:
-                if (p, pn) in self.early:
-                    twin.setdefault((ch["dst"], self.early[(p, pn)]), len(twin))
+                twin[(ch["dst"], self.early.get((p, pn), pn))].append((j, ch["layout"][pn][0]))
         NI, NO = max(1, len(ins)), max(1, len(outs))
         L = [f'struct S{p} final : Stepper {{',
              '  VerilatedContext ctx;',
@@ -4531,8 +4739,10 @@ class Split:
                 L.append(f'    wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, {"~0ull" if r[4] else "0"});')
         if self.cls[p] in getattr(self, "gated", ()):
             L.append(f'    top.rootp->__VgOn = {"ngOn(%d) ? 4 : 0" % p if self.trace else "ngOn(%d)" % p}; top.rootp->__VgStat = getenv("HDLPDES_FNSTAT") != nullptr;')
-        L += [f'    apply{i}(chan[{ci}].first.data());' for i, (ci, _) in enumerate(ins)]
+        L += [f'    apply{i}(chan[{ci}].first.data(), -1);' for i, (ci, _) in enumerate(ins)]
         L.append('    top.eval();')
+        ens = [(pn_(r[1]), r[2] + lo, min(64, r[3] - lo)) for r in self.pin[p] if r[0] == "bnd" and r[4] in self.latchens[p] for lo in range(0, r[3], 64)]
+        L += [f'    en0[{k}] = rd(top.{a}, {b}, {n});' for k, (a, b, n) in enumerate(ens)]
         for j, (ci, ch) in enumerate(outs):
             L.append(f'    publish{j}(-1);')
         if opt:
@@ -4540,6 +4750,8 @@ class Split:
         if self.trace:
             L.append('    chg.clear();')
         L.append('  }')
+        if ens:
+            L.append(f'  uint64_t en0[{len(ens)}]; bool on0 = true;   // enables of latches before the reset')
         # (settled first: a gated model may have put off logic)
         L += ['#ifdef HDLPDES_STATE', f'  void state(FILE* f) override {{ top.eval(); V{self.cls[p]}_state(top.rootp, f); }}', '#endif']
         if opt:
@@ -4569,16 +4781,8 @@ class Split:
                 pieces, more = collections.defaultdict(list), []
                 for pn in ch["ports"]:
                     off, wdt = ch["layout"][pn]
-                    sig = self.early.get((p, pn), pn)
-                    if (ch["dst"], sig) in twin:
-                        # The receiver writes the last value of a step and the earlier ones to the same input: a message
-                        # says "changed" if its value is not the last one of the previous step (tv), or if an earlier
-                        # message of this step (td) said so
-                        q, last = twin[(ch["dst"], sig)], sig == pn
-                        more.append(f"    {{ uint64_t x = 0; " + " ".join(
-                            f"{{ const uint64_t a = rdc<{lo}, {min(64, wdt - lo)}>(top.{pn_(pn)}); x |= a ^ tv{q}[{lo >> 6}];" +
-                            (f" tv{q}[{lo >> 6}] = a;" if last else "") + " }" for lo in range(0, wdt, 64)) +
-                            (f" df |= x | td{q}; td{q} = false; }}" if last else f" td{q} |= x != 0; df |= td{q}; }}"))
+                    more += [f"      put(last{j2}, {o2 + lo}, {min(64, wdt - lo)}, rdc<{lo}, {min(64, wdt - lo)}>(top.{pn_(pn)}));"
+                             for j2, o2 in twin[(ch["dst"], self.early.get((p, pn), pn))] if j2 != j for lo in range(0, wdt, 64)]
                     lo = 0
                     while lo < wdt:                # (a piece ends at a message word or after 64 bits of the port)
                         o = off + lo
@@ -4589,7 +4793,7 @@ class Split:
                 L += [f'  void publish{j}(int64_t c) {{', '    uint64_t df = 0;']
                 for k_, xs in sorted(pieces.items()):
                     L.append(f'    {{ const uint64_t a = {" | ".join(xs)}; df |= a ^ last{j}[{k_}]; last{j}[{k_}] = a; }}')
-                L += more
+                L += ["    if (df != 0) {", *more, "    }"] if more else []
                 if ci not in self._lookahead():
                     L.append(f'    if (sums && c >= 0) {{ sum = (sum ^ (uint64_t)c) * 0x9e3779b97f4a7c15ull; for (const uint64_t x : last{j}) sum = ((sum ^ x) * 0x9e3779b97f4a7c15ull) ^ (sum >> 32); }}')
                 L += [f'    uint64_t* s = chan[{ci}].slot(pr[{j}]); const bool d = c < 0 || df != 0;',
@@ -4655,15 +4859,16 @@ class Split:
             L += ['    return n; }']
         else:
             resets = set()
-        for (_, sig), q in twin.items():
-            L.append(f'  uint64_t tv{q}[{(self.width[(p, sig)] + 63) // 64}] = {{}}; bool td{q} = false;')
         # apply
+        vers = collections.defaultdict(set)                  # signal of another partition -> the inputs that bring a version of it
+        for i, (_, ch) in enumerate(ins):
+            for v in ch["ports"]:
+                vers[(ch["src"], self.early.get((ch["src"], v), v))].add(i)
         for i, (ci, ch) in enumerate(ins):
             nw = max(1, (ch["bits"] + 63) // 64)
             runs = collections.defaultdict(list)             # message words -> assignments that read them
             both = []                                        # to inputs that another channel writes too (see _early_versions), to resets
-            shared = {self.early.get((ch["src"], v), v) for v in ch["ports"]} & \
-                {self.early[r[4]] for r in self.pin[p] if r[0] == "early" and r[4][0] == ch["src"]}
+            shared = {q: vers[(ch["src"], q)] - {i} for v in ch["ports"] for q in [self.early.get((ch["src"], v), v)] if len(vers[(ch["src"], q)]) > 1}
             for ri, r in enumerate(self.pin[p]):
                 if r[0] not in ("bnd", "early") or r[4][0] != ch["src"] or r[4][1] not in ch["layout"]:
                     continue
@@ -4673,7 +4878,9 @@ class Split:
                 for lo in range(0, r[3], 64):
                     n = min(64, r[3] - lo)
                     if self.early.get(r[4], spn) in shared or r[1] in resets:
-                        both.append(f'    {{ const uint64_t v = get(w, {off + lo}, {n}); if (rd(top.{pn_(r[1])}, {r[2] + lo}, {n}) != v) '
+                        # (messages are not taken in the order of time across channels: a later version may be here already)
+                        old = " || ".join(f"at{k} >{'=' if k > i else ''} mt" for k in sorted(shared.get(self.early.get(r[4], spn), ())))
+                        both.append(('    ' + f'if (!({old}))' if old else '   ') + f' {{ const uint64_t v = get(w, {off + lo}, {n}); if (rd(top.{pn_(r[1])}, {r[2] + lo}, {n}) != v) '
                                     f'{{ wr(top.{pn_(r[1])}, {r[2] + lo}, {n}, v); c = true;{" rch = true;" if r[1] in resets else ""}{note} }} }}')
                         continue
                     runs[((off + lo) >> 6, (off + lo + n - 1) >> 6)].append(
@@ -4682,29 +4889,30 @@ class Split:
                         f'wrc<{r[2] + lo}, {n}, {self.width[(p, r[1])]}>(top.{pn_(r[1])}, get(w, {off + lo}, {n}));')
             if both:
                 L += [f'  uint64_t li{i}[{nw}] = {{}}; bool lv{i} = false;   // the last message applied',
-                      f'  bool apply{i}(const uint64_t* w) {{', f'    const bool all = !lv{i}; bool c = false; lv{i} = true;' + (' uint64_t v;' if self.trace else '')] + both
+                      f'  int64_t at{i} = INT64_MIN;   // and its time',
+                      f'  bool apply{i}(const uint64_t* w, int64_t mt) {{', f'    const bool all = !lv{i}; bool c = false; lv{i} = true;' + (' uint64_t v;' if self.trace else '')] + both
                 for (a_, b_), xs in sorted(runs.items()):
                     L.append(f'    if (all || w[{a_}] != li{i}[{a_}]' + (f' || w[{b_}] != li{i}[{b_}]' if b_ != a_ else '') + ') {')
                     L += ['      ' + x for x in xs] + ([] if self.trace else ['      c = true;']) + ['    }']
-                L += [f'    memcpy(li{i}, w, {8 * nw});', '    return c;', '  }']
+                L += [f'    memcpy(li{i}, w, {8 * nw}); at{i} = mt;', '    return c;', '  }']
                 continue
             if not (opt or self.trace):                      # (a changed word means that a signal changed: no need to look which)
                 if nw == 1:
-                    L += [f'  bool apply{i}(const uint64_t* w) {{'] + ['    ' + x for xs in runs.values() for x in xs] + ['    return true;', '  }']
+                    L += [f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{'] + ['    ' + x for xs in runs.values() for x in xs] + ['    return true;', '  }']
                     continue
                 L += [f'  uint64_t li{i}[{nw}] = {{}}; bool lv{i} = false;   // the last message applied',
-                      f'  bool apply{i}(const uint64_t* w) {{', f'    const bool all = !lv{i}; bool c = all; lv{i} = true;']
+                      f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{', f'    const bool all = !lv{i}; bool c = all; lv{i} = true;']
                 for (a_, b_), xs in sorted(runs.items()):
                     L.append(f'    if (all || w[{a_}] != li{i}[{a_}]' + (f' || w[{b_}] != li{i}[{b_}]' if b_ != a_ else '') + ') {')
                     L += ['      ' + x for x in xs] + ['      c = true;', '    }']
                 L += [f'    memcpy(li{i}, w, {8 * nw});', '    return c;', '  }']
                 continue
             if opt or nw == 1:                               # (a rollback would have to restore the words)
-                L += [f'  bool apply{i}(const uint64_t* w) {{', '    bool c = false; uint64_t v;']
+                L += [f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{', '    bool c = false; uint64_t v;']
                 L += ['    ' + x for xs in runs.values() for x in xs] + ['    return c;', '  }']
                 continue
             L += [f'  uint64_t li{i}[{nw}] = {{}}; bool lv{i} = false;   // the last message applied',
-                  f'  bool apply{i}(const uint64_t* w) {{', f'    bool c = false; uint64_t v; const bool all = !lv{i}; lv{i} = true;']
+                  f'  bool apply{i}(const uint64_t* w, int64_t = 0) {{', f'    bool c = false; uint64_t v; const bool all = !lv{i}; lv{i} = true;']
             for (a_, b_), xs in sorted(runs.items()):
                 L.append(f'    if (all || w[{a_}] != li{i}[{a_}]' + (f' || w[{b_}] != li{i}[{b_}]' if b_ != a_ else '') + ') {')
                 L += ['      ' + x for x in xs] + ['    }']
@@ -4720,7 +4928,7 @@ class Split:
         L += ['  bool step() override {', '    bool prog = false;']
         if opt:
             L += ['    if (spec) { const int r_ = specCheck(); if (r_ < 0) return true; if (r_ > 0) commit(); }']
-        L += ['    while (t < T) {']
+        L += ['    while (t < T) {'] + (['      if (ph == 0) drain();'] if CHECK and not opt else [])
         if opt:
             L += ['      if (spec) { const int r_ = specCheck(); if (r_ < 0) return true;',
                   '        if (r_ > 0) commit(); else if (t >= ts + specD) return prog; }']
@@ -4742,7 +4950,7 @@ class Split:
                         f'{ind}    if (pr_) {{ const auto& f = pq[{i}][pqh[{i}]]; if (f[0] != (int64_t)s[0] || (uint64_t)f[2] != ew) {{ rollback({i}); return true; }}',
                         f'{ind}      pqh[{i}]++; if (pqh[{i}] >= pq[{i}].size()) {{ pq[{i}].clear(); pqh[{i}] = 0; }} }}',
                         f'{ind}    else {{ if (spec && s[2] && (int64_t)s[0] < B[{i}]) {{ rollback({i}); return true; }}',
-                        f'{ind}      {{ const bool c_ = s[2] && apply{i}(s + 3); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; }}',
+                        f'{ind}      {{ const bool c_ = s[2] && apply{i}(s + 3, (int64_t)s[0]); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; }}',
                         f'{ind}    effw[{i}] = ew; alh[{i}] = (int64_t)s[1]; hist({i}, (int64_t)s[0], (int64_t)s[1], ew); cmsg[{i}]++; cchg[{i}] += s[2] != 0; cur[{i}]++; }}',
                         f'{ind}  if (!spec && cur[{i}] != c0) C.cons.store(cur[{i}], std::memory_order_release);',
                         f'{ind}  if (lh[{i}] {lt} t) {{ if (!trySpec({i}, {bound})) return prog; }} }}']
@@ -4754,13 +4962,13 @@ class Split:
                         f'{ind}    if ((int64_t)s[0] {brk} t) break;',
                         f'{ind}    if (spec && s[2] && (int64_t)s[0] < B[{i}]) {{ rollback({i}); return true; }}',
                         f'{ind}    cmsg[{i}]++; cchg[{i}] += s[2] != 0; alh[{i}] = (int64_t)s[1];',
-                        f'{ind}    {{ const bool c_ = s[2] && apply{i}(s + 3); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
+                        f'{ind}    {{ const bool c_ = s[2] && apply{i}(s + 3, (int64_t)s[0]); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
                         f'{ind}  if (!spec && cur[{i}] != c0) C.cons.store(cur[{i}], std::memory_order_release);',
                         f'{ind}  if (lh[{i}] {lt} t) {{ if (!trySpec({i}, {bound})) return prog; }} }}']
             return [f'{ind}if (lh[{i}] {lt} t) {{ Chan& C = chan[{ci}]; const uint64_t c0 = cur[{i}];',
                     f'{ind}  while (lh[{i}] {lt} t && C.has(cur[{i}])) {{ const uint64_t* s = C.slot(cur[{i}]);',
                     f'{ind}    if ((int64_t)s[0] {brk} t) break;',
-                    f'{ind}    {{ const bool c_ = s[2] && apply{i}(s + 3); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
+                    f'{ind}    {{ const bool c_ = s[2] && apply{i}(s + 3, (int64_t)s[0]); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
                     f'{ind}  if (cur[{i}] != c0) C.cons.store(cur[{i}], std::memory_order_release);',
                     f'{ind}  if (lh[{i}] {lt} t) {{ why = {i}; return prog; }} }}']
 
@@ -4784,7 +4992,18 @@ class Split:
                         out.append(f'        wr(top.{pn_(rr[1])}, {rr[2] + lo}, {n}, bits({b0 + lo}, {n}, cyc));')
                 out += [f'        {flag} = true;', '      }']
             return out
-        lastin = data(True, "pend")
+
+        def release(flag):
+            "The reset."
+            out = []
+            for rr in rst:
+                out += ['      if (ev & 2) {',
+                        f'        const int rv = t < rstT ? {self.reset[1]} : {1 - self.reset[1]};',
+                        f'        if (rv != rstv) {{ wr(top.{pn_(rr[1])}, {rr[2]}, 1, (uint64_t)rv); rstv = rv; {flag} = true; }}',
+                        '      }']
+            return out
+        laterst = bool(rst) and self.reset[0] in self.latein
+        lastin = data(True, "pend") + (release("pend") if laterst else [])
         # the first phase after all clocks' events
         latest = next((li for li, P in enumerate(levels) if P[0] >= min(self.latein.values(), default=1 << 30)), len(levels))
         sched = dict((P, need) for P, kind, need in self._schedule(p))
@@ -4792,6 +5011,12 @@ class Split:
         owes = " || owesOut()" if ask else ""
         settle = "while (pend || owes(0))" if ask else "if (pend)"
         settle += " { EV(2); pend = false; }"
+        opens = p in self.openlatch
+        closing = []
+        if opens and self.openlatch[p][0]:                   # data inputs close latches: first the clocks' events
+            falls = sum(2 << (2 * c) for c in {self.dom[r[4]] for r in pis} | ({0} if rst else set()))
+            closing = [f'      if (ev & {falls:#x}ull) {{ {settle} }}']
+        lastin = closing + lastin if lastin else lastin
         for li, P in enumerate(levels):
             x = extra[P]
             need = sched[P]
@@ -4830,6 +5055,8 @@ class Split:
             L.append(f'      if (pr[{j}] - cc[{j}] >= chan[{ci}].nr && ({chg([ci])}) && pr[{j}] - (cc[{j}] = chan[{ci}].cons.load(std::memory_order_acquire)) >= chan[{ci}].nr) {{ why = ~{j}; return prog; }}')
         if resets:
             L.append(f'      if (rch) {{ {settle} if (t > rstT) late += differs(); rch = false; }}')
+        if ens:
+            L.append('      if (on0 && t > 0) { on0 = false; ' + " ".join(f"shut0 += rd(top.{a}, {b}, {n}) != en0[{k}];" for k, (a, b, n) in enumerate(ens)) + ' }')
         # Evals: Verilator settles input changes before it processes a clock edge in the
         # same eval(), so boundary values (published before t) and, when nothing is
         # falling-edge sensitive, this time's primary-input changes share the clock-edge
@@ -4839,7 +5066,6 @@ class Split:
         # Latches see their data before anything of this time step can close them (see _latch_inputs). The reset changes at two
         # times only, and with it whatever has an asynchronous one: then for all latches, and before anything samples a register
         # that it has set (a memory's write port has no reset, say)
-        opens = p in self.openlatch
         if opens:
             L.append(f'      {settle}')
         elif self._haslatch(mn) or any(r[1] in self._asyncports(mn) for r in rst):
@@ -4861,16 +5087,11 @@ class Split:
         for c, pn in clocks:
             cidx = self.clocks.index(c)
             L.append(f'      if (ev & {3 << (2 * cidx):#x}ull) {{ const bool u_ = ev & {1 << (2 * cidx):#x}ull; top.{pn_(pn)} = u_; e = true; up |= u_; }}')
-        inp = []
-        for rr in rst:
-            inp += ['      if (ev & 2) {',
-                    f'        const int rv = t < rstT ? {self.reset[1]} : {1 - self.reset[1]};',
-                    f'        if (rv != rstv) {{ wr(top.{pn_(rr[1])}, {rr[2]}, 1, (uint64_t)rv); rstv = rv; d = true; }}',
-                    '      }']
-        inp += data(False, "d")
-        if opens and self.openlatch[p][0]:                   # (they close latches: first the clocks' events)
-            falls = sum(2 << (2 * c) for c in {self.dom[r[4]] for r in pis} | ({0} if rst else set()))
-            inp = [f'      if (ev & {falls:#x}ull) {{ {settle} }}'] + inp
+        inp = ([] if laterst else release("d")) + data(False, "d")
+        if lastin:
+            # (the run starts with the reset and all data inputs changing together: what the reset sets off finds the inputs there)
+            inp += ["      if (t == 0) {"] + (release("d") if laterst else []) + data(True, "d") + ["      }"]
+        inp = closing + inp
         skip = getattr(self, "skipfall", {}).get(p)
         if p in self.negedge or opens:
             L += ['      if (e) { if (up) EV(0); else EV(3); pend = false; }'] + inp
@@ -4918,12 +5139,13 @@ class Split:
         if not opt:
             # All messages with c < t that are there, from all inputs. While a partition waits for one input, the senders of
             # others can run out of room, and the one it waits for can need them: an idle thread calls this now and then.
+            # (Models that check themselves call it all the time, and with the last channels first: the order does not matter.)
             L += ['  bool drain() override {', '    bool any = false;']
-            for i, (ci, ch) in enumerate(ins):
+            for i, (ci, ch) in list(enumerate(ins))[::-1 if CHECK else 1]:
                 L += [f'    if (lh[{i}] < t) {{ Chan& C = chan[{ci}]; const uint64_t c0 = cur[{i}];',
                       f'      while (lh[{i}] < t && C.has(cur[{i}])) {{ const uint64_t* s = C.slot(cur[{i}]);',
                       '        if ((int64_t)s[0] >= t) break;',
-                      f'        {{ const bool c_ = s[2] && apply{i}(s + 3); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
+                      f'        {{ const bool c_ = s[2] && apply{i}(s + 3, (int64_t)s[0]); pend |= c_; if (prof) {{ imsg[{i}]++; ichg[{i}] += c_; }} }} lh[{i}] = (int64_t)s[1]; cur[{i}]++; }}',
                       f'      if (cur[{i}] != c0) {{ C.cons.store(cur[{i}], std::memory_order_release); any = true; }} }}']
             L += ['    return any; }']
         L += ['  int64_t at() const override { return __atomic_load_n(&t, __ATOMIC_RELAXED); }',

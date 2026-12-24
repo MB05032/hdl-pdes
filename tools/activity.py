@@ -28,7 +28,7 @@ import verilator_ref as vr  # noqa: E402
 
 
 def build(design, depth):
-    d = os.path.join(vr.BUILD, f"{design}_trace{depth}")
+    d = os.path.join(vr.BUILD, f"{design}_trace{depth}{vr.vtag()}")
     exe = os.path.join(d, f"V{design}")
     srcs = vr.sources(design)
     if os.path.exists(exe) and all(os.path.getmtime(exe) > os.path.getmtime(s) for s in srcs):
@@ -57,7 +57,7 @@ def build(design, depth):
                '    top.eval();\n    if (inwin((t / r[0]) >> 1)) tfp->dump(t);\n  }\n  tfp->close();\n')
     tbf = os.path.join(d, "tb.cpp")
     open(tbf, "w").write(tb)
-    cmd = ["verilator", "--cc", "--exe", "--build", "-j", "4", "-O3", "--x-assign", "fast",
+    cmd = [vr.VERILATOR, "--cc", "--exe", "--build", "-j", "4", "-O3", "--x-assign", "fast",
            "--x-initial", "fast", "--noassert", "-Wno-fatal", "-Wno-lint", "-Wno-style",
            "--trace", "--trace-depth", str(depth), "--trace-max-width", "65536", "--trace-max-array", "65536",
            "--top-module", design, "--Mdir", d, "-CFLAGS", "-O2 -march=native"]

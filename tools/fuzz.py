@@ -7,7 +7,8 @@ multiplexers, inverters) whose enables come from anywhere. Its units are assigne
 and some are flattened and their registers assigned one by one. The split is built change-gated, with invented rates for its signals
 (so that tools/regroup.py cuts the logic in ways that no real trace would ask for), and with a check of the gate after every eval
 (HDLPDES_GATECHECK, tools/nbagate.py). Its outputs, everything that the partitions publish, and all registers at the end have to be
-those of the monolithic model, with every setting of the gate.
+those of the monolithic model, with every setting of the gate. A difference counts as refused if the run said itself that a reset came
+in mid-run, or that the reset at time 0 closed a latch from another partition (tools/gsplit.py).
 
   tools/fuzz.py [SEED|FROM:TO ...] [--cycles N] [--jobs J] [--keep] [--modes 0,1,3,5] [--only F,...] [--with F,...] [--without F,...]
   tools/fuzz.py --again DIR [--modes ...] [--cycles N]      the design and split in this directory once more, with everything it prints
@@ -33,10 +34,13 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FEATURES = {"neg": 0.35, "lat": 0.35, "mem": 0.35, "div": 0.45, "icg": 0.55, "and": 0.1, "mux": 0.2, "inv": 0.15, "comb": 0.8,
-            "clk2": 0.35, "sync": 0.2, "inside": 0.3, "wide": 0.25, "twin": 0.3, "rst": 0.15, "ckd": 0.05, "flat": 0.4}
+            "clk2": 0.35, "sync": 0.2, "inside": 0.3, "wide": 0.25, "twin": 0.3, "rst": 0.15, "ckd": 0.05, "flat": 0.4, "open": 0, "free": 0, "srst": 0}
 # (how many designs have: registers on falling edges, latches, memories, dividers, clock gates with a latch and without one, clock
 # multiplexers, inverted clocks, combinational outputs, a second primary clock, units on two clocks, dividers inside units, signals of
-# more than 64 bits, several instances of a unit, resets made by registers, clocks read as data, flattened units)
+# more than 64 bits, several instances of a unit, resets made by registers, clocks read as data, flattened units; only with --with open:
+# units with latches that clocks, registers and inputs from anywhere open, also two of them together; only with --with free: dividers
+# without a reset, so that their clocks have edges while everything else is held and in the moment of the release; only with --with srst:
+# registers with a synchronous reset, and logic that reads the reset)
 
 
 class Sig:
@@ -65,7 +69,7 @@ class Gen:
     def __init__(self, seed, only=(), without=(), also=()):
         self.r = r = random.Random(seed)
         self.name = f"fz{seed}"
-        self.f = {k: (k in only if only else r.random() < p or k in also) and k not in without for k, p in FEATURES.items()}
+        self.f = {k: (k in only if only else bool(p) and r.random() < p or k in also) and k not in without for k, p in FEATURES.items()}
         self.signals = {}
         self.wide = [70, 100, 129] if self.f["wide"] else []
         self.pclk = ["clk"] + (["clkb"] if self.f["clk2"] else [])
@@ -122,7 +126,7 @@ class Gen:
     def clocked(self, u, ck, edge, regs, sigs, rst):
         """An always block on a clock that sets these registers."""
         r = self.r
-        L = [f"  always @({edge} {ck} or posedge {rst})", f"    if ({rst}) begin"]
+        L = [f"  always @({edge} {ck}{'' if self.f['srst'] and r.random() < 0.5 else f' or posedge {rst}'})", f"    if ({rst}) begin"]
         L += [f"      {q.name} <= {self.lit(q.w)};" for q in regs]
         L += ["    end else begin"]
         todo = list(regs)
@@ -233,6 +237,27 @@ class Gen:
             self.signals[f"{u.name}.{s.name}"] = s.w
         return u, out
 
+    def latches(self, i, cks, sigs):
+        "A unit with latches that clocks (as levels) and other signals open, and a register that samples them: (unit, its outputs)."
+        r, u, cache, n = self.r, Unit(f"l{i}"), {}, self.r.randint(1, 2)
+        u.clocks = [r.choice(cks) for _ in range(n + 1)]
+        ins = [self.port(u, s, cache) for s in r.sample(sigs, min(len(sigs), r.randint(2, 4)))]
+        q, hs = Sig("r0", 16), []
+        for k in range(r.randint(1, 3)):
+            a, b = (r.choice([f"ck{j}" for j in range(n)] * 2 + [self.fit(s, 1) for s in ins + [q]]) for _ in "ab")
+            h = Sig(f"h{k}", r.choice((1, 8, 32)))
+            u.decl.append(f"  reg [{h.w - 1}:0] {h.name};" if h.w > 1 else f"  reg {h.name};")
+            u.body.append(f"  always @* if ({r.choice((a, a, '!' + a, '!' + a, f'({a} & {b})', f'({a} & !{b})', f'({a} | {b})'))}) "
+                          f"{h.name} = {self.expr(h.w, ins + [q] + hs, 1)};")
+            hs.append(h)
+        u.decl.append("  reg [15:0] r0;")
+        u.body += [f"  always @(posedge ck{n} or posedge rst)", f"    if (rst) r0 <= {self.lit(16)}; else r0 <= {self.expr(16, ins + [q] + hs, 2)};"]
+        out = [Sig(f"{u.name}_x{k}", h.w) for k, h in enumerate(hs)]
+        u.outs = [(f"x{k}", h.w, h.name, o.name) for k, (h, o) in enumerate(zip(hs, out))] + [("o", 32, " ^ ".join(self.fit(s, 32) for s in hs + [q]), f"{u.name}_o")]
+        for s in hs + [q]:
+            self.signals[f"{u.name}.{s.name}"] = s.w
+        return u, out
+
     def ckunit(self, i, cks, late):
         """A unit that makes clocks from the given ones: (unit, [new clocks])."""
         r, f = self.r, self.f
@@ -245,8 +270,12 @@ class Gen:
             if kind == "div":
                 n = r.randint(0, 2)
                 u.decl += [f"  reg [1:0] n{k};", f"  reg d{k};"]
-                u.body += [f"  always @(posedge {ck} or posedge rst)", f"    if (rst) begin n{k} <= 2'd0; d{k} <= 1'b0; end",
-                           f"    else if (n{k} == 2'd{n}) begin n{k} <= 2'd0; d{k} <= ~d{k}; end else n{k} <= n{k} + 2'd1;"]
+                if f["free"] and r.random() < 0.7:       # (its first edge can be that of the reset's release)
+                    u.body += [f"  always @({r.choice(('posedge', 'negedge', 'negedge'))} {ck})",
+                               f"    begin n{k} <= n{k} + 2'd1; if (n{k} == 2'd{r.choice((0, 1, 2, 3, 3))}) d{k} <= ~d{k}; end"]
+                else:
+                    u.body += [f"  always @(posedge {ck} or posedge rst)", f"    if (rst) begin n{k} <= 2'd0; d{k} <= 1'b0; end",
+                               f"    else if (n{k} == 2'd{n}) begin n{k} <= 2'd0; d{k} <= ~d{k}; end else n{k} <= n{k} + 2'd1;"]
                 o = f"d{k}"
                 if f["icg"] and r.random() < 0.5:        # a gate behind it
                     u.decl.append(f"  reg h{k};")
@@ -296,7 +325,7 @@ class Gen:
             self.resets.append("h0_x0")
         if f["ckd"]:
             late.append(Sig(r.choice(cks), 1))
-        pool = list(din)
+        pool = list(din) + [Sig("rst", 1)] * bool(f["srst"])
         for i, x in enumerate(names):
             u, out = self.unit(i, cks, pool, late)
             u.outs = [(p, want[s], e if w == want[s] else self.refit(e, w, want[s]), s) if s in want else (p, w, e, s) for p, w, e, s in u.outs]
@@ -310,9 +339,15 @@ class Gen:
                 us.append(t)
                 pool += [Sig(t.name + s.name[len(x):], s.w, i) for s in out]
                 self.signals.update({t.name + k[len(x):]: w for k, w in list(self.signals.items()) if k.startswith(x + ".")})
+        for i in range(r.randint(1, 3) if f["open"] else 0):
+            t, out = self.latches(i, cks, late + din)
+            us.append(t)
+            for o in out:                                # (they read registers and inputs only: no loop, whoever reads them)
+                for u in us:
+                    u.ins = [(p, w, o.name if u.name[0] == "u" and w == o.w and r.random() < 0.25 else s) for p, w, s in u.ins]
         while True:                                      # (Yosys drops an instance that nothing reads)
             read = {c for u in us for c in u.clocks + [u.reset] + [s for _, _, s in u.ins]}
-            keep = [u for u in us if u.name[0] == "u" or any(s in read for _, _, _, s in u.outs)]
+            keep = [u for u in us if u.name[0] in "ul" or any(s in read for _, _, _, s in u.outs)]
             if len(keep) == len(us):
                 break
             us = keep
@@ -329,7 +364,7 @@ class Gen:
             nets += [f"  wire {wid(w)}{s};" for _, w, _, s in u.outs]
             con = [f".ck{k}({c})" for k, c in enumerate(u.clocks)] + [f".rst({u.reset})"] + [f".{p}({s})" for p, _, s in u.ins] + [f".{p}({s})" for p, _, _, s in u.outs]
             tops.append(f"  {self.name}_{u.of} {u.name} ({', '.join(con)});")
-        sig = [u.name for u in us if u.name[0] == "u"]
+        sig = [u.name for u in us if u.name[0] in "ul"]
         ports = [f"  input  wire {c}" for c in self.pclk] + ["  input  wire rst"] + [f"  input  wire {wid(s.w)}{s.name}" for s in din] + [f"  output wire [31:0] y{k}" for k in range(len(sig))]
         head = [f"module {self.name} (", ",\n".join(ports), ");"] + nets + tops + [f"  assign y{k} = {u}_o;" for k, u in enumerate(sig)] + ["endmodule"]
         self.text = "\n".join([f"// made by tools/fuzz.py, seed {self.name[2:]}: {' '.join(k for k, v in f.items() if v)}"] + head + L) + "\n"
@@ -413,7 +448,8 @@ def again(d, modes, cycles):
         if not same and sp.laxreset:
             sys.exit("refused: resets in mid-run, without exact_resets")
         if not same or statecheck.compare(sp, cycles, 1, j["ratio"], 1) not in ([], ["(nothing compared)"]):
-            sys.exit(f"gate {m}: wrong")
+            # (what a latch holds that the reset closes at the very start: see Split._latch_inputs)
+            sys.exit("refused: the reset at time 0 closes a latch" if "the reset at time 0" in out.getvalue() else f"gate {m}: wrong")
     print("EQUAL", sp.k)
 
 
@@ -442,7 +478,7 @@ def one(seed, a):
     what = last if p and not p.returncode and last.startswith("EQUAL ") else last[:250] if last.startswith("refused: ") else ""
     if a.auto and p and not p.returncode and any("monolithic" in x and "MATCH" in x and "MISMATCH" not in x for x in lines) and any("all equal" in x for x in lines):
         what = "EQUAL " + (re.findall(r"unit-level split of (\d+) partitions", out) or ["?"])[-1]
-    elif a.auto and p and last.endswith("(inside one unit)"):
+    elif a.auto and p and (last.endswith("(inside one unit)") or "after the reset at time 0" in last):
         what = f"refused: {last}"[:250]
     if not what:
         why = [ln for ln in lines if re.search(r"mismatch|DIFFER|differ|publish|should be|rror|failed|waits|wrong|not match", ln)] or lines[-1:]

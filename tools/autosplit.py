@@ -658,7 +658,7 @@ class Graph:
         self.rdck = [[int((x, u) in ck) for u in us] for x, us in enumerate(self.readers)]
         self.order = sorted(range(len(self.nodes)), key=lambda i: (self.uph[i], i))
         # evals clocked by a boundary clock: per unit and phase, the clock ports and what the clocked logic samples
-        self.ck, self.levels, self.latch = [], {}, []
+        self.ck, self.levels, self.latch, self.latchpairs = [], {}, [], []
         self.vis, self.nofall = [], []
         for p in range(sp.k):
             sched = sp._schedule(p)
@@ -675,7 +675,8 @@ class Graph:
                                                       for pn in sp.chans[ci]["ports"]}),
                                 {self.ix[(sp.chans[ci]["src"], pn)] for ci in cks for pn in sp.chans[ci]["ports"]}))
             ckp = {(sp.chans[ci]["src"], pn) for ci in eck for pn in sp.chans[ci]["ports"]}
-            self.latch += sorted((self.ix[n], p) for n in sp.latchpin[p] if n not in ckp and self.mask[self.ix[n]])
+            self.latch += sorted((self.ix[n], p) for n in sp.latchpin[p] if n not in ckp and (p, n) not in sp.latchlate and self.mask[self.ix[n]])
+            self.latchpairs += sorted((p, self.ix[a], self.ix[b]) for a, b in sp.latchpairs[p] if b[0] != p)
             v = 0
             for r in sp.pin[p]:
                 if r[0] == "clock":
@@ -922,6 +923,9 @@ def write_engine(sp, A, path, corr=None, fix=None):
         wr([int(bool(sp.gate.get(sp.cls[p], {}).get("lazy"))) for p in range(sp.k)])
         wr(ckCO)
         wr(ckC)
+        pairs = getattr(G, "latchpairs", [])
+        for i in range(3):
+            wr([x[i] for x in pairs])
 
 
 # ------------------------------------------------------------------------------ replay, search
@@ -1117,7 +1121,8 @@ def exact(design, b, name, cycles, ratios):
             + (f"outputs differ within cycles {1000 * bad} to {1000 * (bad + 1)}" if bad is not None else
                f"{got[0]} cycles instead of {ref[0]}" if got != ref else "partition(s) "
                f"{', '.join(str(p) for p, (x, y) in enumerate(zip(s1, s2)) if x != y)} publish other values when the outputs are not recorded")
-            + (", after resets in mid-run (exact_resets, see tools/gsplit.py)" if late else "") + f" (outputs kept in {po})")
+            + (", after resets in mid-run (exact_resets, see tools/gsplit.py)" if late else "")
+            + (", after the reset at time 0 changed enables of latches in other partitions" if "the reset at time 0" in r.stderr else "") + f" (outputs kept in {po})")
     os.remove(po)
 
 
@@ -1236,6 +1241,13 @@ def cmd_units(a):
 def cmd_build(a):
     t0 = time.time()
     P = paths(a.design)
+    # Units that had to be merged stay so only for the version of gsplit.py that asked for it: a later one starts from the units
+    # that cmd_units had chosen (units0.json)
+    first, rules = os.path.join(P["dir"], "units0.json"), hashlib.sha1(open(gsplit.__file__, "rb").read()).hexdigest()[:12]
+    count = lambda x: len(set(x["units"].values()) | set(x.get("glue", {}).values()))  # noqa: E731
+    spec = json.load(open(P["units"]))
+    if spec.get("merged", rules) != rules and os.path.exists(first):
+        write_if_changed(P["units"], json.dumps(dict(json.load(open(first)), **{k: spec[k] for k in ("exact_resets",) if k in spec}), indent=1))
     while True:
         try:
             sp = analysed(a.design, P["units"], True)
@@ -1243,8 +1255,10 @@ def cmd_build(a):
         except Together as e:                    # units that cannot be simulated apart are one unit from here on
             why, groups = e, e.groups
         spec = json.load(open(P["units"]))
-        new, find = together(spec, groups)
-        n = [len(set(v["units"].values()) | set(v.get("glue", {}).values())) for v in (spec, new)]
+        if "merged" not in spec:
+            write_if_changed(first, json.dumps(spec, indent=1))
+        new, find = together(dict(spec, merged=rules), groups)
+        n = [count(v) for v in (spec, new)]
         if n[0] == n[1]:
             sys.exit(f"{a.design}: {why} (inside one unit)")
         of = collections.defaultdict(list)
@@ -1254,6 +1268,9 @@ def cmd_build(a):
         print(f"{a.design}: {n[0] - n[1]} unit(s) merged into others, {why}; now one: "
               + "; ".join(" + ".join(of[q][0] for q in sorted(of) if find(q) == r) for r in sorted(both))[:1000], flush=True)
         write_if_changed(P["units"], json.dumps(new, indent=1))
+    was = count(json.load(open(first))) if "merged" in json.load(open(P["units"])) else sp.k
+    if sp.k < min(was, 4 * a.parts):
+        print(f"{a.design}: only {sp.k} of {was} units are left to choose from, because the others cannot be simulated apart (see above). Good splits are unlikely")
     print(f"{a.design}: unit-level split of {sp.k} partitions ({sp.nclasses} distinct), {len(sp.chans)} channels, {time.time() - t0:.0f} s")
 
 

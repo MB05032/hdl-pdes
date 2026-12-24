@@ -98,8 +98,10 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
 # random designs (tools/fuzz.py). Most of these have found something: clocks without a level of their own (5, 11, 13, 36, 40), a unit that
 # clocks itself with its own divider (19, 34), statements lost in regrouping (20), a latch that opens at the edge that takes its value (31);
 # with a clock multiplexer in each: the reset at time 0 (43), a looped-back clock that closes a latch in the moment its data changes (48), outputs
-# that are constants (50, 58), falling edges skipped although a trigger expression follows them (53)
-RANDOM = ["5 11 13 19 20 31 34 36 40 41:51", "43 48 50 53 58 --with mux"]
+# that are constants (50, 58), falling edges skipped although a trigger expression follows them (53); with units of latches: data inputs that
+# change late already at the start (28), latches whose data arrives before the enable that closes them (37, 39); with dividers that no
+# reset stops: a reset that ends before the last clock edges of its moment (10, 21, 36)
+RANDOM = ["5 11 13 19 20 31 34 36 40 41:51", "43 48 50 53 58 --with mux", "28 37 39 --with open", "10 21 36 --with div,free"]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
     (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),

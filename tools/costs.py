@@ -23,6 +23,7 @@ import collections
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -75,7 +76,7 @@ def static_costs(tree):
 def vprof_costs(tree, cycles=200000):
     """Seconds per million cycles of each instance's own logic, from gprof."""
     design = tree.design
-    d = os.path.join(vr.BUILD, f"{design}_prof")
+    d = os.path.join(vr.BUILD, f"{design}_prof{vr.vtag()}")
     exe = os.path.join(d, f"V{design}")
     out = os.path.join(d, f"profcfunc_{cycles}.txt")
     srcs = vr.sources(design)
@@ -83,7 +84,7 @@ def vprof_costs(tree, cycles=200000):
         os.makedirs(d, exist_ok=True)
         tb = os.path.join(d, "tb.cpp")
         open(tb, "w").write(vr.testbench(design))
-        gsplit.sh(["verilator", "--cc", "--exe", "--build", "-j", "4", "-O3", "--x-assign", "fast",
+        gsplit.sh([vr.VERILATOR, "--cc", "--exe", "--build", "-j", "4", "-O3", "--x-assign", "fast",
                    "--x-initial", "fast", "--noassert", "-Wno-fatal", "-Wno-lint", "-Wno-style",
                    "--top-module", design, "--Mdir", d, "-CFLAGS", "-O2 -march=native -pg", "-LDFLAGS", "-pg",
                    "--prof-cfuncs"] + [f"+define+{x}" for x in vr.defines(design)] + srcs + [tb])
@@ -95,7 +96,8 @@ def vprof_costs(tree, cycles=200000):
         g = subprocess.run(["gprof", exe, gmon], capture_output=True, text=True, check=True).stdout
         gp = os.path.join(d, "gprof.txt")
         open(gp, "w").write(g)
-        r = subprocess.run(["verilator_profcfunc", gp], capture_output=True, text=True, check=True).stdout
+        prof = os.path.join(os.path.dirname(shutil.which(vr.VERILATOR) or ""), "verilator_profcfunc")
+        r = subprocess.run([prof, gp], capture_output=True, text=True, check=True).stdout
         open(out, "w").write(r)
     # source line -> module
     starts = {}

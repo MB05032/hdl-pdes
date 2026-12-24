@@ -222,7 +222,8 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
 - **Random designs** (`tools/fuzz.py`). Real designs use few of the things that can go wrong at a cut. The tool makes small
   designs with derived, gated and multiplexed clocks, latches, memories and resets, cuts them at random, invents change rates,
   and compares outputs, exchanged values and registers with monolithic Verilator in every mode of the gate, whose every eval is
-  checked as well (`HDLPDES_GATECHECK`).
+  checked as well (`HDLPDES_GATECHECK`). `--with open` adds units of latches that anything can open, `--with free` dividers that
+  no reset stops, `--with srst` registers with a synchronous reset. With `--auto`, `autosplit.py` makes the cut.
 
 ## Cross-partition messaging
 

@@ -2,7 +2,7 @@
 // the clock managers of many SoCs), and signals that change at several levels of a time step: a register on the switched
 // clock changes with the main clock's registers or, one level later, with those of the divided clock, and what follows
 // registers of several clocks changes with each of them. Logic on the divided clocks samples such signals in between: a test
-// for splits that cut them (early versions in tools/gsplit.py).
+// for splits that cut them (early versions in tools/gsplit.py), and for clock gates on such a clock.
 module clkmux_gen (
   input  wire clk,
   input  wire rst,
@@ -71,6 +71,24 @@ module clkmux_dom #(parameter integer ID = 0) (
     if (rst) s <= 32'd3 + ID; else s <= (s << 5) + s + (a ^ (b >> 3));
 endmodule
 
+// a clock gate on the switched clock. Its latch takes data from registers on this clock, in another module and here: whatever
+// level the clock's edge has, the latch has closed when they change, and it opens again if the clock is switched just then
+module clkmux_gated #(parameter integer ID = 0) (
+  input  wire        cclk,
+  input  wire        rst,
+  input  wire [31:0] a,
+  output reg  [31:0] p
+);
+  reg [31:0] r;
+  reg        en;
+  wire       gck = cclk & en;
+  always @* if (!cclk) en = a[5] ^ r[9 + ID];
+  always @(posedge cclk or posedge rst)
+    if (rst) r <= 32'd6 + ID; else r <= r * 32'd69069 + a;
+  always @(posedge gck or posedge rst)
+    if (rst) p <= 32'd1; else p <= {p[25:0], p[31:26]} ^ r;
+endmodule
+
 module clkmux (
   input  wire        clk,
   input  wire        rst,
@@ -80,7 +98,9 @@ module clkmux (
   output wire [31:0] s,
   output wire [31:0] w,
   output wire [31:0] th,
-  output wire [31:0] tq
+  output wire [31:0] tq,
+  output wire [31:0] ga,
+  output wire [31:0] gb
 );
   wire slow, cclk, hclk, qclk;
   wire [31:0] y, f, g, h, gh, gq;
@@ -92,4 +112,6 @@ module clkmux (
   clkmux_dom #(.ID(2)) quarter (.ck(qclk), .rst(rst), .a(g), .b(f), .s(w), .g(h));
   clkmux_dom #(.ID(3)) tailh   (.ck(hclk), .rst(rst), .a(h), .b(m), .s(th), .g(gh));
   clkmux_dom #(.ID(4)) tailq   (.ck(qclk), .rst(rst), .a(h), .b(gh), .s(tq), .g(gq));
+  clkmux_gated #(.ID(0)) gate0 (.cclk(cclk), .rst(rst), .a(q), .p(ga));
+  clkmux_gated #(.ID(1)) gate1 (.cclk(cclk), .rst(rst), .a(ga), .p(gb));
 endmodule

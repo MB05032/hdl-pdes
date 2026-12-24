@@ -59,6 +59,7 @@ struct Trace {
   vector<int> fix;                               // per unit: fixed partition or -1
   vector<int> rdC;                               // per (port, reader): the port clocks something there
   vector<int> lcP, lcU;                          // (port, reader unit) pairs where the port reaches a latch of the unit
+  vector<int> ltU, ltX, ltE;                     // latches: unit, data port (or enable), and an enable that changes at the same level
   vector<int> pi;                                // per primary input: 64-bit words
   vector<double> far;                            // [unit * nW + window]: per cycle, what its work takes longer with cold caches
 };
@@ -77,6 +78,7 @@ static bool load(const char* path, Trace& T) {
   for (auto* v : {&T.rO, &T.rP, &T.rD, &T.step, &T.ev, &T.win, &T.wcyc, &T.fix, &T.lcP, &T.lcU, &T.rdC}) ok = ok && rdv(f, *v);
   ok = ok && rdv(f, T.pi) && rdv(f, T.lazy);
   if (!rdv(f, T.ckCO) || !rdv(f, T.ckC)) { T.ckCO.assign(T.ckU.size() + 1, 0); T.ckC.clear(); }     // (a file of an older version)
+  if (!rdv(f, T.ltU) || !rdv(f, T.ltX) || !rdv(f, T.ltE)) T.ltU.clear();
   fclose(f);
   T.nU = T.nofall.size(); T.nP = T.src.size(); T.nR = T.rU.size(); T.S = (int)T.step.size() - 1; T.nW = (int)T.win.size() - 1; T.nCk = T.ckU.size();
   T.far.assign((size_t)T.nU * T.nW, 0.0);
@@ -176,6 +178,9 @@ struct Engine {
       act[P][k] |= T.mask[x]; roots[P][k].push_back(x); }
     vector<int> stk, early;
     clash = 0;
+    // a latch's data and its enable change in the same moment, one in the partition and one elsewhere (Split._latch_inputs in tools/gsplit.py)
+    for (size_t i = 0; i < T.ltU.size(); i++) { const int P = part[T.ltU[i]], lv = ph[T.ltE[i]] >> 6;
+      if (part[T.src[T.ltX[i]]] == P && follows(part, P, T.ltE[i], lv, false) && follows(part, P, T.ltX[i], lv, true)) clash++; }
     for (int P = 0; P < K; P++) {
       // what the clocks from other partitions clock here, also through gates of this partition, and at which phase
       estamp++;
@@ -237,6 +242,20 @@ struct Engine {
     evs.clear();
     for (int P = 0; P < K; P++) for (size_t k = 0; k < phases[P].size(); k++) evs.push_back({phases[P][k], P, (int)k + 1, act[P][k + 1]});
     std::sort(evs.begin(), evs.end(), [](const Ev& a, const Ev& b) { return a.ph != b.ph ? a.ph < b.ph : a.P < b.P; });
+  }
+
+  // Does port x follow registers of partition P that change at this level (in: false: a value from another partition that does)?
+  bool follows(const vector<int>& part, int P, int x, int level, bool in) {
+    vector<int> stk{x};
+    for (stamp++; !stk.empty();) {
+      const int y = stk.back(); stk.pop_back();
+      if (seen[y] == stamp) continue;
+      seen[y] = stamp;
+      if (part[T.src[y]] != P) { if (!in && ph[y] >> 6 == level) return true; continue; }
+      if (in && T.base[y] >= 0 && T.base[y] >> 6 == level) return true;
+      stk.insert(stk.end(), T.dep.begin() + T.depO[y], T.dep.begin() + T.depO[y + 1]);
+    }
+    return false;
   }
 
   // An output at phase `at` of partition P follows a clock from another partition whose flops here run later in the step. To
