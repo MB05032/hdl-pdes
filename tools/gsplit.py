@@ -1171,20 +1171,41 @@ class Split:
         unit_types = {t for t, _ in units.values()}
         fj = os.path.join(self.dir, "flat.json")
         ys = os.path.join(self.dir, "flat.ys")
-        key = (hj, os.path.getmtime(hj), frozenset(unit_types))
-        if getattr(self, "flatkey", None) != key:    # (a later round often flattens the same instances)
-            HJ = rtlil.load(hj)
-            for t in unit_types:
-                HJ["modules"][t].setdefault("attributes", {})["keep_hierarchy"] = "1"
-            self.loose = loose_outputs(HJ["modules"])
-            kj = os.path.join(self.dir, "keep.il")
-            rtlil.dump(HJ, kj)
-            del HJ
-            open(ys, "w").write(f"read_rtlil {kj}\nhierarchy -top {design}\nflatten\nopt_clean\nwrite_json {fj}\n")
-            sh(["yosys", "-q", "-s", ys])
-            self.flatkey = key
-        F = rtlil.load(fj)
-        top = F["modules"][design]
+
+        def instance(M, m, P):
+            for cn, c in M[m]["cells"].items():
+                if cn == P:
+                    return c
+                c = instance(M, c["type"], P[len(cn) + 1:]) if P.startswith(cn + ".") and c["type"] in M else None
+                if c:
+                    return c
+            return None
+        unread = getattr(self, "unread", set()) & set(units)
+        while True:
+            F = top = None
+            key = (hj, os.path.getmtime(hj), frozenset(unit_types), frozenset(unread))
+            if getattr(self, "flatkey", None) != key:    # (a later round often flattens the same instances)
+                HJ = rtlil.load(hj)
+                for t in unit_types:
+                    HJ["modules"][t].setdefault("attributes", {})["keep_hierarchy"] = "1"
+                for P in unread:
+                    instance(HJ["modules"], design, P).setdefault("attributes", {})["keep"] = "1"
+                self.loose = loose_outputs(HJ["modules"])
+                kj = os.path.join(self.dir, "keep.il")
+                rtlil.dump(HJ, kj)
+                del HJ
+                open(ys, "w").write(f"read_rtlil {kj}\nhierarchy -top {design}\nflatten\nopt_clean\nwrite_json {fj}\n")
+                sh(["yosys", "-q", "-s", ys])
+                self.flatkey = key
+            F = rtlil.load(fj)
+            top = F["modules"][design]
+            missing = {P for P in units if P not in top["cells"]}
+            if missing <= unread:
+                break
+            unread |= missing      # (a wrapper that ignores an input: Yosys drops the units that only it was connected to)
+        if missing:
+            sys.exit(f"internal error: unit instance(s) lost in flattening: {', '.join(sorted(missing)[:3])}")
+        self.unread = unread
         start_values(top)
         direct_outputs(top)
         n = self.loose + loose_outputs(F["modules"])
@@ -1241,9 +1262,6 @@ class Split:
                     q = q.rpartition(".")[0]
                 if q in glue_hint and len(home.get(q, ())) < 2:
                     assign[cn] = glue_hint[q]
-        missing = [P for P in units if P not in top["cells"]]
-        if missing:
-            sys.exit(f"internal error: unit instance(s) lost in flattening: {', '.join(missing[:3])}")
         if glue_part is None:
             # instance flow: every unplaced cell joins its nearest placed neighbour
             # (breadth first from the named units, through glue and unnamed units)
@@ -4561,6 +4579,16 @@ class Split:
                                             f"p{', p'.join(map(str, src))} that also clock logic here one level later; not "
                                             "supported", [p] + src)
             out.append((P, "ck" if x["ck"] else "comb", need))
+        # A value and its earlier versions (_early_versions) are one input. A message says so if its value is the one that
+        # an earlier version of the same moment has brought: whoever waits for the later one needs that one too.
+        vers, older = collections.defaultdict(list), collections.defaultdict(set)
+        for i, (_, ch) in enumerate(ins):
+            for pn in ch["ports"]:
+                vers[(ch["src"], self.early.get((ch["src"], pn), pn))].append(i)
+        for xs in vers.values():
+            for i in xs if len(xs) > 1 else ():
+                older[i] |= {j for j in xs if ins[j][1]["phase"] < ins[i][1]["phase"]}
+        out = [(P, kind, sorted(set(need).union(*(older[i] for i in need)))) for P, kind, need in out]
         # the data of a latch not before its enable (see _latch_inputs)
         at = {ins[i][0]: n for n in range(len(out) - 1, -1, -1) for i in out[n][2]}
         bad = {self.chans[e]["src"] for d, e in self.latchorder[p] if at.get(d, len(out)) < at.get(e, len(out))}

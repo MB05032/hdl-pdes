@@ -100,8 +100,10 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
 # with a clock multiplexer in each: the reset at time 0 (43), a looped-back clock that closes a latch in the moment its data changes (48), outputs
 # that are constants (50, 58), falling edges skipped although a trigger expression follows them (53); with units of latches: data inputs that
 # change late already at the start (28), latches whose data arrives before the enable that closes them (37, 39); with dividers that no
-# reset stops: a reset that ends before the last clock edges of its moment (10, 21, 36)
-RANDOM = ["5 11 13 19 20 31 34 36 40 41:51", "43 48 50 53 58 --with mux", "28 37 39 --with open", "10 21 36 --with div,free"]
+# reset stops: a reset that ends before the last clock edges of its moment (10, 21, 36); with dividers and latches: logic that waits for a
+# value but not for the earlier version of it that brought the change (350), a unit that nothing reads (329)
+RANDOM = ["5 11 13 19 20 31 34 36 40 41:51", "43 48 50 53 58 --with mux", "28 37 39 --with open", "10 21 36 --with div,free",
+          "329 350 --with div,free,open"]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
     (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),

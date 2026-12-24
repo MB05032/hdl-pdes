@@ -22,25 +22,31 @@ module clkmux_gen (
   assign qclk = d4;
 endmodule
 
-// on the main clock: when to switch, and a register that follows the switched domain
+// on the main clock: when to switch, and a register that follows the switched domain. y also follows a register on the clock's
+// falling edge, and comes back through another module (z) before the clock rises again: whoever passes it on must have it by
+// then, although its registers do not need it until later
 module clkmux_main (
   input  wire        clk,
   input  wire        rst,
   input  wire [7:0]  seed,
   input  wire [31:0] x,
+  input  wire [31:0] z,
   output reg         slow,
   output reg  [31:0] m,
   output wire [31:0] y
 );
   reg [15:0] lfsr;
+  reg [7:0]  fall;
+  always @(negedge clk)
+    if (rst) fall <= 8'd0; else fall <= m[15:8] ^ seed;
   always @(posedge clk)
     if (rst) begin lfsr <= 16'hACE1; slow <= 1'b0; m <= 32'd5; end
     else begin
       lfsr <= {lfsr[14:0], lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10]};
       if (lfsr[3:0] == 4'd0) slow <= lfsr[9] | (seed == 8'd7);
-      m <= {m[30:0], m[31] ^ m[21]} + x;
+      m <= {m[30:0], m[31] ^ m[21]} + (x ^ z);
     end
-  assign y = m ^ {x[15:0], x[31:16]};
+  assign y = m ^ {x[15:0], x[31:16]} ^ {4{fall}};
 endmodule
 
 // on the switched clock
@@ -99,19 +105,21 @@ module clkmux (
   output wire [31:0] w,
   output wire [31:0] th,
   output wire [31:0] tq,
+  output wire [31:0] tb,
   output wire [31:0] ga,
   output wire [31:0] gb
 );
   wire slow, cclk, hclk, qclk;
-  wire [31:0] y, f, g, h, gh, gq;
+  wire [31:0] y, z, f, g, h, gh, gq;
   clkmux_gen  gen  (.clk(clk), .rst(rst), .slow(slow), .cclk(cclk), .hclk(hclk), .qclk(qclk));
-  clkmux_main main (.clk(clk), .rst(rst), .seed(seed), .x(q), .slow(slow), .m(m), .y(y));
+  clkmux_main main (.clk(clk), .rst(rst), .seed(seed), .x(q), .z(z), .slow(slow), .m(m), .y(y));
   clkmux_core core (.cclk(cclk), .rst(rst), .a(m), .b(s), .q(q), .f(f));
   // f changes at levels 0 and 1, g too, h at levels 0, 1 and 2
   clkmux_dom #(.ID(1)) half    (.ck(hclk), .rst(rst), .a(f), .b(y), .s(s), .g(g));
   clkmux_dom #(.ID(2)) quarter (.ck(qclk), .rst(rst), .a(g), .b(f), .s(w), .g(h));
   clkmux_dom #(.ID(3)) tailh   (.ck(hclk), .rst(rst), .a(h), .b(m), .s(th), .g(gh));
   clkmux_dom #(.ID(4)) tailq   (.ck(qclk), .rst(rst), .a(h), .b(gh), .s(tq), .g(gq));
+  clkmux_dom #(.ID(5)) back    (.ck(hclk), .rst(rst), .a(y), .b(q), .s(tb), .g(z));
   clkmux_gated #(.ID(0)) gate0 (.cclk(cclk), .rst(rst), .a(q), .p(ga));
   clkmux_gated #(.ID(1)) gate1 (.cclk(cclk), .rst(rst), .a(ga), .p(gb));
 endmodule
