@@ -1389,8 +1389,13 @@ def cmd_measure(a):
             for b in todo[i % len(todo):] + todo[:i % len(todo)]:
                 walls[b["spec"]].append(run_split(a.design, b["exe"], b["k"], (lo, hi), a.clock_ratio)["wall"])
         for b in todo:
-            wall, rs = statistics.median(walls[b["spec"]]), []
-            while len(rs) < 2 or len(rs) < 5 and rs[1]["wall"] > 1.03 * rs[0]["wall"]:     # (a disturbed run is of no use here)
+            # partitions wait for each other, so whatever else runs on one of the cores slows all of them down, up to 30% in a
+            # run of a second. Again until the two fastest runs agree; the second one counts
+            v, rs = walls[b["spec"]], []
+            while len(v) < 2 or len(v) < 3 * a.reps and sorted(v)[1] > 1.03 * min(v):
+                v.append(run_split(a.design, b["exe"], b["k"], (lo, hi), a.clock_ratio)["wall"])
+            wall = sorted(v)[1]
+            while len(rs) < 2 or len(rs) < 5 and rs[1]["wall"] > 1.03 * rs[0]["wall"]:
                 rs.append(run_split(a.design, b["exe"], b["k"], (lo, hi), a.clock_ratio, prof=True))
                 rs.sort(key=lambda r: r["wall"])
             r = rs[0]
