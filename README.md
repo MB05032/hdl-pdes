@@ -531,7 +531,7 @@ test bench) and a file `designs/defs/TOP.json`, named after that module:
 The first source holds the top module; `reset` names the reset input and its active value. All other inputs
 get random values every cycle, and the outputs are what the exactness check compares, so give the top module
 outputs that show whether it works (a signature of the retired instructions, the console).
-`tools/gen_rtlmeter.py` makes such top modules for three published designs. Then:
+`tools/gen_rtlmeter.py` makes such top modules for five published designs. Then:
 `python3 tools/autosplit.py run mychip --window A:B`.
 
 **Rocket Chip:**
@@ -655,12 +655,13 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL simulati
 | `c906` | XuanTie C906, likewise | one in-order RV64GCV core with caches, PLIC, AXI, memory, running CoreMark. Held out as well |
 | `piton4` | OpenPiton with Ariane (CVA6) cores, likewise | mesh of 2×2 tiles: an RV64GC core, private caches, a slice of the shared L2 and three routers in each; memory and I/O in a second clock domain behind asynchronous FIFOs; all four cores run Dhrystone. Held out as well |
 | `eh1`, `eh1_asic` | VeeR EH1, likewise | dual-issue in-order RV32IMC core with instruction cache, closely coupled memories, interrupt controller and AXI ports, running CoreMark; registers with enables, or with a clock gate per register group. First run after the partitioner was finished |
+| `vortex1`, `vortex4` | Vortex, likewise | GPU for RISC-V programs: one or four cores with 4 warps of 4 threads, floating-point lanes, local memory and caches, multiplying two matrices. First run after the partitioner was finished |
 | `mac4`, `fir16`, `crc_bank` | `designs/rtl` | arithmetic lanes, FIR tap chain, 32 independent CRC engines |
 | `s9234` … `s38584` | ISCAS'89 | classic parallel logic-simulation benchmarks (interpreted kernels only) |
 
 Third-party sources and licenses are listed in
 [designs/third_party/README.md](designs/third_party/README.md). OpenTitan, Rocket, the C910, the
-C906, OpenPiton and VeeR EH1 are fetched by script and are not stored in this repository.
+C906, OpenPiton, VeeR EH1 and Vortex are fetched by script and are not stored in this repository.
 
 ## Repository layout
 
