@@ -675,6 +675,8 @@ class Split:
         self.exact_resets = EXACT_RESETS
         self.dup_max = dup_max
         self.notes = []
+        if spec.endswith(".json") and ":" not in spec:
+            spec = "inst:" + spec                # (partitions of flat netlists are .part files)
         if spec.startswith(("inst:", "ipart:")):
             self._init_inst(design, spec, tag)
             self._check_mixed()
@@ -4487,7 +4489,14 @@ class Split:
                 log(f"{mn}: Verilator internal error, retrying with -fno-gate")
                 shutil.rmtree(md, ignore_errors=True)
                 i = cmd.index("-O3") + 1                  # (after -O3, which enables it)
-                r = subprocess.run(cmd[:i] + ["-fno-gate"] + cmd[i:], capture_output=True, text=True)
+                cmd.insert(i, "-fno-gate")
+                r = subprocess.run(cmd, capture_output=True, text=True)
+            if ng and not r.returncode and re.search(r"\bVl(NbaGeneric|NBACommit)Queue\b", open(os.path.join(md, f"V{mn}___024root.h")).read()):
+                # A loop of more than 64 rounds assigns a memory. Verilator does not unroll it and queues the assignments, which
+                # is slower and keeps the gate out. Unrolled, they mostly become a plain loop again
+                shutil.rmtree(md, ignore_errors=True)
+                cmd[1:1] = ["--unroll-count", "1024"]
+                r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode:
                 sys.exit(f"command failed: {' '.join(cmd)[:300]}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
             if icog:                             # change-gated ico region (tools/icogate.py)

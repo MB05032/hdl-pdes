@@ -185,8 +185,10 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
     Values are laid out by the set of functions that write them, so a function's outputs are a few
     runs of 32-byte blocks. Writes to memories over 2 KB set a flag instead. The tables of one-hot
     decoders, which Verilator 5.050 and later clear and set entry by entry, count as changed when their
-    index does. A partition with a memory that is assigned in a long loop (a reset of more than 64 entries)
-    is not gated with these versions: they queue such assignments, which the pass does not follow.
+    index does.
+  - Where a loop of more than 64 rounds assigns a memory (mostly a reset), Verilator does not unroll it and queues
+    the assignments, which the pass does not follow. Such a model is made again with loops of up to 1,024 rounds
+    unrolled. Beyond that the partition stays ungated.
   - The model measures itself, a few evals out of thousands. What only functions that run in nearly
     every eval read is not compared, they simply run again. If Verilator's own code is faster than
     all that, the model goes back to it until the next look. So one setting serves busy and sleeping

@@ -303,9 +303,13 @@ def build(design, threads, noinline=False):
     if noinline:
         cmd += ["--inline-mult", "1"]
     cmd += [f"+define+{x}" for x in defines(design)]
-    r = subprocess.run(cmd + srcs + [tb], capture_output=True, text=True)
-    if r.returncode:
-        sys.exit(f"verilator build of {design} failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
+    for more in ([], ["--unroll-count", "1024"]):
+        r = subprocess.run(cmd + more + srcs + [tb], capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f"verilator build of {design} failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
+        # (again if a loop of more than 64 rounds assigns a memory: as for the partitions, see Split.build in gsplit.py)
+        if not re.search(r"\bVl(NbaGeneric|NBACommit)Queue\b", open(os.path.join(d, f"V{design}___024root.h")).read()):
+            break
     open(tb, "w").write(testbench(design, evals(design, d)))
     r = subprocess.run(["make", "-s", "-C", d, "-f", f"V{design}.mk", "-j", "4", "OPT_FAST=-O2", f"V{design}"],   # (or -Os, for tb.cpp)
                        capture_output=True, text=True)
