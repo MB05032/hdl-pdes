@@ -145,12 +145,18 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
 - **Cut** (`tools/cut.py`). The flat netlist falls apart into one module per partition. A boundary port has the bits
   that another partition reads and nothing else: eight cores that each drive a slice of one bus do not wait for each other.
 - **Derived clocks** (dividers, latch-based gates, run-time DFS dividers, clock muxes) may cross
-  partitions. Three transformations keep each Verilator model from mixing levels in one `eval()`:
+  partitions. These transformations keep each Verilator model from mixing levels in one `eval()`:
   - *Loopback:* a clock a partition derives for its own logic is cut and fed back through a channel
     to that same partition.
-  - *Expansion:* a clock manager that clocks its own registers with its divided clocks is expanded.
+  - *Expansion:* a module that clocks registers of its own with a clock it derives is expanded.
   - *Duplication:* a flop-free clock mux, or the latch and the AND gate of a clock gate that is flattened,
     is copied into the partitions that use it.
+  - Some clocks have no level of their own, such as that of a divider behind a clock mux whose select changes with the
+    clock. What they clock is left to Verilator's own loop in one `eval()`. That is exact as long as it needs nothing that
+    another partition changes in the same time step.
+- **What cannot be apart.** The build refuses a cut in which a clock edge would need a value of the same moment from another
+  partition too late: a combinational loop through partitions, or a latch in one of them that opens or closes at the same edge
+  at which a register in another one takes or changes its data. It names the partitions, and `autosplit.py` merges them.
 - **Order within a time step.** A value that mixes registers of two clock levels changes twice in one step.
   Where a flop samples it in between, the sender also publishes it after the lower level, on a channel of
   its own. Data inputs change right after a clock has fallen; where something can still sample their old
@@ -213,6 +219,10 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   `xcheck --state` (`tools/statecheck.py`) also compares the registers and memories at the end of the run, bit by
   bit, and says how much of the design's state that covers. `autosplit.py` does that for the split it returns. A split whose boundary
   signals form a combinational loop within one phase cannot run conservatively, and the build refuses it.
+- **Random designs** (`tools/fuzz.py`). Real designs use few of the things that can go wrong at a cut. The tool makes small
+  designs with derived, gated and multiplexed clocks, latches, memories and resets, cuts them at random, invents change rates,
+  and compares outputs, exchanged values and registers with monolithic Verilator in every mode of the gate, whose every eval is
+  checked as well (`HDLPDES_GATECHECK`).
 
 ## Cross-partition messaging
 
@@ -504,7 +514,8 @@ make && make designs && make test       # interpreted kernels and their correctn
 python3 tools/gsplit.py info   mdsoc_2x2 partan:hier:4          # partitions, channels, phases
 python3 tools/gsplit.py xcheck mdsoc_2x2 partan:hier:4 2000 --threads 1,4
 python3 tools/gsplit.py bench  systolic16 'partan:band:row\[(\d+)\]:4' --threads 1,2,4
-python3 tools/test.py --split                                   # regression list
+python3 tools/test.py --split                                   # regression list (--gated, --auto, --random: see there)
+python3 tools/fuzz.py 1:20                                      # random designs, cut at random
 ```
 
 **Partition a design automatically** (all of it: units, trace, search, build, check, measurements; the
@@ -590,6 +601,8 @@ Most options are environment variables, read when the split is generated or when
 | `HDLPDES_PRUNE_LOOPBACKS=1` | drop loopbacks that no same-step sampler needs (kept by default) |
 | `HDLPDES_FULL_NEED=1` | wait for every lower phase instead of need sets |
 | `HDLPDES_CKPT_TEST=N` | save, run ahead and restore every N cycles (rollback test) |
+| `HDLPDES_GATECHECK=1` | build time, with `HDLPDES_NBAGATE`: after every gated eval, compare all variables of the design with what Verilator's own code makes of the same moment, and stop at the first difference (very slow; directories of their own, suffix `_check`) |
+| `HDLPDES_DEFS=dir`, `HDLPDES_CFLAGS=flags` | another directory with `TOP.json` files of designs; other flags than `-O2 -march=native` for every compiled model, for tests on small designs |
 | `HDLPDES_SEED_FROM=dir`, `HDLPDES_NO_SEED=1` | a build starts from what the analysis of a related split of the same design has found (port splits, expansions), which it looks for itself; name another build, or switch that off |
 
 ## The interpreted Time Warp prototype
@@ -676,6 +689,7 @@ tools/regroup.py  cuts Verilator's functions by activity and instance, for nbaga
 tools/rtlil.py    writes netlists in Yosys' text format, which takes Yosys a fraction of the memory that JSON does
 tools/cut.py      cuts a flat netlist into one module per partition, with ports for the bits that others read
 tools/statecheck.py   compares the registers and memories of a split with those of monolithic Verilator (xcheck --state)
+tools/fuzz.py     random designs, cut at random or by autosplit.py, against monolithic Verilator
 tools/            ipart.py, autopart.py, cdcmap.py, activity.py, costs.py, costmodel.py, costdata.py,
                   search.py, procmap.py (partitioning and cost models); gen_ot.py, ot_workload.py,
                   gen_rocket.py, gen_rtlmeter.py, gen_mdsoc.py, gen_clksoc.py (designs); verilator_ref.py (monolithic

@@ -76,15 +76,16 @@ META["ot_eg"] = {"clocks": ["clk_i"], "reset": ("rst_ni", 0)}
 #   {"sources": [files, relative to the repository; the first one holds the top module],
 #    "clocks": [clock inputs], "reset": [reset input, active value], "defines": [...]}
 # The other inputs of the top module get the benchmark's random stimulus.
-DEFS = os.path.join(ROOT, "designs", "defs")
+DEFS = os.path.join(ROOT, "designs", "defs")               # (and $HDLPDES_DEFS)
+CFLAGS = os.environ.get("HDLPDES_CFLAGS", "-O2 -march=native")
 _DEF = {}
 
 
 def definition(design):
     """The design's description file, or None."""
     if design not in _DEF:
-        f = os.path.join(DEFS, design + ".json")
-        _DEF[design] = d = json.load(open(f)) if os.path.exists(f) else None
+        f = next((f for f in (os.path.join(x, design + ".json") for x in (os.environ.get("HDLPDES_DEFS"), DEFS) if x) if os.path.exists(f)), "")
+        _DEF[design] = d = json.load(open(f)) if f else None
         if d:
             META[design] = {"clocks": d["clocks"], "reset": tuple(d["reset"]) if d.get("reset") else None}
     return _DEF[design]
@@ -297,7 +298,7 @@ def build(design, threads, noinline=False):
     open(tb, "w").write(testbench(design))
     cmd = [VERILATOR, "--cc", "--exe", "-j", "4", "-O3", "--x-assign", "fast",
            "--x-initial", "fast", "--noassert", "-Wno-fatal", "-Wno-lint", "-Wno-style",
-           "--top-module", design, "--Mdir", d, "-CFLAGS", "-O2 -march=native"]
+           "--top-module", design, "--Mdir", d, "-CFLAGS", CFLAGS]
     if threads > 1:
         cmd += ["--threads", str(threads)]
     if noinline:

@@ -163,7 +163,7 @@ def link(out, main, tables, dirs, libs):
     for f in tables:
         objs.append(f[:-4] + ".o")
         gsplit.sh(["g++", "-std=c++20", "-O0", "-w", "-I", os.path.dirname(f), "-c", f, "-o", objs[-1]] + inc)
-    gsplit.sh(["g++", "-std=c++20", "-O2", "-w", "-march=native", "-pthread", "-DHDLPDES_STATE", main, "-o", out] + inc + objs + libs + ["-latomic"])
+    gsplit.sh(["g++", "-std=c++20", "-w", *vr.CFLAGS.split(), "-pthread", "-DHDLPDES_STATE", main, "-o", out] + inc + objs + libs + ["-latomic"])
 
 
 def dump(cmd, path):

@@ -28,25 +28,35 @@ Flow (roadmap phases 2-3):
     and a partition runs a step's phases in order, applying at each the step's messages
     of lower phases (see Split._channels). A clock a partition makes for its own logic
     is looped back through a channel to itself (Split._loopback), a clock mux whose
-    output changes at several levels is duplicated into its users' partitions, and a
-    clock manager that clocks its own registers with its divided clocks is expanded.
-    A value that follows clocks of several levels changes several times in a step; it is
+    output changes at several levels is duplicated into its users' partitions, and any
+    unit that clocks its own registers with a clock it derives is expanded. A clock without
+    a level of its own (a divider behind a clock mux whose select changes with the clock, a gate
+    that depends on what it clocks) is left to Verilator's loop inside one eval
+    (Split._free_loops). A value that follows clocks of several levels changes several times in a step; it is
     published after a lower level too if another partition samples it in between
     (Split._early_versions). Data inputs change after all clock events of a step; where
     that matters they have a level of their own (Split._late_inputs).
  6. An asynchronous reset from another partition sets no phase: it is taken to change only
     while the design starts, when what follows it is in reset anyway. If one is asserted
     later, the run says so (what follows it reached other partitions one clock edge late);
-    with "exact_resets": true in the spec, or HDLPDES_EXACT_RESETS=1, a split follows resets
-    like any other signal.
+    outputs can also differ in the very first cycles, while the design is in reset. With
+    "exact_resets": true in the spec, or HDLPDES_EXACT_RESETS=1, a split follows resets
+    like any other signal (tools/autosplit.py does so if the split is not exact without).
  7. Before the first clock edge every register has its start value (from its declaration or an
     initial block) and all logic has settled, also logic that follows a register of another
     partition: the runtime builds the partitions again until the values they send at the start
     do not change any more (startValues in the generated code).
  8. An eval settles changed inputs together with the new levels of the clocks, so a latch
     must have seen its data before the edge that closes it. The latch of a clock gate is
-    closed when its data changes, and needs nothing; a partition with others settles all of
-    its logic before every clock edge (Split._latch_inputs).
+    closed when its data changes, and needs nothing; a latch that registers close (behind a
+    divider) takes its data when these registers take theirs; a partition with others settles
+    all of its logic before every clock edge (Split._latch_inputs).
+ 9. What cannot be simulated apart is refused, with the partitions that have to be one
+    (Unsupported; tools/autosplit.py merges them): a combinational cycle through partitions, a
+    latch that another partition closes in the moment its data changes, flip-flops that take a value from another
+    partition at the clock edge that lets it through (from a latch that this edge opens, or a
+    clock read as data, Split._level_ties), and clocks without a level of their own whose logic needs values
+    of the same time step from another partition.
 
 Stimulus, clock phases and reset are identical to tools/verilator_ref.py, so primary
 outputs are compared cycle by cycle against monolithic Verilator.
@@ -71,6 +81,7 @@ import concurrent.futures
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -89,7 +100,7 @@ import rtlil  # noqa: E402
 ROOT = vr.ROOT
 BUILD = os.path.join(ROOT, "build", "gsplit")
 VINC = vr.vinfo()[1]
-CFLAGS = "-O2 -march=native"
+CFLAGS = vr.CFLAGS
 SEQ = {"$dff": ("Q", "CLK", "CLK_POLARITY")}
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -153,6 +164,7 @@ def vthreads(p):
 # when the built binary runs without the variable
 NBAGATE = os.environ.get("HDLPDES_NBAGATE", "0") not in ("", "0")
 EXACT_RESETS = os.environ.get("HDLPDES_EXACT_RESETS") == "1"      # see Split._trace
+CHECK = "_check" if NBAGATE and nbagate.CHECK else ""      # models that check their gate after every eval (see nbagate.py)
 GATESRC = [os.path.join(os.path.dirname(os.path.abspath(nbagate.__file__)), x) for x in ("nbagate.py", "regroup.py")] if NBAGATE else []
 _T0 = __import__("time").time()
 
@@ -698,6 +710,15 @@ class Unsupported(SystemExit):
         self.groups = groups
 
 
+class Loop:
+    """A looped-back clock of a partition (see Split._loops): its level, the cells and units that it clocks, its input port, the
+    input ports they take values from, and the clock ports of the registers that give latches their data which its registers close."""
+
+    def __init__(self, level, cells, port, reads, shut):
+        self.level, self.cells, self.port, self.reads, self.shut = level, cells, port, reads, shut
+        self.src, self.loops = set(), set()              # sequential cells and units, and looped-back clocks, whose values they take
+
+
 class Split:
     """Partitioned design: modules, ports, channels, stimulus and output maps."""
 
@@ -724,7 +745,7 @@ class Split:
         part = load_partition(design, spec, ncells)
         tag = tag or re.sub(r"[^A-Za-z0-9_]+", "_", spec if ":" in spec else
                             os.path.basename(spec).replace(".part", ""))
-        self.dir = os.path.join(d, f"{tag}_{mode}" + vr.vtag() + ("_gated" if NBAGATE else "") + ("_xrst" if EXACT_RESETS else ""))
+        self.dir = os.path.join(d, f"{tag}_{mode}" + vr.vtag() + ("_gated" if NBAGATE else "") + ("_xrst" if EXACT_RESETS else "")) + CHECK
         os.makedirs(self.dir, exist_ok=True)
         tj = self._tag_rtl(part) if mode in ("rtl", "auto") else None
         if tj is None:
@@ -757,7 +778,7 @@ class Split:
                                                                 if self.expand_comb else ""))
         ungated = self.dir
         # a gated build, and a build with another Verilator, have directories of their own
-        self.dir += vr.vtag() + ("_gated" if NBAGATE else "") + ("_xrst" if EXACT_RESETS else "") + ("_trace" if self.trace else "")
+        self.dir += vr.vtag() + ("_gated" if NBAGATE else "") + ("_xrst" if EXACT_RESETS else "") + ("_trace" if self.trace else "") + CHECK
         os.makedirs(self.dir, exist_ok=True)
         self.mode = "rtl"
         # combinational logic duplication: a unit instance that carries a combinational
@@ -899,8 +920,14 @@ class Split:
         # depends on what the others clock). Opt-in (HDLPDES_PRUNE_LOOPBACKS=1): dropping
         # moves the derived-clock work into the edge eval, which other partitions' evals
         # wait for; on Earl Grey every split ran faster with the loopbacks kept
-        self.noloop = set()
-        if os.environ.get("HDLPDES_PRUNE_LOOPBACKS") and not os.environ.get("HDLPDES_ALL_LOOPBACKS") \
+        self.noloop, self.cyclic = set(), set()
+        while self._free_loops():
+            self.notes = []
+            self._finish(*self._tag_inst(units, expand, dup))
+        if self.noloop:
+            self.notes.append(f"{len(self.noloop)} derived clock(s) not looped back: some have no level of their own (a clock multiplexer or "
+                              "gate whose control changes with the clock), or close a latch in the moment in which its data changes")
+        elif os.environ.get("HDLPDES_PRUNE_LOOPBACKS") and not os.environ.get("HDLPDES_ALL_LOOPBACKS") \
                 and not os.environ.get("HDLPDES_NO_LOOPBACK"):
             nl = self._loops_unneeded()
             if nl:
@@ -908,9 +935,8 @@ class Split:
                 log(f"loopbacks not needed: {len(nl)}")
                 self.notes = []
                 self._finish(*self._tag_inst(units, expand, dup))
-        if self.noloop:
-            self.notes.append(f"{len(self.noloop)} derived clock(s) not looped back (nothing they clock "
-                              "samples a value that changes earlier in the time step)")
+                self.notes.append(f"{len(self.noloop)} derived clock(s) not looped back (nothing they clock "
+                                  "samples a value that changes earlier in the time step)")
         if self.bitsplit:
             self.notes.append(f"split {len(self.bitsplit)} boundary driver port(s) by per-bit support")
         cd = getattr(self, "clock_dup", set())
@@ -951,6 +977,8 @@ class Split:
         if os.environ.get("HDLPDES_NO_LOOPBACK") is None:
             self._loopback()
         self._analyse()
+        # whether there are resets from other partitions that are not followed (see 6. above)
+        self.laxreset = not self.exact_resets and any(r[0] == "bnd" and r[1] in self._asyncports(f"{self.design}_p{p}") for p in range(self.k) for r in self.pin[p])
 
     def _drop_dead(self):
         "Renumber the partitions if some of them have no cell left (units whose outputs nobody reads)."
@@ -1453,7 +1481,13 @@ class Split:
     def conflicts(self):
         """What the runtime cannot do in this split: a list of Unsupported."""
         out = [self._unsupported(f"partition {p}: a latch is closed by partition {q} in the same moment as its data changes; not "
-                                 "supported between partitions", [p, q]) for p, q in self.latchtie if p != q]
+                                 "supported between partitions", [p, q]) for p, q in self.latchtie]
+        out += [self._unsupported(f"partition {p}: a latch is closed by {pn}, a clock that it loops back, in the same moment as its data changes", [p])
+                for p, pn in sorted(self.looptie)]
+        out += [self._unsupported(f"partition {p}: flip-flops take a value from partition {q} at the clock edge at which it follows the level of "
+                                  "that clock (an open latch, say); not supported between partitions", ps) for p, q, ps in self._level_ties()]
+        out += [self._unsupported(f"partition {n[0]}: {n[1]} changes at several levels of a time step, with a clock that is not looped back, and partition "
+                                  f"{b} needs a value from in between", [n[0], b]) for n, rs in self.nover for b in sorted(rs)]
         for p in range(self.k):
             try:
                 self._schedule(p)
@@ -1463,14 +1497,11 @@ class Split:
 
     def _cascade_units(self):
         """Unit instances that clock some of their own logic with clocks derived inside
-        them (a clock manager's reset synchronizers on its divided clocks), and that have
-        child instances to expand into: {path: partition (spec numbering)}."""
+        them (a clock manager's reset synchronizers on its divided clocks):
+        {path: partition (spec numbering)}."""
         out = {}
         for P, (t, q) in self.units.items():
             if P not in self.unit_assign or t not in self.post["modules"]:
-                continue
-            hm = self.H.get(t)
-            if not hm or not any(c["type"] in self.H for c in hm["cells"].values()):
                 continue
             if any(hi >= 2 for lo, hi in self._ckports(t).values()):
                 out[P] = self.unit_assign[P]
@@ -1607,17 +1638,13 @@ class Split:
             self._minfo, self._memo, self._amemo, self._nmemo, self._ckmemo, self._lmemo = {}, {}, {}, {}, {}, {}
             self._cdmemo = {}
 
-    def _loops_unneeded(self):
-        """Loopback cuts (keys, see _loopback) that change nothing: the logic clocked by
-        the looped-back clock samples no boundary input that can change earlier in the
-        time step than that logic updates (phase below its clock phase), no primary input
-        and not the reset. Verilator then runs it in the same eval() as the flops that
-        make its clock with the same values, and the partition saves an eval() per edge
-        of the derived clock."""
-        out, why, cand = set(), {}, {}
-        lpird = collections.defaultdict(set)     # key -> keys whose looped-back signals its logic reads
+    def _loops(self):
+        """What the logic behind every looped-back clock has to do with the rest of its partition: {partition: {key, see _loopback:
+        Loop}}, with the clocks that come from other partitions as "MODULE|ckin:PORT"."""
+        res = {}
         for p, mn in self.mods.items():
             M, drv, inbit = self._modinfo(mn)
+            L = res[p] = {}
             rd = collections.defaultdict(list)        # net -> (cell, input port)
             for cn, c in M["cells"].items():
                 t = c["type"]
@@ -1628,6 +1655,7 @@ class Split:
                         for x in c["connections"].get(pn, []):
                             if isinstance(x, int):
                                 rd[x].append((cn, pn))
+
             def fwd(bits):
                 """Forward along a clock path to what it clocks: (cells and units it
                 clocks, per unit the clock ports reached, nets on the path)."""
@@ -1652,31 +1680,20 @@ class Split:
                                 if v["direction"] == "output" and any(
                                         it[0] in ("in", "clk") and pname(it[1]) == pn for it in self._modsup(t, op)):
                                     stk += [y for y in c["connections"].get(op, []) if isinstance(y, int)]
-                        elif t in self.EDGE or t in self.ASYNC or t == "$mem_v2":
-                            clocked.append(cn)
                         elif t in SEQ_TYPES:
                             clocked.append(cn)
                         else:
                             stk += [y for op, d in c.get("port_directions", {}).items() if d == "output"
                                     for y in c["connections"][op] if isinstance(y, int)]
                 return clocked, ckin, seen
+            regshut = self._regshut(mn)
             for lpi, q in M["ports"].items():
-                key = self.loopkey.get((mn, lpi))
-                if key is None:
+                key, ph = self.loopkey.get((mn, lpi)), self.port_phase.get((p, "$lpo" + lpi[4:]))
+                if key is None or ph is None:
                     continue
-                ph = self.port_phase.get((p, "$lpo" + lpi[4:]))
-                if ph is None:
-                    continue
-                eck = (ph[0] + 1, 0)
-                # primary inputs of clock c's domain (and the reset, c = 0) change at c's
-                # falling edges, after that time's eval(): never when a clock that changes
-                # only at c's rising edges does
-                ce = [it for it in self.support.get((p, "$lpo" + lpi[4:]), ()) if it[0] not in ("reset", "rstbnd")]
-                quiet = lambda c: all(it[0] == "clk" and it[2] == 1 and self.clocks.index(it[1]) == c  # noqa: E731
-                                      for it in ce) and bool(ce)
-                # forward along the clock path to what it clocks
+                # forward along the clock path to what it clocks, and from there back to the input ports it takes values from
                 clocked, ckin, seen = fwd(q["bits"])
-                ok = True
+                reads = set()
                 for cn in dict.fromkeys(clocked):
                     c = M["cells"][cn]
                     t, con = c["type"], c["connections"]
@@ -1696,48 +1713,15 @@ class Split:
                             set(self.ASYNC.get(t, []))
                         dpins = [pn for pn, d in c.get("port_directions", {}).items()
                                  if d == "input" and pn not in skipp]
-                    for pn in dpins:
-                        for y in con.get(pn, []):
-                            if not isinstance(y, int):
-                                continue
-                            for it in self._netsup(mn, y, 0):
-                                if it[0] != "in":
-                                    continue
-                                P = pname(it[1])
-                                kinds = {r[0] for r in self.pin[p] if r[1] == P}
-                                # primary inputs and the reset change at falling edges, after
-                                # that time's eval(); with one primary clock and nothing on its
-                                # falling edge, never at a time the derived clock changes
-                                if P.startswith("$lpi") and (mn, P) in self.loopkey:
-                                    # another looped-back clock's signal: fine if that loop
-                                    # is dropped too (decided below, all together)
-                                    lpird[key].add(self.loopkey[(mn, P)])
-                                    continue
-                                if P.startswith("$lpi") or ("reset" in kinds and not quiet(0)) or \
-                                        any(not quiet(self.dom[r[4]]) for r in self.pin[p]
-                                            if r[1] == P and r[0] == "pi"):
-                                    ok = False
-                                elif "bnd" in kinds and any(self.port_phase.get(sq, (0, 0)) < eck
-                                                            for sq in self._insrc(p, P)):
-                                    ok = False
-                                if not ok:
-                                    why[key] = f"{cn}.{pn} reads {P} ({', '.join(sorted(kinds))})"
-                                    break
-                            if not ok:
-                                break
-                        if not ok:
-                            break
-                    if not ok:
-                        break
-                cand[key] = (ph[0], set(clocked))
-                if ok:
-                    out.add(key)
-            # logic in the same partition on two clocks, one looped back and one not: the
-            # looped-back one updates in a later eval(). Exact only if neither samples the
-            # other against the monolithic order (flops on a clock of level L see the new
-            # values of flops on clocks of lower levels and the old values of the rest)
-            # logic on derived clocks from other partitions also updates in a later eval
-            # (at its clock's phase): always "kept" for the conflict check below
+                    reads |= {pname(it[1]) for pn in dpins for y in con.get(pn, []) if isinstance(y, int)
+                              for it in self._netsup(mn, y, 0) if it[0] == "in"}
+                shut = set()
+                for cks, D in regshut:                   # (the latches that its registers close sample their data as well)
+                    if lpi in cks:
+                        shut |= {pname(it[1]) for it in D if it[0] == "clk"}
+                        reads |= {pname(it[1]) for it in D if it[0] == "in"}
+                L[key] = Loop(ph[0], set(clocked), lpi, reads, shut)
+            # logic on derived clocks from other partitions also updates in a later eval, at its clock's phase
             ckp = self._ckports(mn)
             for P, q in M["ports"].items():
                 if q["direction"] != "input" or P.startswith("$lpi") or P not in ckp:
@@ -1747,41 +1731,100 @@ class Split:
                 lv = max((self.port_phase.get(sq, (0, 0))[0] for sq in self._insrc(p, P)), default=-1)
                 if lv < 0:
                     continue
-                cand[f"{mn}|ckin:{P}"] = (lv, set(fwd(q["bits"])[0]))
-            changed = True
-            while changed:          # a read of a kept loop's signal keeps the reader's loop
-                changed = False
-                for d in sorted(out):
-                    kept = sorted(k for k in lpird[d] if k != d and k not in out)
-                    if kept:
-                        out.discard(d)
-                        why[d] = f"its logic reads the looped-back signal of kept {kept[0]}"
-                        changed = True
-            pc = {k: v for k, v in cand.items() if k.startswith(mn + "|")}
-            src = {k: self._seqsrc(mn, cl) for k, (lv, cl) in pc.items()}
+                L[f"{mn}|ckin:{P}"] = Loop(lv, set(fwd(q["bits"])[0]), P, set(),
+                                           {pname(it[1]) for cks, D in regshut if P in cks for it in D if it[0] == "clk"})
+            for x in L.values():
+                x.src = self._seqsrc(mn, x.cells)
+                x.loops = {self.loopkey[(mn, P)] for P in x.reads if (mn, P) in self.loopkey}
+        return res
+
+    def _early_reads(self, p, x, lv):
+        """The boundary inputs that logic behind looped-back clock x (a Loop) of partition p takes values from and that can change in a
+        time step before it updates, if that is one level after lv. (Primary inputs and the reset change after the eval of a
+        falling edge.)"""
+        return {P for P in x.reads if (self.mods[p], P) not in self.loopkey
+                and any(self.port_phase.get(sq, (0, 0)) < (lv + 1, 0) for sq in self._insrc(p, P))}
+
+    @staticmethod
+    def _tied(x, lx, y):
+        """Logic in one partition on two derived clocks, x not looped back (at level lx) and y looped back, or from another partition:
+        y's updates in a later eval. Why this is not exact, or None. It is if neither samples the other against the monolithic order (flops on a clock
+        of level L see the new values of flops on clocks of lower levels and the old values of the rest)."""
+        both = x.cells & y.cells
+        if both:
+            return f"both clock {sorted(both)[:2]}"
+        if lx >= y.level and (y.src & x.cells or x.port in y.shut):
+            return f"what it clocks (level {y.level}) samples {sorted(y.src & x.cells or {x.port})[:2]}"
+        if y.level < lx and (x.src & y.cells or y.port in x.shut):
+            return f"what this one clocks (level {lx}) samples {sorted(x.src & y.cells or {y.port})[:2]}"
+
+    def _loops_unneeded(self):
+        """Loopback cuts (keys, see _loopback) that change nothing: the logic clocked by
+        the looped-back clock samples no boundary input that can change earlier in the
+        time step than that logic updates (phase below its clock phase). Verilator then runs it in the same eval() as the flops that
+        make its clock with the same values, and the partition saves an eval() per edge
+        of the derived clock."""
+        out, why = set(), {}
+        for p, L in self._loops().items():
+            for d, x in L.items():
+                bad = self._early_reads(p, x, x.level)
+                if bad:
+                    why[d] = f"reads {sorted(bad)[:2]}"
+                elif "|ckin:" not in d:
+                    out.add(d)
             changed = True
             while changed:
                 changed = False
-                for d in sorted(out & set(pc)):
-                    ld, cd = pc[d]
-                    for k in pc:
-                        if k in out:
-                            continue
-                        lk, ck_ = pc[k]
-                        r1, r2, r3 = cd & ck_, src[k] & cd if ld >= lk else set(), src[d] & ck_ if lk < ld else set()
-                        if r1 or r2 or r3:
-                            out.discard(d)
-                            ex = (f"both clock {sorted(r1)[:2]}" if r1 else f"{k} (level {lk}) samples {sorted(r2)[:2]}"
-                                  if r2 else f"it (level {ld}) samples {sorted(r3)[:2]} of {k}")
-                            why[d] = f"logic on it and on looped-back {k} sample each other: {ex}"
-                            changed = True
-                            break
+                for d in sorted(out & set(L)):
+                    # (a read of a kept loop's signal keeps the reader's loop)
+                    kept = sorted(k for k in L[d].loops if k != d and k not in out)
+                    w = f"its logic reads the looped-back signal of {kept[0]}" if kept else next(
+                        (f"{k} is looped back: {t}" for k in L if k not in out for t in [self._tied(L[d], L[d].level, L[k])] if t), None)
+                    if w:
+                        out.discard(d)
+                        why[d], changed = w, True
         if VERBOSE:
             for k, w in sorted(why.items())[:40]:
                 log(f"  loopback kept: {k}: {w}")
             for k in sorted(out)[:40]:
-                log(f"  loopback dropped: {k}: clocks {sorted(cand[k][1])[:6]}; reads loops {sorted(lpird[k])[:3]}")
+                log(f"  loopback dropped: {k}")
         return out
+
+    def _free_loops(self):
+        """Some looped-back clocks have no level of their own: a divider behind a clock multiplexer whose select changes with the
+        clock toggles at one of two levels, and a gate can depend on registers that it clocks itself. No fixed order of evals
+        is right for what they clock. Others close a latch in the moment in which its data changes; through a channel they would come
+        too late for that. Such a clock is not looped back (result: whether there are more of these now), so that Verilator
+        runs its logic in the eval in which it changes, as often as it takes, like the monolithic model does. That
+        is exact if neither this logic nor what exchanges values with it takes values from other partitions that may have changed
+        before in the same time step; otherwise the partitions which these come from have to be one with this one."""
+        cyclic = {n for c in self.cycles if all(x[0] == c[0][0] and x[1].startswith("$lpo") for x in c) for n in c}
+        nodes = cyclic | {(a, pn) for a, pn, b in self.mixedck if a == b and pn.startswith("$lpo")} | self.looptie
+        level = {self.loopkey[(self.mods[a], "$lpi" + pn[4:])]: math.inf if (a, pn) in cyclic else self.port_phase[(a, pn)][0] for a, pn in nodes}
+        if not level:
+            return False
+        loops = self._loops()
+        for p, L in loops.items():
+            work = [d for d in level if d in L]
+            while work:
+                d = work.pop()
+                x, bad, why = L[d], set(), "takes values that another partition can change in the same time step before"
+                bad |= {n[0] for P in self._early_reads(p, x, level[d]) for n in self._insrc(p, P)}
+                for k, y in L.items():
+                    if k not in level and (k in x.loops or d in y.loops or self._tied(x, level[d], y)):
+                        if "|ckin:" in k:
+                            bad |= {n[0] for n in self._insrc(p, y.port)}
+                            why = "exchanges values with logic on a derived clock from another partition"
+                        else:
+                            level[k] = y.level
+                            work.append(k)
+                if bad:
+                    raise self._unsupported(f"partition {p}: a clock that changes at several levels of a time step (a clock multiplexer or gate whose control "
+                                            "changes with the clock, or what is derived from its output) or that closes a latch in the moment in which its data "
+                                            f"changes; and what it clocks {why}", sorted({p} | bad))
+        self.noloop |= set(level)
+        self.cyclic |= {a for a, _ in cyclic}
+        return True
 
     def _ck_need(self, p, cks):
         """Input channels of partition p that the logic clocked by input channels cks
@@ -1803,7 +1846,7 @@ class Split:
     def _sampled(self, p, cps):
         """Input ports of partition p that the logic clocked by its input ports cps can sample: those in the
         combinational fan-in of its flops' data, enable and asynchronous pins (per unit, the ports sampled on the
-        clock ports the clocks reach, see _ckdata)."""
+        clock ports the clocks reach, see _ckdata), and of the data of the latches that these flops close."""
         mn = self.mods[p]
         memo = ("sampled", mn, frozenset(cps))
         if memo in self._cdmemo:
@@ -1861,8 +1904,18 @@ class Split:
             for y in bits:
                 if isinstance(y, int):
                     out |= {pname(it[1]) for it in self._netsup(mn, y, 0) if it[0] in ("in", "rst")}
+        for cks, D in self._regshut(mn):
+            if not cks.isdisjoint(cps):
+                out |= {pname(it[1]) for it in D if it[0] in ("in", "rst")}
         self._cdmemo[memo] = out
         return out
+
+    def _regshut(self, m):
+        """The latches in module m and below that registers close (the enable of a clock gate behind a divider, say): [(input
+        ports that clock these registers, support of the latches' data)]. Such a latch keeps what its data was just before the
+        registers changed, so the data is sampled at the edges of that clock like that of the registers."""
+        res = [({pname(it[1]) for it in E if it[0] == "clk" and it[3] > 0}, D) for E, D in self._latches(m).items()]
+        return [(cks, D) for cks, D in res if cks]
 
     def _seqsrc(self, mn, cells):
         """Sequential cells and unit instances of module mn whose outputs reach the data
@@ -2075,7 +2128,7 @@ class Split:
                 dfs(node, [node])
         self.comb_through = [(c[0][0], c[0][1], ("bnd", " -> ".join(f"p{x[0]}.{x[1]}" for x in c)))
                              for c in cyc]
-        self.comb_cycles = [sorted({x[0] for x in c}) for c in cyc]
+        self.comb_cycles, self.cycles = [sorted({x[0] for x in c}) for c in cyc], cyc
         self.port_phase, self.port_lmin = phase, lmin
         if self._late_inputs():
             return self._channels()
@@ -2207,7 +2260,7 @@ class Split:
         (runs of the kind "early" in self.pin). own: the levels of the clocks that a port follows itself; ckall: the
         boundary clocks it follows, {((partition, port), levels it is behind)}."""
         phase, lmin, pdeps, base = self.port_phase, self.port_lmin, self.port_deps, self.port_base
-        self.early = {}
+        self.early, self.nover, cyclic = {}, [], getattr(self, "cyclic", set())
         multi = {n for n in phase if lmin[n] < phase[n][0]}
         if not multi or self.k == 1:
             return
@@ -2243,6 +2296,11 @@ class Split:
             return n if phase[n][0] < L else (n[0], f"{n[1]}~{below(n, L)[0] + 1}")
         want = collections.defaultdict(set)      # (port, level) -> its readers
 
+        def inner(n, L):
+            """Registers behind port n are run at level L or later, by a clock derived in their partition that is not looped back: then
+            all in the same eval, and there is no value from before."""
+            return any(it[0] == "clk" and it[3] > (1 if n[0] in cyclic else max(1, L)) for it in self.support[n])
+
         def request(n, L, b):
             L = below(n, L)[0] + 1
             new = (n, L) not in want
@@ -2266,6 +2324,7 @@ class Split:
                     for n in sorted(src.get(P, ())):
                         if phase[n][0] >= L and below(n, L):
                             request(n, L, b)
+        self.nover = [(n, rs) for (n, L), rs in sorted(want.items()) if inner(n, L)]
         for (n, L), rs in sorted(want.items()):
             (a, pn), v = n, version(n, L)
             lv = [x for x in own[n] if x < L]
@@ -2323,7 +2382,7 @@ class Split:
     def _latch_inputs(self):
         """What the latches of the partitions need, from the clock edges that close them and those that change their data. A latch
         has to see its data before it closes, but an eval settles changed inputs together with the new levels of the clocks.
-        (What registers close needs nothing: they change after the inputs are settled.)
+        (What registers close needs no more than what these sample: they change after the inputs are settled, see _regshut.)
         - Data that changes right after the edge that closes the latch, as the enable of a clock gate does, can wait: the
           edge that opens the latch settles it.
         - Other data from another partition gets an eval of its own, at the phase after it, and so does an enable from
@@ -2332,8 +2391,9 @@ class Split:
           eval before the edge) settles everything that is pending or was put off before anything of the next time step
           (self.openlatch: {partition: (whether a data input or the reset closes such a latch, what they are)}).
         An enable from another partition can change in the same moment as data that is here before it. The latch would keep the
-        new data then, where the monolithic model's keeps the old (self.latchtie: [(partition, that of the enable)])."""
-        self.latchpin, self.openlatch, ties, maybe = {}, {}, set(), set()
+        new data then, where the monolithic model's keeps the old (self.latchtie: [(partition, that of the enable)]). So it would
+        with an enable that is looped back (self.looptie: {(partition, its output port)}, see _free_loops)."""
+        self.latchpin, self.openlatch, self.looptie, ties, maybe = {}, {}, set(), set(), set()
         runs = {p: collections.defaultdict(list) for p in self.mods}
         for p in self.mods:
             for r in self.pin[p]:
@@ -2369,7 +2429,7 @@ class Split:
             "Data changes at the edges ev, at phase ph: in the time steps, and before the phase, at which the enable n does?"
             if (0, 0) <= self.port_phase[n] > ph:
                 if ev & events(n):
-                    ties.add((p, n[0]))
+                    (self.looptie if n[0] == p else ties).add(n if n[0] == p else (p, n[0]))
                 elif {c for c, _ in ev} - {c for c, _ in events(n)}:
                     maybe.add((p, n[0]))
         for p, mn in self.mods.items():
@@ -2413,11 +2473,124 @@ class Split:
             self.latchpin[p] = need
             if opens:
                 self.openlatch[p] = (any(x for x, _ in opens), sorted(x for _, x in opens))
-        self.latchtie = sorted((p, q) for p, q in ties if p != q)
-        maybe = sorted((maybe | ties) - set(self.latchtie))
+        self.latchtie, maybe = sorted(ties), sorted(maybe - ties)
         if maybe:
             self.notes.append("a latch keeps its new data if another partition closes it in the same moment as they change, which might "
                               f"happen here: {', '.join(f'p{a} (closed by p{b})' for a, b in maybe[:4])}")
+
+    def _level_ties(self):
+        """Values that follow the level of a primary clock at once (it opens a latch, or is read as data) and are taken by flip-flops at
+        that same edge. In one model an eval settles the logic behind its inputs before a clock edge triggers anything, so they
+        take the new value. From another partition it would come too late: [(partition of the flip-flops, that of the value,
+        [these and those on the way])]."""
+        lead, runs = {}, {p: collections.defaultdict(list) for p in self.mods}
+        for p in self.mods:
+            for r in self.pin[p]:
+                runs[p][r[1]].append(r)
+
+        def clocks(p, P, e):
+            "The edges of primary clocks at which bit P of partition p's inputs changes (or has edge e)."
+            nm, i = pname(P), int(P.rsplit("#", 1)[1]) if "#" in P else 0
+            return {(self.clocks.index(r[4]), x) for r in runs[p][nm] if r[0] == "clock" and r[2] <= i < r[2] + r[3] for x in ((0, 1) if e is None else (e,))}
+        for n, sup in self.support.items():
+            if any(it[0] == "clockdata" for it in sup) and n[0] in self.mods and n[1] in self.post["modules"][self.mods[n[0]]]["ports"]:
+                m = self.mods[n[0]]
+                lead[n] = set().union(*(clocks(n[0], P, e) for x in self.post["modules"][m]["ports"][n[1]]["bits"] if isinstance(x, int) for P, e in self._lead(m, x)))
+        users = collections.defaultdict(list)
+        for n, (comb, _) in self.port_deps.items():
+            for d in comb:
+                users[d].append(n)
+        via, work = {n: {n[0]} for n in lead}, [n for n in lead if lead[n]]
+        while work:                                      # what follows such a value in other partitions
+            d = work.pop()
+            for n in users[d]:
+                old = lead.setdefault(n, set()), via.setdefault(n, {n[0]})
+                if not (lead[d] <= old[0] and via[d] <= old[1]):
+                    lead[n], via[n] = old[0] | lead[d], old[1] | via[d]
+                    work.append(n)
+        out = {}
+        for p, m in self.mods.items():
+            if any(r[0] == "bnd" and lead.get(r[4]) for r in self.pin[p]):
+                for (P, e), ds in self._taken(m).items():
+                    for c, x in clocks(p, P, e):
+                        for r in (r for d in ds for r in runs[p][d] if r[0] == "bnd"):
+                            # (edges of two clocks can coincide, those of one cannot)
+                            if r[4][0] != p and any(c2 != c or x2 == x for c2, x2 in lead.get(r[4], ())):
+                                out.setdefault((p, r[4][0]), set()).update(via[r[4]] | {p})
+        return [(p, q, sorted(ps)) for (p, q), ps in sorted(out.items())]
+
+    def _lead(self, m, x):
+        """What net bit x of module m follows at once: {(input port, None: any change of it; 1, 0: only when it rises, falls)} (named as in
+        _netsup)."""
+        key = ("lead", m, x)
+        if key in self._amemo:
+            return self._amemo[key] or set()
+        self._amemo[key] = None                              # (a loop adds nothing)
+        M, drv, inbit = self._modinfo(m)
+        out, seen, stk = set(), set(), [x]
+        while stk:
+            y = stk.pop()
+            if y in seen or not isinstance(y, int):
+                continue
+            seen.add(y)
+            if y in inbit:
+                pb = M["ports"][inbit[y]]["bits"]
+                out.add((f"{inbit[y]}#{pb.index(y)}" if len(pb) > 1 else inbit[y], None))
+                continue
+            if y not in drv:
+                continue
+            cn, opn = drv[y]
+            c = M["cells"][cn]
+            t, con = c["type"], c["connections"]
+            if t in self.post["modules"]:
+                v, bits = con.get(opn, []), self.post["modules"][t]["ports"][opn]["bits"]
+                i = v.index(y) if y in v else -1
+                for P, e in self._lead(t, bits[i]) if 0 <= i < len(bits) and isinstance(bits[i], int) else ():
+                    if e is None:
+                        stk += pbits(con, P)
+                    else:
+                        out |= {(it[1], it[2]) for z in pbits(con, P) for it in self._clockitems(m, z, e, 0) if it[3] == 0}
+            elif t == "$dlatch":
+                stk += con["D"]
+                out |= {(it[1], it[2]) for it in self._clockitems(m, con["EN"][0], int(c["parameters"]["EN_POLARITY"], 2) & 1, 0) if it[3] == 0}
+            elif t not in self.EDGE and t not in self.ASYNC:
+                k = [z for z, _ in self._edges(m, y, False, 0)[1]] if t == "$mem_v2" else self._bitkids(m, cn, opn, y)
+                stk += [z for pn, d in c.get("port_directions", {}).items() if d == "input" for z in con[pn]] if k is None else k
+        self._amemo[key] = out
+        return out
+
+    def _taken(self, m):
+        """What the flip-flops of module m take from its input ports at the edges of the clocks that reach them directly: {(input port
+        of the clock, edge or None: either): {input port}} (clocks named as in _netsup)."""
+        key = ("taken", m)
+        if key in self._lmemo:
+            return self._lmemo[key]
+        res = self._lmemo[key] = collections.defaultdict(set)
+        M = self.post["modules"][m]
+
+        def add(ck, pol, bits):
+            at = {(it[1], it[2]) for it in self._clockitems(m, ck, pol) if it[3] == 1}
+            if at:
+                d = {pname(it[1]) for y in bits if isinstance(y, int) for it in self._netsup(m, y) if it[0] == "in"}
+                for a in at:
+                    res[a] |= d
+        for c in M["cells"].values():
+            t, con, par = c["type"], c["connections"], c["parameters"]
+            if t in self.EDGE or t in self.ASYNC:
+                add(con["CLK"][0], int(par["CLK_POLARITY"], 2) & 1, [y for pn, d in c["port_directions"].items() if d == "input" and pn != "CLK" for y in con[pn]])
+            elif t == "$mem_v2":
+                ab, wd = int(par["ABITS"], 2), int(par["WIDTH"], 2)
+                for w in range(int(par["WR_PORTS"], 2)):
+                    add(con["WR_CLK"][w], int(par["WR_CLK_POLARITY"], 2) >> w & 1,
+                        con["WR_ADDR"][w * ab:(w + 1) * ab] + con["WR_DATA"][w * wd:(w + 1) * wd] + con["WR_EN"][w * wd:(w + 1) * wd])
+                for r in range(int(par["RD_PORTS"], 2)):
+                    if int(par["RD_CLK_ENABLE"], 2) >> r & 1:
+                        add(con["RD_CLK"][r], int(par["RD_CLK_POLARITY"], 2) >> r & 1, con["RD_ADDR"][r * ab:(r + 1) * ab] + con["RD_EN"][r:r + 1])
+            elif t in self.post["modules"]:
+                for (P, e), ds in self._taken(t).items():
+                    for z in pbits(con, P):
+                        add(z, e, [y for d in ds for y in pbits(con, d)])
+        return res
 
     def _cklevels(self, a, pn, _seen=None):
         """Levels at which partition a's clock output pn can change, from its clock path
@@ -2585,7 +2758,7 @@ class Split:
                             work.append(y)
         return taint
 
-    def _skip_fall(self, p, header):
+    def _skip_fall(self, p, md):
         '''Can partition p skip its falling-edge eval when nothing else changed? Verilator
         runs all input-combinational logic on every eval() (the ico region triggers on
         its first iteration), so a falling-edge eval costs that even when it changes
@@ -2593,7 +2766,7 @@ class Split:
         changes at a falling edge, and every edge trigger of the model is a clock port or
         a partition net that does not depend combinationally on a clock (an async reset
         from registers, say): then only the clocks' previous values must be updated.
-        Returns the trigger variables of the clock ports, or None if it cannot skip.'''
+        md: the directory of its model. Returns the trigger variables of the clock ports, or None if it cannot skip.'''
         if p in self.negedge or any(ch["src"] == p and any(c >= 0 and not e for c, e in ch["spec"]) for ch in self.chans):
             return None
         # derived clocks from other partitions, latches (they open at a falling edge) and
@@ -2605,14 +2778,27 @@ class Split:
         ck = {self.pname[(p, r[1])] for r in self.pin[p] if r[0] == "clock"}
         # (Verilator 5.050+ keeps one previous value per region that watches a clock:
         # __Vtrigprevexpr___TOP__clk__0 for ico, __1 for act, ...; all must be updated)
+        header = open(os.path.join(md, f"V{mn}___024root.h")).read()
         vars_ = re.findall(r"__Vtrigprevexpr___TOP__((\w+?)__\d+);", header)
-        names = sorted({nm for _, nm in vars_})
+        names = {nm for _, nm in vars_}
+        # a trigger that is an expression (a clock gate or multiplexer that Verilator put in place of its output)
+        exprs = set(re.findall(r"\b(__Vtrigprevexpr_h\w+);", header))
+        if exprs:
+            code, found, inner = re.compile(r"\b(__Vtrigprevexpr_h\w+)\s*=([^;]*);"), set(), set()
+            for f in sorted(os.listdir(md)):
+                if f.endswith(".cpp") and "__ALL" not in f:
+                    for h, x in code.findall(open(os.path.join(md, f)).read()):
+                        found.add(h)
+                        inner |= set(re.findall(r"\bvlSelf(?:Ref\.|->)(\w+)", x))
+            if found != exprs or inner & ck:
+                return None
+            names |= inner
         # other input ports: a fall is skipped only when no data input changed, so their
         # previous values (Verilator 5.050+ keeps one per input port for its ico change
         # detection) are still current
         ins = {self.pname.get((p, r[1])) for r in self.pin[p]}
         taint = None
-        for nm in names:
+        for nm in sorted(names):
             if nm in ck or nm in ins:
                 continue
             m = re.fullmatch(re.escape(mn) + r"__DOT__(n\d+)", nm)
@@ -2816,9 +3002,9 @@ class Split:
         v = con.get(opn, [])
         i = v.index(x) if x in v else -1
         bits = self.post["modules"][t]["ports"][opn]["bits"]
-        if not 0 <= i < len(bits) or not isinstance(bits[i], int):
-            return self._modsup(t, opn)
-        return self._netsup(t, bits[i], ck)
+        if not 0 <= i < len(bits):
+            return {it for it in self._modsup(t, opn) if ck != 2 or it[0] != "rst"}
+        return self._netsup(t, bits[i], ck) if isinstance(bits[i], int) else frozenset()     # (or a constant)
 
     def _modsup(self, m, port):
         """Support of output `port` of module m, over m's input ports: ("in", P) when it
@@ -4651,11 +4837,12 @@ class Split:
         # eval, unless outputs must be published now.
         L += [f'      if (dump && (ev & 1) && rect != t) {{ {settle} record(); rect = t; }}']
         # Latches see their data before anything of this time step can close them (see _latch_inputs). The reset changes at two
-        # times only, and with it whatever has an asynchronous one: then for all latches
+        # times only, and with it whatever has an asynchronous one: then for all latches, and before anything samples a register
+        # that it has set (a memory's write port has no reset, say)
         opens = p in self.openlatch
         if opens:
             L.append(f'      {settle}')
-        elif self._haslatch(mn):
+        elif self._haslatch(mn) or any(r[1] in self._asyncports(mn) for r in rst):
             L.append(f'      if (const int n_ = (t > 0) + (t > rstT); n_ != nrst) {{ nrst = n_; {settle} }}')
         L += ['      bool e = false, d = false, up = false;']
         # inputs of a phase below (0, 0), gated clocks, are needed at t itself, in the
@@ -4847,7 +5034,7 @@ class Split:
                 cmd.insert(cmd.index("-O3") + 1, "-fno-inline-cfuncs")
             key = " ".join(cmd) + (" +icogate" if icog else "") + \
                 (" +nbagate:" + hashlib.sha1(b"".join(open(x, "rb").read() for x in GATESRC)).hexdigest()[:12] if ng else "") + \
-                (" +trace6" if self.trace else "") + (" +rates:" + rsum if ng and rf else "") + \
+                (" +trace6" if self.trace else "") + (" +check" if ng and CHECK else "") + (" +rates:" + rsum if ng and rf else "") + \
                 (" +asks:" + hashlib.sha1(json.dumps(asks[mn]).encode()).hexdigest()[:12] if ng else "") + "\n" + open(vf).read()
             if os.path.exists(lib) and fresh(lib, srcs[1:]) and os.path.exists(stamp) and open(stamp).read() == key:
                 return md, lib                   # unchanged partition: keep its build
@@ -4888,8 +5075,7 @@ class Split:
         self.skipfall = {}
         if os.environ.get("HDLPDES_NO_SKIPFALL") is None:
             for p, mn in self.cls.items():
-                hdr = open(os.path.join(self.dir, f"obj_{mn}", f"V{mn}___024root.h")).read()
-                self.skipfall[p] = self._skip_fall(p, hdr)
+                self.skipfall[p] = self._skip_fall(p, os.path.join(self.dir, f"obj_{mn}"))
         cpp = os.path.join(self.dir, "runtime.cpp")
         open(cpp, "w").write(self.runtime())
         rt = os.path.join(self.dir, "vlrt")
@@ -4899,9 +5085,9 @@ class Split:
         for src in ("verilated.cpp", "verilated_threads.cpp"):
             o = os.path.join(rt, src.replace(".cpp", ".o"))
             if not os.path.exists(o):
-                sh(["g++", "-std=c++20", "-O2", "-c", os.path.join(VINC, src), "-o", o] + inc)
+                sh(["g++", "-std=c++20", CFLAGS.split()[0], "-c", os.path.join(VINC, src), "-o", o] + inc)
             vobjs.append(o)
-        cmd = ["g++", "-std=c++20", "-O2", "-march=native", "-pthread", cpp, "-o", exe] + inc
+        cmd = ["g++", "-std=c++20", *CFLAGS.split(), "-pthread", cpp, "-o", exe] + inc
         for md, _ in objs:
             cmd += ["-I", md]
         cmd += [a for _, a in objs] + vobjs + ["-latomic"]
@@ -4968,7 +5154,7 @@ def xcheck(sp, cycles, seed, ratios, threads):
             ok &= good and not other
             print(f"{sp.design} [{os.path.basename(sp.dir)}, {sp.k} part]{' [' + ratios + ']' if ratios else ''}: "
                   f"{th} thread(s) vs monolithic verilator, {min(len(a), len(b))} cycles: "
-                  + (f"{len(bad)} mismatching cycles, first {bad[:3]}" if not good else "MATCH" if not other else
+                  + (f"{len(bad)} mismatching cycles, first {bad[:3]}" + ", without exact_resets" * sp.laxreset if not good else "MATCH" if not other else
                      f"equal, but {', '.join(other)} publish{'es' if len(other) == 1 else ''} other values when the outputs are not recorded"), flush=True)
     return ok
 

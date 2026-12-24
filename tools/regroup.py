@@ -56,7 +56,7 @@ class Item:
 
 
 class Node:
-    __slots__ = ("its", "R", "W", "w", "cl", "succ", "npred", "rate", "path", "twin", "need", "lazy")   # statements that stay together
+    __slots__ = ("its", "at", "R", "W", "w", "cl", "succ", "npred", "rate", "path", "twin", "need", "lazy")   # statements that stay together
 
 
 class Regroup:
@@ -361,11 +361,10 @@ class Regroup:
         mem = collections.defaultdict(list)
         for i in range(n):
             mem[find(i)].append(i)
-        ix = {r: k for k, r in enumerate(sorted(mem))}
         out = []
         for r in sorted(mem):
             v = Node()
-            v.its = [its[i] for i in mem[r]]
+            v.at, v.its = mem[r], [its[i] for i in mem[r]]
             v.R = set().union(*(q.R for q in v.its))
             v.W = set().union(*(q.W for q in v.its))
             v.w = sum(q.w for q in v.its)
@@ -375,38 +374,43 @@ class Regroup:
             for q in v.its:
                 v.need |= q.need
             out.append(v)
-        for r, to in succ.items():
-            for a in to:
-                if ix[a] not in out[ix[r]].succ:
-                    out[ix[r]].succ.add(ix[a])
-                    out[ix[a]].npred += 1
+        self.link(out)
         return out
+
+    def link(self, V):
+        """Sets which nodes have to come after each node."""
+        at = sorted((i, k) for k, v in enumerate(V) for i in v.at)
+        of = {i: it for v in V for i, it in zip(v.at, v.its)}
+        for v in V:
+            v.succ, v.npred = set(), 0
+        for (_, a), pre in zip(at, self.edges([of[i] for i, _ in at])):
+            for b in {at[j][1] for j in pre} - {a}:
+                if a not in V[b].succ:
+                    V[b].succ.add(a)
+                    V[a].npred += 1
 
     def drop(self, V, gone):
         """Without the nodes of the nba region that the ico region has as well, unless they are needed right after the clock edge.
         gone: collects the keys of their statements."""
-        for v in V:                              # (what only temporaries need goes with them)
+        by = collections.defaultdict(list)       # who writes a variable
+        for v in V:
             v.lazy = not v.need and (v.twin or all(x.startswith("__Vgl") for x in v.W))
-        more = True
-        while more:
-            more = False
-            for v in reversed(V):
-                if v.lazy and any(x.startswith("__Vgl") for x in v.W) and not all(V[j].lazy for j in v.succ if V[j].R & v.W):
-                    v.lazy, more = False, True
-        ix, out = {}, []
-        for i, v in enumerate(V):
+            for x in v.W:
+                by[x].append(v)
+        kept = [v for v in V if not v.lazy]
+        while kept:                              # these need the temporaries that they read, and all of what they give only a part of
+            v = kept.pop()
+            for x in v.W.union(x for x in v.R if x.startswith("__Vgl")):
+                for q in by.pop(x, ()):
+                    if q.lazy:
+                        q.lazy = False
+                        kept.append(q)
+        for v in V:
             if v.lazy:
                 gone.update(map(self.key, v.its))
                 self.stat["lazy"] += len(v.its)
-            else:
-                ix[i] = len(out)
-                out.append(v)
-                v.npred = 0
-        for v in out:
-            v.succ = {ix[j] for j in v.succ if j in ix}
-        for v in out:
-            for j in v.succ:
-                out[j].npred += 1
+        out = [v for v in V if not v.lazy]
+        self.link(out)                           # (what is gone may have kept two others in order)
         return out
 
     @staticmethod
@@ -462,7 +466,7 @@ class Regroup:
                     self.est[x] = top([v.rate, self.est.get(x, self.zero)])
         for v in reversed(V):                    # (a temporary goes with what reads it)
             if v.twin and all(x.startswith("__Vgl") for x in v.W):
-                v.twin = all(V[j].twin for j in v.succ if V[j].R & v.W)
+                v.twin = all(V[j].twin for j in v.succ if not v.W.isdisjoint(V[j].R | V[j].W))
         for v in V:
             if max(v.rate) >= self.busy:
                 v.cl = (HOT, tuple(r >= self.busy for r in v.rate), v.twin, v.need)
@@ -669,7 +673,7 @@ class Regroup:
                         ico.append(len(texts) - 1)
                         m.parts[fn] = [(V[q].R, V[q].W, self.keeps(V[q])) for q in run]
                     elif all(V[q].twin for q in run):
-                        twins[fn] = {x for q in run for x in V[q].W}
+                        twins[fn] = {x for q in run for x in V[q].R | V[q].W}
                     ncalls.append(fn)
                     nguards.append(guard)
             lists[r] = (ncalls, nguards)
@@ -706,15 +710,35 @@ class Regroup:
         m.regrouped = lists
         m.replaced = {fn for fn in A if A[fn]}
         m.busy = {fn for fn, c, _, _ in self.log if c[0] == HOT}
-        m.twins = {fn for fn, w in twins.items() if not w & set(shared)}     # (the ico region has temporaries of its own)
+        # A region has temporaries of its own, and one that functions share goes stale when the other region runs. Then it can
+        # get its old value again, and who reads it is not told, although the other region has overwritten what they compute
+        # from it with something else. So these readers have to hear of the changes in the other region themselves.
+        nba = sorted(set(range(len(texts))) - set(ico))
+
+        def writes(gs, *regions):
+            "What these functions and the others in these regions write."
+            return set().union(*(it.W for g in gs for it in texts[g]), *(m.analyse(fn)[1] for r in regions for fn in L[r][0] if not A.get(fn)))
+
+        def stale(gs, changed):
+            "The shared temporaries of these functions that depend on one of the variables `changed`."
+            dep = set()
+            for g in gs:
+                for it in texts[g]:
+                    if not it.R.isdisjoint(changed) or not it.R.isdisjoint(dep):
+                        dep |= {x for x in it.W if x.startswith("__Vgl")}
+            return dep & set(shared)
+        own = stale(nba, writes(ico, "eval_ico") | {x for x, v in m.mem.items() if v["port"] == "IN"})
+        m.twins = {fn for fn, rw in twins.items() if not rw & own}
         self.stat["twins"] = len(m.twins)
-        # Statements of the ico region that nothing in the nba region stands in for: those that were taken out there, and
-        # what computes a temporary for them or for other functions
+        # Statements of the ico region that nothing in the nba region stands in for: those that were taken out there, what
+        # computes a temporary for them or for other functions, and what reads one of either
         late = set(shared)
+        loose = stale(ico, writes(nba, "eval_act", "eval_nba")).union(*(it.W for g in ico for it in texts[g] if self.key(it) in gone))
         for g in reversed(ico):
             xs = set()
             for it in reversed(texts[g]):
-                if self.key(it) in gone or not it.W.isdisjoint(late):
+                if self.key(it) in gone or not it.W.isdisjoint(late) or not it.R.isdisjoint(loose):
+                    self.stat["again"] += it.W.isdisjoint(late) and self.key(it) not in gone
                     xs |= it.R | it.W
                     late |= {x for x in it.R if x.startswith("__Vgl")}
             xs &= set(m.mem)

@@ -8,7 +8,9 @@ levelized scheduling agree on every register transition.
 outputs must match monolithic Verilator cycle by cycle (needs verilator), and the registers
 of the generic splits at the end as well. With --gated the generic splits are built and run
 change-gated (tools/nbagate.py): as they normally run (HDLPDES_NBAGATE=1), and with a gate
-that changes its mode every few evals (5).
+that changes its mode every few evals (5) and is checked after every eval (HDLPDES_GATECHECK).
+
+--random runs tools/fuzz.py: random designs, cut at random, with all settings of the gate.
 
 --auto partitions small designs automatically (tools/autosplit.py run: trace, search, build,
 measure) and compares the results with monolithic Verilator."""
@@ -64,6 +66,7 @@ GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threa
     ("clksoc", "inst:designs/specs/clksoc_dom4.json", 3000, "1,4", "clk=1,clk_aon=7"),
     ("clksoc", "inst:designs/specs/clksoc_mix3.json", 3000, "4", "clk=3,clk_aon=2"),
     ("clksoc", "inst:designs/specs/clksoc_gen5.json", 3000, "4", "clk=2,clk_aon=3"),
+    ("clksoc", "inst:designs/specs/clksoc_units.json", 3000, "1,4", "clk=1,clk_aon=7"),    # every unit a partition: the gate of a divided clock too
     ("clksoc_c8", "inst:designs/specs/clksoc_c8_cores.json", 1500, "4", "clk=1,clk_aon=7"),   # a bus from four partitions, sampled on a derived clock
     ("clkgate", "inst:designs/specs/clkgate_3.json", 5000, "1,3", ""),        # users of a flattened clock gate in several partitions
     ("regbank", "inst:designs/specs/regbank_2.json", 5000, "1,2", ""),        # decoders and memories, mostly idle (for the gate)
@@ -92,6 +95,11 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
     ("negclk", "500:6500", "", "2"),
     ("latches", "500:6500", "", "2"),            # (merges a register with the latch it closes in the moment its data changes)
 ]
+# random designs (tools/fuzz.py). Most of these have found something: clocks without a level of their own (5, 11, 13, 36, 40), a unit that
+# clocks itself with its own divider (19, 34), statements lost in regrouping (20), a latch that opens at the edge that takes its value (31);
+# with a clock multiplexer in each: the reset at time 0 (43), a looped-back clock that closes a latch in the moment its data changes (48), outputs
+# that are constants (50, 58), falling edges skipped although a trigger expression follows them (53)
+RANDOM = ["5 11 13 19 20 31 34 36 40 41:51", "43 48 50 53 58 --with mux"]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
     (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),
@@ -149,7 +157,7 @@ def main():
                 print(f"{'PASS' if ok else 'FAIL'}  split  {line}", flush=True)
     if "--split" in sys.argv:
         for (d, part, n, th, r, *more), g in itertools.product(GSPLIT, ("1", "5") if "--gated" in sys.argv else ("",)):
-            env = dict(os.environ, **(more[0] if more else {}), **({"HDLPDES_NBAGATE": g} if g else {}))
+            env = dict(os.environ, **(more[0] if more else {}), **({"HDLPDES_NBAGATE": g} if g else {}), **({"HDLPDES_GATECHECK": "1"} if g == "5" else {}))
             out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsplit.py"), "xcheck", d, part,
                                   str(n), "--threads", th, "--state"] + (["--clock-ratio", r] if r else []),
                                  capture_output=True, text=True, env=env)
@@ -171,6 +179,14 @@ def main():
         ok = len(got) == 1 and "↓" not in got[0]
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  gsplit negclk: {'no' if ok else 'UNNEEDED'} messages at falling edges", flush=True)
+    for args in RANDOM if "--random" in sys.argv else ():
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "fuzz.py"), *args.split()], capture_output=True, text=True)
+        lines = out.stdout.strip().splitlines()
+        bad = [x for x in lines if x.startswith("FAIL")] or ([f"no result: {out.stderr[-300:]}"] if out.returncode or not lines else [])
+        for line in bad + [x for x in lines if x.startswith("refused")]:
+            print(f"{'FAIL' if line in bad else '    '}  random {line}", flush=True)
+        fails += len(bad)
+        print(f"{'FAIL' if bad else 'PASS'}  {sum(x.startswith('EQUAL') for x in lines)} random designs equal ({args})", flush=True)
     if "--auto" in sys.argv:
         for d, w, r, k in AUTO:
             out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "autosplit.py"), "run", d, "--window", w, "--parts", k, "--tag", "_test",

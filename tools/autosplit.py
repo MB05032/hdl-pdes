@@ -428,7 +428,7 @@ def ancestors(tree, P):
 # ------------------------------------------------------------------------------ analysed splits
 KEEP = ("design", "mode", "trace", "k", "cls", "mods", "chans", "pin", "clocks", "dom", "reset", "width", "unit_part", "unit_of",
         "glue_seq", "expand_all", "duplicated", "dir", "skipfall", "gated", "comb_through", "notes", "nclasses", "exe", "G",
-        "cells", "nets", "pname", "early", "exact_resets")
+        "cells", "nets", "pname", "early", "exact_resets", "laxreset")
 
 
 class Light:
@@ -454,7 +454,7 @@ class Together(Exception):
 
 
 class LateReset(SystemExit):
-    """A split is not exact because another partition asserted a reset in mid-run (see gsplit.py, 6.)."""
+    """A split is not exact, and does not follow the resets from other partitions as other signals (see gsplit.py, 6.)."""
 
 
 def analyse(design, spec, trace):
@@ -470,6 +470,21 @@ def analyse(design, spec, trace):
     if bad:
         raise Together(f"{bad[0]}", [g for e in bad for g in e.groups])
     return sp
+
+
+def together(spec, groups):
+    """A spec in which the partitions of each group are one: (spec, function: partition -> the one it is in now)."""
+    to = {}
+
+    def find(q):
+        while to.get(q, q) != q:
+            q = to[q]
+        return q
+    for g in groups:
+        qs = sorted({find(q) for q in g})
+        for q in qs:
+            to[q] = qs[0]
+    return dict(spec, **{k: {u: find(q) for u, q in spec[k].items()} for k in ("units", "glue", "expand") if k in spec}), find
 
 
 def analysed(design, spec, trace=False):
@@ -1097,7 +1112,7 @@ def exact(design, b, name, cycles, ratios):
     if got != ref or s1 != s2:
         bad = next((i for i, (x, y) in enumerate(zip(ref[1], got[1])) if x != y), None)
         late = "another partition asserted a reset" in r.stderr
-        raise (LateReset if late else SystemExit)(
+        raise (LateReset if late or b.get("laxreset") else SystemExit)(
             f"{design} {os.path.basename(b['spec'])}: NOT EXACT in workload {name}: "
             + (f"outputs differ within cycles {1000 * bad} to {1000 * (bad + 1)}" if bad is not None else
                f"{got[0]} cycles instead of {ref[0]}" if got != ref else "partition(s) "
@@ -1227,27 +1242,18 @@ def cmd_build(a):
             break
         except Together as e:                    # units that cannot be simulated apart are one unit from here on
             why, groups = e, e.groups
-        spec, to = json.load(open(P["units"])), {}
-
-        def find(q):
-            while to.get(q, q) != q:
-                q = to[q]
-            return q
-        for g in groups:
-            qs = sorted({find(q) for q in g})
-            for q in qs:
-                to[q] = qs[0]
-        new = {k: {u: find(q) for u, q in spec[k].items()} for k in ("units", "glue", "expand") if k in spec}
+        spec = json.load(open(P["units"]))
+        new, find = together(spec, groups)
         n = [len(set(v["units"].values()) | set(v.get("glue", {}).values())) for v in (spec, new)]
         if n[0] == n[1]:
             sys.exit(f"{a.design}: {why} (inside one unit)")
         of = collections.defaultdict(list)
         for u, q in [*spec["units"].items(), *spec.get("glue", {}).items()]:
             of[q].append(u)
-        both = {find(q) for q in to}
+        both = {find(q) for g in groups for q in g}
         print(f"{a.design}: {n[0] - n[1]} unit(s) merged into others, {why}; now one: "
               + "; ".join(" + ".join(of[q][0] for q in sorted(of) if find(q) == r) for r in sorted(both))[:1000], flush=True)
-        write_if_changed(P["units"], json.dumps(dict(spec, **new), indent=1))
+        write_if_changed(P["units"], json.dumps(new, indent=1))
     print(f"{a.design}: unit-level split of {sp.k} partitions ({sp.nclasses} distinct), {len(sp.chans)} channels, {time.time() - t0:.0f} s")
 
 
@@ -1275,7 +1281,7 @@ def cmd_trace(a):
         A = assemble(sp, tg, win, a.clock_ratio)
         pickle.dump(A, open(trace_file(a.design, name), "wb"), protocol=5)
         try:
-            exact(a.design, {"spec": P["units"], "exe": sp.exe, "k": a.threads}, name, hi, a.clock_ratio)   # (every unit a partition: the hardest case)
+            exact(a.design, {"spec": P["units"], "exe": sp.exe, "k": a.threads, "laxreset": sp.laxreset}, name, hi, a.clock_ratio)   # (every unit a partition: the hardest case)
         except LateReset as e:
             if sp.exact_resets:
                 raise
