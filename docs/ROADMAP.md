@@ -1201,6 +1201,12 @@ results compared at the transaction level.
       prediction reaches up to 1.5× if one machine needs 1 to 10 link delays per simulated cycle, and
       0.9–1.3× above 30. For designs larger than Earl Grey, a link with 6 µs one way (a lean driver
       on gigabit cards) brings as much as prediction over TCP or more, so the link comes first.
+    - *Many machines* (2026-12-25, same document; a model fed with the traffic between the cores of
+      OpenPiton 2×2): to be twice as fast as waiting, a guess may be wrong in about 7% of the cycles
+      per link. When code misses its caches, a link between two cores is at 14–24%, and with 32 cores
+      per server something unexpected arrives in most cycles. So prediction needs rollback that stays
+      with the core that a wrong guess reaches: then 1.2–1.4× on 16 servers and 1.3–2.0× on 64,
+      otherwise nothing.
   - *Next.*
     - Gate per function or switch at run time by measured idleness, so that one setting
       serves both busy and sleeping workloads.

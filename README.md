@@ -588,5 +588,6 @@ designs/rtl/      benchmark RTL; designs/ot/sw/ Earl Grey ROM workloads
 docs/             ROADMAP.md (plan, the full record of results, open findings), RELATED_WORK.md, DESIGN.md,
                   NETLIST_FORMAT.md
 build/, results/  generated (not tracked)
-experiments/      prototypes outside the tool: time_warp (prediction between machines, docs/OPTIMISM.md)
+experiments/      prototypes outside the tool: time_warp (prediction between machines, docs/OPTIMISM.md),
+                  many_machines (a model of it for 4 to 64 servers, fed with traffic between real cores)
 ```

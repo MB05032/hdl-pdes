@@ -1,0 +1,124 @@
+Traffic between the cores of OpenPiton 2x2 (traffic.py)
+
+          | requests per core and | a link between two cores surprises, | a core is surprised, share  | credit after
+program   | 1000 cycles (far)     | share of cycles: nothing credits data   | of cycles: same three       | n cycles: share
+cached    |   0.0 ( 0.0)          |                     0.0%    0.0%    0.0% |         0.0%    0.0%    0.0%| 1: 100%
+dhry      |   0.0 ( 0.0)          |                     0.0%    0.0%    0.0% |         0.0%    0.0%    0.0%| 1: 100%
+matmul    |  38.0 (28.5)          |                    23.2%   16.8%   12.2% |        41.0%   30.5%   22.7%| 3: 82%
+sort      |  21.6 (16.1)          |                    15.1%   10.9%    7.7% |        28.2%   20.6%   15.0%| 3: 81%
+copy      |  33.8 (25.4)          |                    24.3%   20.3%   12.9% |        41.8%   35.7%   23.8%| 2: 67%
+spmv      |  20.6 (15.5)          |                    15.7%   11.0%    8.1% |        29.3%   21.0%   15.7%| 3: 81%
+chase48   |  20.4 (15.3)          |                    15.3%   11.0%    7.9% |        28.8%   20.9%   15.3%| 3: 80%
+chase192  |   7.4 ( 5.6)          |                    16.9%   12.2%    8.8% |        31.0%   22.9%   17.0%| 2: 79%
+shared    |  20.1 (15.0)          |                    13.7%    8.5%    7.1% |        26.1%   16.4%   13.7%| 3: 89%
+
+Replays of that traffic (replay.py)
+
+Speed of prediction relative to waiting, by guess: nothing, credits, data
+four servers with a core each, the logged order (in brackets: shifted at random, to check the larger cases)
+  r = 1.00 matmul    1.28x (1.28x)  1.42x (1.46x)  1.62x (1.64x)
+  r = 1.00 sort      1.44x (1.47x)  1.52x (1.59x)  1.66x (1.70x)
+  r = 1.00 copy      1.24x (1.27x)  1.32x (1.31x)  1.59x (1.61x)
+  r = 1.00 spmv      1.44x (1.48x)  1.53x (1.61x)  1.66x (1.70x)
+  r = 1.00 chase48   1.45x (1.50x)  1.53x (1.62x)  1.66x (1.69x)
+  r = 1.00 chase192  1.32x (1.43x)  1.49x (1.55x)  1.64x (1.73x)
+  r = 1.00 shared    1.52x (1.54x)  1.60x (1.64x)  1.69x (1.71x)
+  r = 0.25 matmul    1.70x (1.70x)  2.13x (2.29x)  3.06x (3.15x)
+  r = 0.25 sort      2.23x (2.33x)  2.57x (2.86x)  3.31x (3.59x)
+  r = 0.25 copy      1.59x (1.67x)  1.82x (1.79x)  2.88x (3.02x)
+  r = 0.25 spmv      2.20x (2.38x)  2.60x (3.02x)  3.28x (3.54x)
+  r = 0.25 chase48   2.26x (2.46x)  2.59x (3.06x)  3.28x (3.51x)
+  r = 0.25 chase192  1.81x (2.18x)  2.44x (2.69x)  3.17x (3.75x)
+  r = 0.25 shared    2.53x (2.63x)  2.96x (3.18x)  3.47x (3.64x)
+4 servers with 32 cores each, L = 65 us: waiting needs 343 us per cycle; without surprises 1.25x; a surprise holds up the server | only a core
+  matmul    0.94x  0.96x  0.98x  |  1.00x  1.02x  1.04x
+  sort      0.96x  0.99x  1.01x  |  1.02x  1.04x  1.06x
+  copy      0.94x  0.94x  0.97x  |  0.99x  1.00x  1.04x
+  spmv      0.96x  0.98x  1.00x  |  1.02x  1.04x  1.05x
+  chase48   0.96x  0.98x  1.00x  |  1.02x  1.04x  1.05x
+  chase192  0.96x  0.97x  0.99x  |  1.01x  1.03x  1.06x
+  shared    0.97x  1.00x  1.01x  |  1.03x  1.05x  1.06x
+16 servers with 32 cores each, L = 65 us: waiting needs 144 us per cycle; without surprises 1.99x; a surprise holds up the server | only a core
+  matmul    0.96x  0.97x  1.00x  |  1.20x  1.30x  1.56x
+  sort      0.98x  1.00x  1.05x  |  1.36x  1.43x  1.63x
+  copy      0.96x  0.96x  0.99x  |  1.17x  1.23x  1.52x
+  spmv      0.98x  1.00x  1.04x  |  1.34x  1.45x  1.62x
+  chase48   0.98x  1.00x  1.04x  |  1.37x  1.43x  1.61x
+  chase192  0.97x  0.99x  1.02x  |  1.25x  1.40x  1.61x
+  shared    0.98x  1.03x  1.08x  |  1.44x  1.54x  1.65x
+64 servers with 32 cores each, L = 65 us: waiting needs 86 us per cycle; without surprises 4.68x; a surprise holds up the server | only a core
+  matmul    0.98x  0.99x  1.00x  |  1.34x  1.65x  2.55x
+  sort      0.99x  1.00x  1.02x  |  1.75x  1.97x  3.11x
+  copy      0.98x  0.98x  1.00x  |  1.30x  1.40x  2.38x
+  spmv      0.99x  1.00x  1.02x  |  1.70x  2.02x  3.04x
+  chase48   0.99x  1.00x  1.02x  |  1.80x  1.93x  3.09x
+  chase192  0.99x  1.00x  1.01x  |  1.40x  1.85x  2.76x
+  shared    0.99x  1.01x  1.03x  |  2.05x  2.51x  3.28x
+4 servers with 32 cores each, L = 6 us: waiting needs 301 us per cycle; without surprises 1.09x; a surprise holds up the server | only a core
+  matmul    0.91x  0.91x  0.91x  |  0.91x  0.92x  0.92x
+  sort      0.91x  0.91x  0.92x  |  0.92x  0.92x  0.93x
+  copy      0.91x  0.91x  0.91x  |  0.91x  0.91x  0.92x
+  spmv      0.91x  0.91x  0.91x  |  0.92x  0.92x  0.93x
+  chase48   0.91x  0.91x  0.91x  |  0.92x  0.92x  0.93x
+  chase192  0.91x  0.91x  0.92x  |  0.92x  0.92x  0.93x
+  shared    0.91x  0.91x  0.92x  |  0.92x  0.93x  0.93x
+16 servers with 32 cores each, L = 6 us: waiting needs 88 us per cycle; without surprises 1.21x; a surprise holds up the server | only a core
+  matmul    0.92x  0.92x  0.92x  |  0.96x  0.99x  1.01x
+  sort      0.92x  0.92x  0.93x  |  0.99x  1.01x  1.03x
+  copy      0.91x  0.92x  0.92x  |  0.96x  0.97x  1.00x
+  spmv      0.92x  0.92x  0.93x  |  0.98x  1.00x  1.02x
+  chase48   0.92x  0.92x  0.93x  |  0.98x  1.00x  1.02x
+  chase192  0.92x  0.92x  0.93x  |  0.98x  1.00x  1.03x
+  shared    0.92x  0.93x  0.93x  |  0.99x  1.02x  1.03x
+64 servers with 32 cores each, L = 6 us: waiting needs 27 us per cycle; without surprises 1.49x; a surprise holds up the server | only a core
+  matmul    0.94x  0.95x  0.97x  |  1.09x  1.13x  1.19x
+  sort      0.96x  0.97x  1.00x  |  1.14x  1.18x  1.22x
+  copy      0.94x  0.94x  0.97x  |  1.08x  1.10x  1.18x
+  spmv      0.95x  0.97x  0.99x  |  1.14x  1.18x  1.21x
+  chase48   0.96x  0.97x  1.00x  |  1.14x  1.17x  1.21x
+  chase192  0.95x  0.97x  0.99x  |  1.12x  1.15x  1.22x
+  shared    0.96x  0.99x  1.01x  |  1.16x  1.21x  1.23x
+
+The model (model.py)
+
+Gain by the share p of wrong guesses, T = 1000 us
+  L = 65 us, 3 crossings per cycle, a wrong guess costs 1:  p =   0%     2%    20%    50%   100%
+     4 servers                                             1.71x  1.53x  1.40x  1.33x  1.27x
+    16 servers                                             3.79x  3.18x  2.28x  1.92x  1.81x
+    64 servers                                             11.06x  7.83x  2.99x  2.51x  2.44x
+  L = 65 us, 3 crossings per cycle, a wrong guess costs 3:  p =   0%     2%    20%    50%   100%
+     4 servers                                             1.71x  1.52x  1.24x  1.04x  0.95x
+    16 servers                                             3.79x  2.92x  1.31x  1.01x  0.97x
+    64 servers                                             11.06x  4.97x  1.21x  1.00x  0.99x
+  L = 65 us, 1 crossings per cycle, a wrong guess costs 1:  p =   0%     2%    20%    50%   100%
+     4 servers                                             1.24x  1.11x  1.01x  0.97x  0.92x
+    16 servers                                             1.99x  1.67x  1.20x  1.01x  0.95x
+    64 servers                                             4.45x  3.15x  1.20x  1.01x  0.98x
+  L = 6 us, 3 crossings per cycle, a wrong guess costs 1:  p =   0%     2%    20%    50%   100%
+     4 servers                                             1.11x  1.00x  0.93x  0.93x  0.92x
+    16 servers                                             1.34x  1.15x  1.03x  1.02x  1.01x
+    64 servers                                             2.05x  1.77x  1.49x  1.40x  1.35x
+  L = 6 us, 3 crossings per cycle, a wrong guess costs 3:  p =   0%     2%    20%    50%   100%
+     4 servers                                             1.11x  0.99x  0.93x  0.92x  0.91x
+    16 servers                                             1.34x  1.14x  1.01x  0.96x  0.93x
+    64 servers                                             2.05x  1.72x  1.17x  1.01x  0.96x
+  L = 6 us, 1 crossings per cycle, a wrong guess costs 1:  p =   0%     2%    20%    50%   100%
+     4 servers                                             1.09x  0.98x  0.92x  0.91x  0.91x
+    16 servers                                             1.22x  1.04x  0.94x  0.93x  0.92x
+    64 servers                                             1.44x  1.24x  1.05x  0.99x  0.95x
+Largest p for a gain, T = 1000 us, L = 65 us
+  3 crossings per cycle, a wrong guess costs 3:      3x      2x    1.5x    1.2x      1x
+     8 servers                                   none    2.2%   13.2%   27.0%   58.0%
+    16 servers                                   1.6%    7.3%   14.6%   24.3%   56.2%
+    32 servers                                   3.9%    8.5%   14.1%   22.1%   55.7%
+    64 servers                                   4.6%    8.5%   13.3%   20.2%   57.1%
+  3 crossings per cycle, a wrong guess costs 1:      3x      2x    1.5x    1.2x      1x
+     8 servers                                   none    4.0%  100.0%  100.0%  100.0%
+    16 servers                                   3.6%   36.5%  100.0%  100.0%  100.0%
+    32 servers                                  14.9%  100.0%  100.0%  100.0%  100.0%
+    64 servers                                  19.9%  100.0%  100.0%  100.0%  100.0%
+  1 crossings per cycle, a wrong guess costs 1:      3x      2x    1.5x    1.2x      1x
+     8 servers                                   none    none    0.0%    7.8%   47.8%
+    16 servers                                   none    none    5.7%   19.5%   52.2%
+    32 servers                                   none    4.2%   11.2%   20.9%   54.8%
+    64 servers                                   2.3%    6.7%   12.3%   20.0%   57.1%
