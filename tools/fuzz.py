@@ -4,9 +4,9 @@
 Every seed gives a small Verilog design: units with registers on both edges, combinational logic, latches and memories; one
 or two primary clocks with an uneven ratio, and clocks made from them (dividers, latch-based and plain clock gates, clock
 multiplexers, inverters) whose enables come from anywhere. Its units are assigned to partitions at random, sometimes one unit each,
-and some are flattened and their registers assigned one by one. The split is built change-gated, with invented rates for its signals
-(so that tools/regroup.py cuts the logic in ways that no real trace would ask for), and with a check of the gate after every eval
-(HDLPDES_GATECHECK, tools/nbagate.py). Its outputs, everything that the partitions publish, and all registers at the end have to be
+and some are flattened and their registers assigned one by one. The split is built change-gated, with invented change rates and cycles
+for its signals (so that tools/regroup.py cuts the logic in ways that no real trace would ask for), and with a check of the gate after
+every eval (HDLPDES_GATECHECK, tools/nbagate.py). Its outputs, everything that the partitions publish, and all registers at the end have to be
 those of the monolithic model, with every setting of the gate. A difference counts as refused if the run said itself that a reset came
 in mid-run, or that the reset at time 0 closed a latch from another partition (tools/gsplit.py).
 
@@ -396,10 +396,18 @@ def make(seed, a):
     if g.f["rst"]:
         spec["exact_resets"] = r.random() < 0.7
     rates = {s: [r.choice((0.0, 0.001, 0.03, 0.3, 1.0))] for s in g.signals if r.random() < 0.9}
+    tab, call = {"workloads": ["w"], "rates": rates}, None
+    r = random.Random(f"cycles {seed}")                  # (of its own: a seed keeps its design)
+    if r.random() < 0.75:                                # the cycles in which the busy ones change: some share them, most do not
+        n = 64 * r.randint(1, 3)
+        sets = [sum((r.random() < q) << i for i in range(n)) or 1 for q in (0.1, 0.3, 0.3, 0.5, 0.8)] + [(1 << n) - 1]
+        tab.update(cycles=n, sets=[f"{x:x}" for x in sets],
+                   changed={s: len(sets) - 1 if q[0] == 1 else r.randrange(len(sets)) for s, q in rates.items() if q[0] >= 0.05 and r.random() < 0.9})
+        call = r.choice((1, 10, None))                   # (how much a function costs, see regroup.CALL: a cheap one can be small)
     with gzip.open(os.path.join(d, "rates.json.gz"), "wt") as f:
-        json.dump({"workloads": ["w"], "rates": rates}, f)
+        json.dump(tab, f)
     json.dump(spec, open(os.path.join(d, "cut.json"), "w"))
-    json.dump({"design": g.name, "seed": seed, "parts": len(ix), "features": [k for k, v in g.f.items() if v],
+    json.dump({"design": g.name, "seed": seed, "parts": len(ix), "call": call, "features": [k for k, v in g.f.items() if v],
                "ratio": ",".join(f"{c}={v}" for c, v in g.ratio.items())}, open(os.path.join(d, "run.json"), "w"))
     return d
 
@@ -410,6 +418,8 @@ def again(d, modes, cycles):
     os.environ.update(HDLPDES_DEFS=os.path.join(d, "defs"), HDLPDES_GATECHECK="1", HDLPDES_NBAGATE="1")
     os.environ.setdefault("HDLPDES_CFLAGS", "-O0")
     os.environ.setdefault("HDLPDES_STALL", "20")
+    if j.get("call"):
+        os.environ["HDLPDES_CALL"] = str(j["call"])
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import autosplit                                     # (they read the environment)
     import gsplit
@@ -466,8 +476,9 @@ def one(seed, a):
     cmd, env = [sys.executable, os.path.abspath(__file__), "--again", d, "--modes", ",".join(a.modes), "--cycles", str(a.cycles)], dict(os.environ)
     if a.auto:
         cmd = auto(d, j, a.cycles)
-        env.update({"HDLPDES_DEFS": os.path.join(d, "defs"), "HDLPDES_CFLAGS": "-O0", "HDLPDES_STALL": "20"})
-        print(" ".join([f"{k}={env[k]}" for k in ("HDLPDES_DEFS", "HDLPDES_CFLAGS")] + cmd), file=open(os.path.join(d, "cmd"), "w"))
+        env.update({"HDLPDES_DEFS": os.path.join(d, "defs"), "HDLPDES_CFLAGS": "-O0", "HDLPDES_STALL": "20", "HDLPDES_CALL": str(j["call"] or "")})
+        env = {k: v for k, v in env.items() if v or k != "HDLPDES_CALL"}
+        print(" ".join([f"{k}={env[k]}" for k in ("HDLPDES_DEFS", "HDLPDES_CFLAGS", "HDLPDES_CALL") if k in env] + cmd), file=open(os.path.join(d, "cmd"), "w"))
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, env=env)
         out = p.stdout + p.stderr

@@ -210,9 +210,10 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
     carry it.
 - **Functions by activity** (`tools/regroup.py`, for specs with a `rates` key; the automatic ones have it).
   Verilator emits the logic of a clock domain as a few long functions that mix all instances. Gating those,
-  one changed input can cost 10,000 statements, and a quiet block next to a busy one costs its full price. With
-  the change rates from the trace, this pass cuts the functions into statements and puts them together
-  again: the logic that runs nearly always, and clusters per instance for the rest.
+  one changed input can cost 10,000 statements, and a quiet block next to a busy one costs its full price. This
+  pass cuts the functions into statements and puts them together again. What rarely has to run is grouped by
+  instance. For the rest, the trace says in which cycles every signal changed, so the price of a function is known: groups
+  are joined only if running some of their statements in vain costs less than one more function.
 - **Exactness check.** `gsplit.py xcheck` compares every primary output of every cycle with
   monolithic Verilator, and `autosplit.py` does that for every split before it times it: a simulation that
   has gone astray is often a fast one. The outputs of a chip show little of what goes on inside, so
@@ -220,8 +221,8 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   bit, and says how much of the design's state that covers. `autosplit.py` does that for the split it returns. A split whose boundary
   signals form a combinational loop within one phase cannot run conservatively, and the build refuses it.
 - **Random designs** (`tools/fuzz.py`). Real designs use few of the things that can go wrong at a cut. The tool makes small
-  designs with derived, gated and multiplexed clocks, latches, memories and resets, cuts them at random, invents change rates,
-  and compares outputs, exchanged values and registers with monolithic Verilator in every mode of the gate, whose every eval is
+  designs with derived, gated and multiplexed clocks, latches, memories and resets, cuts them at random, invents when its signals
+  change, and compares outputs, exchanged values and registers with monolithic Verilator in every mode of the gate, whose every eval is
   checked as well (`HDLPDES_GATECHECK`). `--with open` adds units of latches that anything can open, `--with free` dividers that
   no reset stops, `--with srst` registers with a synchronous reset. With `--auto`, `autosplit.py` makes the cut.
 

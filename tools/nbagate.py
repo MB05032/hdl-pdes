@@ -1799,7 +1799,7 @@ def transform(md, dry=False, count=False, rates=None, asks=None, check=CHECK):
         rt = rates(m.mem) if rates else {}
         if rt:
             import regroup
-            g = regroup.Regroup(m, sys.modules[__name__], rt)
+            g = regroup.Regroup(m, sys.modules[__name__], rt, rates.changed(m.mem) if getattr(rates, "changed", None) else None)
             if g.run():
                 note = f"; regrouped {g.stat['statements']} statements of {g.stat['functions']} functions into {g.stat['groups']}, " \
                        f"{g.stat['twins']} repeat logic behind the inputs, {g.stat['promoted']} locals shared, {g.stat['lazy']} statements put off, {g.stat['again']} more hear of clock edges; {len(rt)} rates"

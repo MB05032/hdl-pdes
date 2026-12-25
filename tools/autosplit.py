@@ -734,8 +734,8 @@ def record(sp, out, windows, ratios, threads, load=None):
 
 def read_trace(sp, G, p, path):
     """What unit p wrote: its evals [(t, kind, phase code, tsc, changed ports, functions run (a bitmap))], two times
-    [(mean time, number of runs) of each function] (with warm caches, in the run of all units), and the changes of each
-    signal."""
+    [(mean time, number of runs) of each function] (with warm caches, in the run of all units), the changes of each signal,
+    and the cycles in which it changed (number of cycles, bits)."""
     raw = open(path, "rb").read()
     ns, nr = (int(x) for x in np.frombuffer(raw, "<u4", 2))
     off, fns = 8, []
@@ -745,6 +745,10 @@ def read_trace(sp, G, p, path):
         off += 12 * ns
     ch = np.frombuffer(raw, "<u4", nr, off)
     off += 4 * nr
+    nb = int(np.frombuffer(raw, "<u4", 1, off)[0])
+    nw = (nb + 63) // 64
+    cb = np.frombuffer(raw, "<u8", nr * nw, off + 4).reshape(nr, nw)
+    off += 4 + 8 * nr * nw
     off += 32                                    # (time and number of steps)
     a = np.frombuffer(raw[off:], "<u4")
     port = {ri: G.ix[(r[4][0], r[4][1])] for ri, r in enumerate(sp.pin[p]) if r[0] in ("bnd", "early")}
@@ -760,7 +764,7 @@ def read_trace(sp, G, p, path):
         i += nw
         ph = k >> 8 & 255
         recs.append((t, k & 255, enc(lv[ph - 1]) if ph else Z, d, chg, bm))
-    return recs, fns[1], fns[0], ch
+    return recs, fns[1], fns[0], ch, (nb, cb)
 
 
 def bits(x):
@@ -875,17 +879,19 @@ def assemble(sp, tg, windows, ratios):
     for r in rows:
         st[r[0] + 1] += 1
     cyc = sum(wcyc)
-    # changes per cycle of every signal, by names that hold in any split
-    rates = {}
+    # changes per cycle of every signal, by names that hold in any split, and in which cycles the busy ones changed
+    rates, changed, n = {}, {}, ln * len(range(2, count, 4))
     for p in range(sp.k):
-        name, n = gsplit.Split.signal_names(sp, p), ln * len(range(2, count, 4))
-        for x, c in zip(sp.gate.get(sp.cls[p], {}).get("rates", ()), recs[p][3].tolist()):
+        name, bits_ = gsplit.Split.signal_names(sp, p), recs[p][4][1]
+        for i, (x, c) in enumerate(zip(sp.gate.get(sp.cls[p], {}).get("rates", ()), recs[p][3].tolist())):
             y = name(x)
             for z in {y, gsplit.whole_name(y)} if y else ():     # (another split may cut a bus into other parts)
                 rates[z] = max(rates.get(z, 0.0), round(c / n, 5))
+                if c >= SHOWN * n:
+                    changed[z] = changed.get(z, 0) | int.from_bytes(bits_[i].tobytes(), "little")
     A = {k: np.array(v, np.float32 if k in ("rW", "rS") else np.int32) for k, v in A.items()}
     A.update(work=np.array(work, complex).reshape(-1, 4), cost=cost / cyc, rO=np.array(rO), step=np.cumsum(st), ev=np.array(ev),
-             win=np.array(win), wcyc=np.array(wcyc), rates=rates, est=est_)
+             win=np.array(win), wcyc=np.array(wcyc), rates=rates, changed=(n, changed), est=est_)
     return A
 
 
@@ -988,12 +994,36 @@ def moved(a, b, work, K):
 
 
 # ------------------------------------------------------------------------------ fused splits
+SHOWN, KEPT = 0.05, 1024         # signals that change at least so often are recorded cycle by cycle; cycles kept for them
+
+
+def rates_table(names, Ts):
+    """How often the signals change, as counted in traces (one value per workload), and for the busy ones in which cycles."""
+    out = {"workloads": names, "rates": {x: [T["rates"].get(x, 0.0) for T in Ts] for x in sorted(set().union(*(T["rates"] for T in Ts)))}}
+    if not all(T.get("changed", (0,))[0] >= 64 for T in Ts):
+        return out
+    # some of the recorded cycles are enough: blocks of 64 of them, spread over the run, as many from every workload
+    each, cuts, sets, of = max(256, KEPT // len(names)) // 64, [], {}, {}
+    for T in Ts:
+        nb = T["changed"][0] // 64
+        cuts.append([k * nb // min(each, nb) for k in range(min(each, nb))])
+    for x in sorted(set().union(*(T["changed"][1] for T in Ts))):
+        s = k = 0
+        for T, cut in zip(Ts, cuts):
+            bits_ = T["changed"][1].get(x, 0)
+            for j in cut:
+                s |= (bits_ >> 64 * j & (1 << 64) - 1) << 64 * k
+                k += 1
+        if s:
+            of[x] = sets.setdefault(s, len(sets))
+    out.update(cycles=64 * sum(map(len, cuts)), sets=[f"{s:x}" for s in sets], changed=of)
+    return out
+
+
 def write_rates(design, names):
-    """How often the signals change, as counted in the traces `names` (one value per workload), in a file for the change
-    gate (gsplit.Split._rates). Returns its name."""
-    As = [pickle.load(open(trace_file(design, n), "rb"))["rates"] for n in names]
-    tab = {x: [A.get(x, 0.0) for A in As] for x in sorted(set().union(*As))}
-    text = json.dumps({"workloads": names, "rates": tab}, separators=(",", ":")).encode()
+    """The table of the traces `names` in a file for the change gate (gsplit.Split._rates). Returns its name."""
+    tab = rates_table(names, [pickle.load(open(trace_file(design, n), "rb")) for n in names])
+    text = json.dumps(tab, separators=(",", ":")).encode()
     f = f"rates_{hashlib.sha1(text).hexdigest()[:10]}.json.gz"
     path = os.path.join(out_dir(design), f)
     if not os.path.exists(path):

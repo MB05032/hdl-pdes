@@ -3982,10 +3982,11 @@ class Split:
         if self.trace:
             # HDLPDES_TRACE=FILE:START:LEN:PERIOD:COUNT (cycles): COUNT windows of LEN cycles, one every PERIOD cycles.
             # They serve four purposes in turn, so that no measurement disturbs another: the evals are recorded; every
-            # function of the gated models is timed; the changes of every variable are counted; the evals are logged and
-            # run again at the end of the window, this partition alone, with every function timed. Each partition writes
-            # FILE.<p>: function times and runs in the second and the fourth kind of window, change counts, and per recorded
-            # eval {time, kind | phase index << 8, TSC, TSC settling inputs, changed inputs, bitmap words, ...} (see _stepper)
+            # function of the gated models is timed; the changes of every variable are counted, and in which cycles; the evals
+            # are logged and run again at the end of the window, this partition alone, with every function timed. Each partition
+            # writes FILE.<p>: function times and runs in the second and the fourth kind of window, change counts, the number of
+            # cycles in the third kind and per variable one bit for each of them, and per recorded eval {time, kind | phase
+            # index << 8, TSC, TSC settling inputs, changed inputs, bitmap words, ...} (see _stepper)
             L += ['static std::string trf; static int64_t trs = 0, trl = 0, trp = 1, trn = 0;',
                   'static int64_t trWin(int64_t c) { c -= trs; return c >= 0 && c / trp < trn && c % trp < trl ? c / trp : -1; }',
                   'static void trInit() { const char* e = getenv("HDLPDES_TRACE"); if (!e) return; std::string s = e; size_t i = s.find(\':\');',
@@ -4781,12 +4782,19 @@ class Split:
                   '      R.__VgTime = 8 * i >= rk.size(); R.__VgAsk = rk[i] >> 1; if (rk[i] & 1) trFall(); else top.eval(); }',
                   '    for (size_t i = 0; i < ns; i++) { ht[i] += R.__VgAt[i]; hn[i] += R.__VgAn[i]; }',
                   '    nagain++; nbad += memcmp(R.__VgPorts() + n, re.data() + (R.__VgPorts() + n - (char*)&R), R.__VgArea - n) != 0;   // (the ports: already those of the next eval)',
-                  '    memcpy((void*)&R, re.data(), re.size()); }'] if gt else ['  void trLog(int64_t, char) {}']) + \
+                  '    memcpy((void*)&R, re.data(), re.size()); }',
+                  '  // which variables have changed in this cycle of the windows that count changes: one bit per cycle',
+                  '  std::vector<uint64_t> cb; std::vector<uint32_t> cn;',
+                  '  static int64_t trBits() { return (trn + 1) / 4 * trl; }',
+                  '  void trCycles(int64_t w) {',
+                  '    const auto& R = *top.rootp; const size_t n = std::size(R.__VgCh), m = (trBits() + 63) / 64;',
+                  '    cn.resize(n); cb.resize(n * m); const int64_t b = w / 4 * trl + (t / (2 * r[0]) - trs) % trp;',
+                  '    for (size_t i = 0; i < n; i++) if (cn[i] != R.__VgCh[i]) { cn[i] = R.__VgCh[i]; cb[i * m + b / 64] |= 1ull << (b % 64); } }'] if gt else ['  void trLog(int64_t, char) {}']) + \
                 ['  void trEv(int k) {',
                   '    const uint64_t b_ = __rdtsc(); trw = trf.empty() ? -1 : trWin(t / (2 * r[0])); trLog(trw, ' + ("char(2 * top.rootp->__VgAsk)" if gt else "0") + ');',
-                  '    const int w_ = trw < 0 ? -1 : trw % 4; const bool on = w_ == 0; if (!on) trw = -1;'] + \
+                  '    const int64_t trw_ = trw; const int w_ = trw < 0 ? -1 : trw % 4; const bool on = w_ == 0; if (!on) trw = -1;'] + \
                 ([f'    uint64_t bm[{max(1, nw)}] = {{}}; top.rootp->__VgTr = bm; top.rootp->__VgTime = on ? 2 : w_ == 1; top.rootp->__VgRt = w_ == 2; top.rootp->__VgIn = 0;'] if gt else []) + \
-                ['    const uint64_t a_ = __rdtsc(); top.eval(); const uint64_t d_ = __rdtsc() - a_;',
+                ['    const uint64_t a_ = __rdtsc(); top.eval(); const uint64_t d_ = __rdtsc() - a_;' + (' if (w_ == 2) trCycles(trw_);' if gt else ''),
                  '    if (on) { tb.push_back(t); tb.push_back(k | ph << 8); tb.push_back(d_); ' +
                  f'tb.push_back({"top.rootp->__VgIn" if gt else "0"}); tb.push_back(chg.size());',
                  f'      tb.push_back({2 * nw if gt else 0}); tb.insert(tb.end(), chg.begin(), chg.end());'] + \
@@ -4797,8 +4805,9 @@ class Split:
                  '    FILE* f = fopen((trf + "." + std::to_string(p)).c_str(), "wb"); if (!f) return;'] + \
                 (['    const auto& R = *top.rootp; const uint32_t ns = std::size(R.__VgAt), nr = std::size(R.__VgCh); fwrite(&ns, 4, 1, f); fwrite(&nr, 4, 1, f);',
                   '    fwrite(R.__VgAt, 8, ns, f); fwrite(R.__VgAn, 4, ns, f); ht.resize(ns); hn.resize(ns);',
-                  '    fwrite(ht.data(), 8, ns, f); fwrite(hn.data(), 4, ns, f); fwrite(R.__VgCh, 4, nr, f);']
-                 if gt else ['    const uint32_t ns[2] = {0, 0}; fwrite(ns, 4, 2, f);']) + \
+                  '    fwrite(ht.data(), 8, ns, f); fwrite(hn.data(), 4, ns, f); fwrite(R.__VgCh, 4, nr, f);',
+                  '    const uint32_t nb = trBits(); cb.resize(size_t(nr) * ((nb + 63) / 64)); fwrite(&nb, 4, 1, f); fwrite(cb.data(), 8, cb.size(), f);']
+                 if gt else ['    const uint32_t ns[3] = {0, 0, 0}; fwrite(ns, 4, 3, f);']) + \
                 ['    const uint64_t h_[4] = {stc, stn, trc, 0}; fwrite(h_, 8, 4, f);',
                  '    fwrite(tb.data(), 4, tb.size(), f); fclose(f); }']
         # init: constants, the start values of the other partitions (before the first eval: a clock that is high from the
@@ -5277,12 +5286,16 @@ class Split:
     def _rates(self, mn):
         """How often the signals of a partition model change, for the change gate: a function from the model's member names
         to {name: changes per cycle, one value per workload}. They come from the spec's "rates" file (JSON {"workloads":
-        [name], "rates": {signal name (signal_names): [changes per cycle]}}, gzipped), which tools/autosplit.py makes
-        from a trace of the unit-level split."""
+        [name], "rates": {signal name (signal_names): [changes per cycle]}, "cycles": number of recorded cycles, "sets":
+        [set of these cycles (hexadecimal, one bit each)], "changed": {signal name: the set in which it changed}}, gzipped),
+        which tools/autosplit.py makes from a trace of the unit-level split."""
         if not getattr(self, "ratefile", None):
             return None
         if not hasattr(self, "ratetab"):
-            self.ratetab = json.loads(gzip.open(self.ratefile).read())["rates"]
+            tab = json.loads(gzip.open(self.ratefile).read())
+            self.ratetab = tab["rates"]
+            sets = [int(x, 16) for x in tab.get("sets", ())]
+            self.sigtab = tab.get("cycles", 0), {x: sets[i] for x, i in tab.get("changed", {}).items()}
         fs = [self.signal_names(p) for p in range(self.k) if self.cls[p] == mn]
 
         def of(names):
@@ -5292,6 +5305,20 @@ class Split:
                 if rs:                           # (partitions that share a model: the largest)
                     out[x] = tuple(map(max, zip(*rs)))
             return out
+
+        def changed(names):                      # (number of recorded cycles, {name: those in which it changed, one bit each})
+            n, tab = self.sigtab
+            out = {}
+            for x in names:
+                s = 0
+                for f in fs:
+                    z = f(x)
+                    if z:
+                        s |= tab.get(z if z in self.ratetab else whole_name(z), 0)
+                if s:
+                    out[x] = s
+            return n, out
+        of.changed = changed if self.sigtab[0] else None
         return of
 
     def _gated(self):
