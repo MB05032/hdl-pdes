@@ -189,7 +189,7 @@ def testbench(design, evals=2):
     """C++ testbench: argv = cycles seed po_file|- ratio0 ratio1 ... (one per clock). The model is evaluated once per clock
     edge. Data inputs change right after their clock has fallen: evals=2 evaluates the edge before that, evals=1 both together
     (if no other clock rises), which is the same if nothing samples an input at that moment (see build; $HDLPDES_EVALS=1 or 2
-    overrules it)."""
+    overrules it). $HDLPDES_WARM=N: the time, and the number of cycles printed with it, count from cycle N on."""
     ins, outs, clocks, reset = ports(design)
     K = max(len(clocks), 1)
     L = ['#include <algorithm>', '#include <chrono>', '#include <cstdio>', '#include <cstdlib>', '#include <cstdint>',
@@ -216,9 +216,11 @@ def testbench(design, evals=2):
          f'  const bool two = getenv("HDLPDES_EVALS") ? atoi(getenv("HDLPDES_EVALS")) == 2 : {"true" if evals == 2 else "false"};',
          '  VerilatedContext ctx;',
          f'  V{design} top{{&ctx}};',
+         '  uint64_t warm = getenv("HDLPDES_WARM") && !po ? strtoull(getenv("HDLPDES_WARM"), 0, 10) : 0; if (warm >= cycles) warm = 0;',
          '  auto t0 = std::chrono::steady_clock::now();',
-         '  const uint64_t T = cycles * 2 * r[0];',
+         '  const uint64_t T = cycles * 2 * r[0], tw = warm ? warm * 2 * r[0] : ~0ull;',
          f'  for (uint64_t t = 0; t < T; t = {"n[0]" if K == 1 else "std::min({" + ", ".join(f"n[{c}]" for c in range(K)) + "})"}) {{']
+    L.append('    if (t == tw) t0 = std::chrono::steady_clock::now();')
     for c in range(K):
         L.append(f'    const bool e{c} = t == n[{c}]; if (e{c}) {{ h[{c}]++; n[{c}] += r[{c}]; }}')
         L.append(f'    const bool up{c} = e{c} && (h[{c}] & 1), down{c} = e{c} && !(h[{c}] & 1);')
@@ -261,7 +263,7 @@ def testbench(design, evals=2):
         base += w
     L += ['    top.eval();', '  }',
           '  double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();',
-          '  printf("{\\"cycles\\": %llu, \\"wall_sec\\": %.6f}\\n", (unsigned long long)cycles, s);',
+          '  printf("{\\"cycles\\": %llu, \\"wall_sec\\": %.6f}\\n", (unsigned long long)(cycles - warm), s);',
           '  if (po) fclose(po);',
           '#ifdef HDLPDES_STATE',
           '  if (const char* e = getenv("HDLPDES_STATE")) { FILE* f = fopen(e, "w"); fputs("=\\n", f); hdlpdes_state(top.rootp, f); fclose(f); }',
@@ -332,6 +334,21 @@ def run(exe, cycles, seed=1, po=None, ratios=()):
     return json.loads(out.strip().splitlines()[-1])
 
 
+def agree(walls, within=0.01):
+    """Whether the two fastest of these runs took the same time. What disturbs a run makes it slower, so then neither was
+    disturbed, and another run adds nothing."""
+    v = sorted(walls)[:2]
+    return len(v) == 2 and v[1] <= (1 + within) * v[0]
+
+
+def repeat(run, most):
+    """The results of run(), until two of them agree or there are `most`."""
+    res = []
+    while len(res) < most and not agree([r["wall_sec"] for r in res]):
+        res.append(run())
+    return res
+
+
 def xcheck(design, cycles, seed, ratios=""):
     exe = build(design, 1)
     with tempfile.TemporaryDirectory() as td:
@@ -356,7 +373,7 @@ def bench(design, threads, target, reps, ratios=""):
     cycles = max(2000, int(target * 2000 / max(probe["wall_sec"], 1e-6)))
     for t in threads:
         exe = build(design, t)
-        walls = [run(exe, cycles, ratios=ra)["wall_sec"] for _ in range(reps)]
+        walls = [r["wall_sec"] for r in repeat(lambda: run(exe, cycles, ratios=ra), reps)]
         res.append({"design": design, "threads": t, "cycles": cycles, "wall": statistics.median(walls),
                     "walls": walls, "cycles_per_sec": cycles / statistics.median(walls)})
     return res
@@ -370,7 +387,7 @@ def main():
     ap.add_argument("seed", nargs="?", type=int, default=1)
     ap.add_argument("--threads", default="1,4")
     ap.add_argument("--target-sec", type=float, default=0.5)
-    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--reps", type=int, default=3, help="at most so many runs each; no more once two agree within 1%% (default 3)")
     ap.add_argument("--out")
     ap.add_argument("--clock-ratio", default="", help="e.g. clk=2,clk_d1=3 (as for hdlpdes)")
     a = ap.parse_args()

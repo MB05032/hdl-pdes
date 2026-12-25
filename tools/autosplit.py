@@ -1676,7 +1676,7 @@ def main():
     ap.add_argument("--slack", type=float, default=0.07, help="search: build candidates replayed up to this much slower than the best measured split")
     ap.add_argument("--fresh", action="store_true", help="search: ignore earlier measurements")
     ap.add_argument("--coarse", action="store_true", help="compile: also a variant with whole subtrees as units")
-    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--again", action="store_true", help="measure: also what was measured before")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--cycles", type=int, default=0, help="check: cycles to compare (default: to the end of the window)")

@@ -5677,14 +5677,14 @@ def bench(sp, threads, target, reps, ratios, mono=True):
                      "threads": th, "cycles": cycles, "wall": w, "cycles_per_sec": cycles / w,
                      "messages": res[0].get("messages"), "ratios": ratios})
     if mono:
-        row("verilator", 1, [vr.run(m1, cycles, ratios=ra) for _ in range(reps)])
+        row("verilator", 1, vr.repeat(lambda: vr.run(m1, cycles, ratios=ra), reps))
         for th in threads:
             if th > 1:
                 m = vr.build(sp.design, th)
-                row("verilator", th, [vr.run(m, cycles, ratios=ra) for _ in range(reps)])
+                row("verilator", th, vr.repeat(lambda: vr.run(m, cycles, ratios=ra), reps))
     for th in threads:
         if th <= sp.k:
-            row("gsplit", th, [run(exe, cycles, threads=th, ratios=ra) for _ in range(reps)])
+            row("gsplit", th, vr.repeat(lambda: run(exe, cycles, threads=th, ratios=ra), reps))
     base = rows[0]["cycles_per_sec"] if mono else None
     for r in rows:
         r["speedup_vs_verilator1"] = r["cycles_per_sec"] / base if mono else None
@@ -5700,7 +5700,7 @@ def main():
     ap.add_argument("seed", nargs="?", type=int, default=1)
     ap.add_argument("--threads", default=None)
     ap.add_argument("--target-sec", type=float, default=0.7)
-    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--reps", type=int, default=3, help="bench: at most so many runs each; no more once two agree within 1%% (default 3)")
     ap.add_argument("--clock-ratio", default="")
     ap.add_argument("--tag")
     ap.add_argument("--no-replicate", action="store_true", help="rtl flow: keep glue where the partition put it")
