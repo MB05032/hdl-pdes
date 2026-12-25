@@ -718,7 +718,7 @@ class Unsupported(SystemExit):
 
 def of_ports(f):
     """For functions about the ports of a module. In the module of a unit nothing changes from round to round: what they found out
-    about it stays (Split.known, see _flatten)."""
+    about it stays (Split.known, see _flatten). So they must not look at anything outside of the module, except self.exact_resets."""
     name = f.__name__
 
     @functools.wraps(f)
@@ -1447,6 +1447,13 @@ class Split:
                 return str((k[0], sorted(map(str, k[1]))))
             return str(k)
         lab = collections.defaultdict(dict)       # driver key -> connection index -> label
+        after, keyof = {}, {}
+
+        def phase(a, P):
+            "The phase after those of the boundary ports that partition a's input P comes from (None: there are none)."
+            if (a, P) not in after:
+                after[(a, P)] = max(((x[0], x[1] + 1) for q in self._insrc(a, P) for x in [self.port_phase.get(q, (0, 0))]), default=None)
+            return after[(a, P)]
         for (a, pn), sup in sorted(self.support.items()):
             if not any(it[0] in ("bnd", "ckbnd") for it in sup):
                 continue
@@ -1461,21 +1468,21 @@ class Split:
                     continue
                 # key: the phase the bit would have on its own (from the phases of the
                 # boundary inputs it follows combinationally), and its other support
-                ph, other = None, set()
-                for it in self._netsup(mod, x, 1):
-                    if it[0] == "rst":
-                        continue
-                    srcs = self._insrc(a, it[1]) if it[0] == "in" else []
-                    if srcs:
-                        for q in srcs:
-                            pp = self.port_phase.get(q, (0, 0))
-                            ph = max(ph or pp, (pp[0], pp[1] + 1))
-                    else:
-                        other.add((it[0], pname(it[1])) + tuple(it[2:]))
-                key = (ph, frozenset(other))
+                s = self._netsup(mod, x, 1)       # (many bits share one)
+                if (a, id(s)) not in keyof:
+                    ph, other = None, set()
+                    for it in s:
+                        if it[0] == "rst":
+                            continue
+                        q = phase(a, it[1]) if it[0] == "in" else None
+                        if q:
+                            ph = max(ph or q, q)
+                        else:
+                            other.add((it[0], pname(it[1])) + tuple(it[2:]))
+                    keyof[(a, id(s))] = (ph, frozenset(other)), s
                 cn, opn = drv[x]
                 v = M["cells"][cn]["connections"][opn]
-                sig.append((key, f"{cn}|{opn}", v.index(x)))
+                sig.append((keyof[(a, id(s))][0], f"{cn}|{opn}", v.index(x)))
             keys = {k for k, _, _ in sig}
             if len(keys) > 8:      # too fine: by phase alone
                 sig = [(k[0], d, i) for k, d, i in sig]
@@ -1957,18 +1964,22 @@ class Split:
         memo = ("sampled", mn, frozenset(cps))
         if memo in self._cdmemo:
             return self._cdmemo[memo]
-        M, drv, inbit = self._modinfo(mn)
-        rd = collections.defaultdict(list)
-        for cn, c in M["cells"].items():
-            t = c["type"]
-            dirs = ({q: v["direction"] for q, v in self.post["modules"][t]["ports"].items()}
-                    if t in self.post["modules"] else c.get("port_directions", {}))
-            for pn, d in dirs.items():
-                if d != "output":
-                    for x in c["connections"].get(pn, []):
-                        if isinstance(x, int):
-                            rd[x].append((cn, pn))
-        out = set()
+        M = self.post["modules"][mn]
+        if self._cdmemo.get(("readers",), [None])[0] != mn:       # (one partition is asked about after the other)
+            self._cdmemo[("readers",)] = [None]
+            rd = collections.defaultdict(list)
+            for cn, c in M["cells"].items():
+                t = c["type"]
+                dirs = ({q: v["direction"] for q, v in self.post["modules"][t]["ports"].items()}
+                        if t in self.post["modules"] else c.get("port_directions", {}))
+                for pn, d in dirs.items():
+                    if d != "output":
+                        e = (cn, pn)
+                        for x in c["connections"].get(pn, []):
+                            if isinstance(x, int):
+                                rd[x].append(e)
+            self._cdmemo[("readers",)] = [mn, rd]
+        rd = self._cdmemo[("readers",)][1]
         stk = [x for P in cps for x in M["ports"][P]["bits"] if isinstance(x, int)]
         seen, ckin, clocked = set(), collections.defaultdict(set), []
         while stk:                                   # forward along the clock paths
@@ -1983,15 +1994,13 @@ class Split:
                     if pn in self._ckports(t):
                         clocked.append(cn)
                         ckin[cn].add(pn)
-                    for op, v in self.post["modules"][t]["ports"].items():
-                        if v["direction"] == "output" and any(
-                                it[0] in ("in", "clk") and pname(it[1]) == pn for it in self._modsup(t, op)):
-                            stk += [y for y in c["connections"].get(op, []) if isinstance(y, int)]
+                    stk += [y for op in self._outof(t, pn) for y in c["connections"].get(op, []) if isinstance(y, int)]
                 elif t in SEQ_TYPES:
                     clocked.append(cn)
                 else:
                     stk += [y for op, d in c.get("port_directions", {}).items() if d == "output"
                             for y in c["connections"][op] if isinstance(y, int)]
+        data = {}
         for cn in dict.fromkeys(clocked):
             c = M["cells"][cn]
             t, con = c["type"], c["connections"]
@@ -2007,14 +2016,20 @@ class Split:
                 sk = {"CLK", "WR_CLK", "RD_CLK"} | ({"EN"} if t in ("$dlatch", "$adlatch") else set())
                 bits = [y for pn, d in c.get("port_directions", {}).items() if d == "input" and pn not in sk
                         for y in con.get(pn, [])]
-            for y in bits:
-                if isinstance(y, int):
-                    out |= {pname(it[1]) for it in self._netsup(mn, y, 0) if it[0] in ("in", "rst")}
+            data.update(dict.fromkeys(bits))
+        sup = {id(s): s for y in data if isinstance(y, int) for s in [self._netsup(mn, y, 0)]}       # (many nets share one)
+        out = {pname(it[1]) for it in set().union(*sup.values()) if it[0] in ("in", "rst")}
         for cks, D in self._regshut(mn):
             if not cks.isdisjoint(cps):
                 out |= {pname(it[1]) for it in D if it[0] in ("in", "rst")}
         self._cdmemo[memo] = out
         return out
+
+    @of_ports
+    def _outof(self, m, port):
+        "Output ports of module m that change with its input port, at once or at its edges."
+        return [op for op, v in self.post["modules"][m]["ports"].items() if v["direction"] == "output"
+                and any(it[0] in ("in", "clk") and pname(it[1]) == port for it in self._modsup(m, op))]
 
     def _regshut(self, m):
         """The latches in module m and below that registers close (the enable of a clock gate behind a divider, say): [(input
@@ -3550,9 +3565,15 @@ class Split:
         M = self.post["modules"][m]
         res = collections.defaultdict(set)
 
+        names = {}                               # support (many nets share one) -> the ports in it
+
         def ins(bits):
-            return {pname(it[1]) for y in bits if isinstance(y, int)
-                    for it in self._netsup(m, y, 0) if it[0] == "in"}
+            out = set()
+            for s in {id(s): s for y in bits if isinstance(y, int) for s in [self._netsup(m, y, 0)]}.values():
+                if id(s) not in names:
+                    names[id(s)] = s, {pname(it[1]) for it in s if it[0] == "in"}
+                out |= names[id(s)][1]
+            return out
 
         def add(ckitems, bits):
             d = ins(bits)
