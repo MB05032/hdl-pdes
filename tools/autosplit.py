@@ -52,6 +52,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["HDLPDES_NBAGATE"] = "1"              # all builds are change-gated (gsplit reads this when it is loaded)
 import costs  # noqa: E402
 import gsplit  # noqa: E402
+from gsplit import write_if_changed  # noqa: E402
 import verilator_ref as vr  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -78,12 +79,6 @@ def out_dir(design):
     d = os.path.join(OUT, design + vr.vtag())   # (each Verilator version: its own costs, its own splits)
     os.makedirs(d, exist_ok=True)
     return d
-
-
-def write_if_changed(path, text):
-    if not os.path.exists(path) or open(path).read() != text:
-        open(path, "w").write(text)
-    return path
 
 
 # ------------------------------------------------------------------------------ units

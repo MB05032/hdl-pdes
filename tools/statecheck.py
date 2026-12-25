@@ -158,12 +158,15 @@ def link(out, main, tables, dirs, libs):
     """Links a simulator with tables, if one of its parts is new."""
     if gsplit.fresh(out, [main] + tables + libs):
         return
-    inc = [x for d in dirs + [gsplit.VINC, os.path.join(gsplit.VINC, "vltstd")] for x in ("-I", d)]
+    inc = [x for d in dirs for x in ("-I", d)]
     objs = []
-    for f in tables:
+    for f, lib in zip(tables, libs):             # (each belongs to a model: its headers are as old as its library)
         objs.append(f[:-4] + ".o")
-        gsplit.sh(["g++", "-std=c++20", "-O0", "-w", "-I", os.path.dirname(f), "-c", f, "-o", objs[-1]] + inc)
-    gsplit.sh(["g++", "-std=c++20", "-w", *vr.CFLAGS.split(), "-pthread", "-DHDLPDES_STATE", main, "-o", out] + inc + objs + libs + ["-latomic"])
+        if not gsplit.fresh(objs[-1], [f, lib]):
+            gsplit.sh(["g++", *gsplit.library("-O0")[0], "-w", "-I", os.path.dirname(f), "-c", f, "-o", objs[-1]] + inc)
+    flags, vobjs = gsplit.library(vr.CFLAGS)
+    gsplit.sh(["g++", *flags, "-w", "-DHDLPDES_STATE", main, "-o", out + ".new"] + inc + objs + libs + vobjs + ["-latomic"])
+    os.replace(out + ".new", out)
 
 
 def dump(cmd, path):
@@ -191,7 +194,7 @@ def compare(sp, cycles, seed, ratios, threads):
         return x[len(top):] if x.startswith(top) else x
     f, names = table(d, sp.design, "hdlpdes_state", lambda x: regs.memory(of(x)) or regs.of(of(x), "__DOT__" not in x))
     exe = os.path.join(d, "Vstate")
-    link(exe, os.path.join(d, "tb.cpp"), [f], [d], [os.path.join(d, f"V{sp.design}__ALL.a")] + [os.path.join(d, x) for x in ("verilated.o", "verilated_threads.o") if os.path.exists(os.path.join(d, x))])
+    link(exe, os.path.join(d, "tb.cpp"), [f], [d], [os.path.join(d, f"V{sp.design}__ALL.a")])
     ref, bit = dict(zip(map(of, names), dump([exe, str(cycles), str(seed), "-"] + ra, os.path.join(d, "state.txt"))[0])), {}
     for x, v in ref.items():
         if "#" not in v and not regs.memory(x):
@@ -217,8 +220,7 @@ def compare(sp, cycles, seed, ratios, threads):
         tabs.append(f)
     dirs = [os.path.join(sp.dir, f"obj_{mn}") for mn in var]
     exe = os.path.join(sp.dir, "Vstate")
-    link(exe, os.path.join(sp.dir, "runtime.cpp"), tabs, dirs, [os.path.join(sp.dir, f"obj_{mn}", f"V{mn}__ALL.a") for mn in var] +
-         [os.path.join(sp.dir, "vlrt", x) for x in ("verilated.o", "verilated_threads.o")])
+    link(exe, os.path.join(sp.dir, "runtime.cpp"), tabs, dirs, [os.path.join(sp.dir, f"obj_{mn}", f"V{mn}__ALL.a") for mn in var])
     seen, names, more, bad = set(), set(), 0, {}
     for p, vals in enumerate(dump([exe, str(cycles), str(seed), "-", str(threads)] + ra, os.path.join(sp.dir, "state.txt"))):
         for x, v in zip(var[sp.cls[p]], vals):

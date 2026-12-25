@@ -183,6 +183,48 @@ def sh(cmd, **kw):
     return r.stdout
 
 
+def write_if_changed(path, text):
+    if not os.path.exists(path) or open(path).read() != text:
+        open(path, "w").write(text)
+    return path
+
+
+HEADERS = [f"#include <{x}>" for x in ("atomic", "chrono", "cstdio", "cstdlib", "cstdint", "cstring", "string", "thread", "vector", "immintrin.h", "verilated.h",
+                                       "sys/socket.h", "netinet/in.h", "netinet/tcp.h", "arpa/inet.h", "unistd.h", "poll.h", "sys/wait.h", "array",
+                                       "algorithm", "numeric")]
+
+
+_LIBRARY = {}
+
+
+def library(cflags):
+    """What is the same in all splits that are compiled with these flags, made once: Verilator's library, and a precompiled header
+    (reading HEADERS takes longer than compiling the rest of a small runtime). Returns (compiler arguments, objects to link)."""
+    if cflags not in _LIBRARY:
+        flags, inc = ["-std=c++20", *cflags.split(), "-pthread"], ["-I", VINC, "-I", os.path.join(VINC, "vltstd")]
+        h = hashlib.sha1("\n".join(flags + inc + HEADERS + [subprocess.run(["g++", "-v"], capture_output=True, text=True).stderr]).encode())
+        for f in sorted(x for x in os.listdir(VINC) if x.endswith((".h", ".cpp"))):
+            h.update(open(os.path.join(VINC, f), "rb").read())
+        d = os.path.join(ROOT, "build", "vlrt", h.hexdigest()[:12])
+        src = ("verilated.cpp", "verilated_threads.cpp")
+        if not os.path.exists(d):
+            t = f"{d}.{os.getpid()}"
+            os.makedirs(t)
+            try:
+                open(os.path.join(t, "runtime.h"), "w").write("\n".join(HEADERS) + "\n")
+                sh(["g++", *flags, *inc, "-x", "c++-header", "runtime.h", "-o", "runtime.h.gch"], cwd=t)
+                for x in src:
+                    sh(["g++", *flags[:2], *inc, "-c", os.path.join(VINC, x)], cwd=t)
+                os.rename(t, d)
+            except OSError:
+                if not os.path.exists(d):        # (or somebody else has made it in the meantime)
+                    raise
+            finally:
+                shutil.rmtree(t, ignore_errors=True)
+        _LIBRARY[cflags] = [*flags, *inc, "-include", os.path.join(d, "runtime.h")], [os.path.join(d, x[:-3] + "o") for x in src]
+    return _LIBRARY[cflags]
+
+
 def prepare(design):
     """Yosys word-level JSON of the design, checked against the shipped netlist."""
     d = os.path.join(BUILD, design)
@@ -3842,12 +3884,7 @@ class Split:
         """C++ runtime: one resumable stepper per partition, threads round-robin over them."""
         K = len(self.clocks)
         k = self.k
-        L = ['#include <atomic>', '#include <chrono>', '#include <cstdio>', '#include <cstdlib>',
-             '#include <cstdint>', '#include <cstring>', '#include <string>', '#include <thread>',
-             '#include <vector>', '#include <immintrin.h>', '#include "verilated.h"',
-             '#include <sys/socket.h>', '#include <netinet/in.h>', '#include <netinet/tcp.h>',
-             '#include <arpa/inet.h>', '#include <unistd.h>', '#include <poll.h>', '#include <sys/wait.h>',
-             '#include <array>', '#include <algorithm>', '#include <numeric>']
+        L = list(HEADERS)
         for mn in self.vfiles:
             L.append(f'#include "V{mn}.h"')
             L.append(f'#include "V{mn}___024root.h"')
@@ -5412,22 +5449,17 @@ class Split:
         if os.environ.get("HDLPDES_NO_SKIPFALL") is None:
             for p, mn in self.cls.items():
                 self.skipfall[p] = self._skip_fall(p, os.path.join(self.dir, f"obj_{mn}"))
-        cpp = os.path.join(self.dir, "runtime.cpp")
-        open(cpp, "w").write(self.runtime())
-        rt = os.path.join(self.dir, "vlrt")
-        os.makedirs(rt, exist_ok=True)
-        inc = ["-I", VINC, "-I", os.path.join(VINC, "vltstd")]
-        vobjs = []
-        for src in ("verilated.cpp", "verilated_threads.cpp"):
-            o = os.path.join(rt, src.replace(".cpp", ".o"))
-            if not os.path.exists(o):
-                sh(["g++", "-std=c++20", CFLAGS.split()[0], "-c", os.path.join(VINC, src), "-o", o] + inc)
-            vobjs.append(o)
-        cmd = ["g++", "-std=c++20", *CFLAGS.split(), "-pthread", cpp, "-o", exe] + inc
+        flags, vobjs = library(CFLAGS)
+        # (every run begins with an analysis, which writes all its files again: mostly the same ones)
+        cpp, new = write_if_changed(os.path.join(self.dir, "runtime.cpp"), f"// {' '.join(flags)}\n{self.runtime()}"), exe + ".new"
+        if fresh(exe, [cpp, *vobjs, *(a for _, a in objs)]):
+            return exe
+        cmd = ["g++", *flags, cpp, "-o", new]
         for md, _ in objs:
             cmd += ["-I", md]
         cmd += [a for _, a in objs] + vobjs + ["-latomic"]
         sh(cmd)
+        os.replace(new, exe)
         return exe
 
 
