@@ -517,6 +517,7 @@ python3 tools/gsplit.py info   mdsoc_2x2 partan:hier:4          # partitions, ch
 python3 tools/gsplit.py xcheck mdsoc_2x2 partan:hier:4 2000 --threads 1,4
 python3 tools/gsplit.py bench  systolic16 'partan:band:row\[(\d+)\]:4' --threads 1,2,4
 python3 tools/test.py --split                                   # regression list (--gated, --auto, --random: see there)
+python3 tools/test.py --split --gated --only 'clksoc|clkgate'   # some of its cases
 python3 tools/fuzz.py 1:20                                      # random designs, cut at random
 ```
 
@@ -599,7 +600,7 @@ Most options are environment variables, read when the split is generated or when
 | `HDLPDES_EVALS=1`, `2` | monolithic Verilator: evaluate a falling clock edge and the data inputs that change with it together or one after the other. Default: together, if the model is triggered by rising edges of input clocks only |
 | `HDLPDES_PROF=1` | per-partition eval cost, evals per cycle, idle time, per-channel message and change counts |
 | `HDLPDES_PROCS=a,b,…` | map partitions to processes connected over TCP |
-| `HDLPDES_CPUS=N` | run time: other programs run beside this one, only N CPUs are left for it. A run with more threads than that (or than the CPUs it is bound to) lets waiting threads give up their CPU instead of spinning |
+| `HDLPDES_CPUS=N` | other programs run beside this one, only N CPUs are left for it: `gsplit.py` compiles with N processes. A run with more threads than that (or than the CPUs it is bound to) lets waiting threads give up their CPU instead of spinning |
 | `HDLPDES_OPT=1` (`_OPT_D`, `_OPT_MAXSTATE`) | optimistic execution with checkpoint and rollback |
 | `HDLPDES_DEFER=1` | apply rising-edge-only inputs just before the next rising edge |
 | `HDLPDES_PRUNE_LOOPBACKS=1` | drop loopbacks that no same-step sampler needs (kept by default) |

@@ -5567,7 +5567,7 @@ class Split:
             open(stamp, "w").write(key)
             return md, lib
         # many small partitions build side by side; a few large ones one after the other (memory)
-        ncpu = len(os.sched_getaffinity(0))
+        ncpu = min(len(os.sched_getaffinity(0)), int(os.environ.get("HDLPDES_CPUS", 1024)))
         nw = int(os.environ.get("HDLPDES_JOBS", ncpu if len(self.vfiles) > 8 else 1))
         with concurrent.futures.ThreadPoolExecutor(nw) as ex:
             objs = [f.result() for f in [ex.submit(one, mn, vf, max(1, ncpu // nw)) for mn, vf in self.vfiles.items()]]

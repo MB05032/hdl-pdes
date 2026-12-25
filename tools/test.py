@@ -13,7 +13,14 @@ that changes its mode every few evals (5) and is checked after every eval (HDLPD
 --random runs tools/fuzz.py: random designs, cut at random, with all settings of the gate.
 
 --auto partitions small designs automatically (tools/autosplit.py run: trace, search, build,
-measure) and compares the results with monolithic Verilator."""
+measure) and compares the results with monolithic Verilator.
+
+The cases of --split and --random run side by side, one per CPU (--jobs N: N of them), so any number of CPUs will do. The sweep
+is a test of src/ and the netlists. It takes all CPUs for itself, and is left out if it has passed with the same binary, netlists
+and configurations before (--sweep runs it anyway). --only RE: the cases whose name matches, without the sweep."""
+import concurrent.futures
+import hashlib
+import inspect
 import itertools
 import json
 import os
@@ -121,8 +128,8 @@ def seq(design, extra):
     return json.loads(out.stdout.strip().splitlines()[-1])["seq"]
 
 
-def main():
-    quick = "--quick" in sys.argv
+def sweep(quick):
+    """The Time Warp configurations; returns the number of failures."""
     designs = DESIGNS[:2] if quick else DESIGNS
     rtl = RTL_DESIGNS[2:4] + RTL_DESIGNS[-1:] if quick else RTL_DESIGNS
     fails = 0
@@ -153,57 +160,120 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {d:17s} t={t} lps={l} {p:10s} {c:10s} {dl:6s} w={w} "
               f"{' '.join(extra):34s} {info}",
               flush=True)
+    return fails
+
+
+def sweep_key(quick):
+    """What the sweep depends on: the simulator, the netlists, and its lists and functions here."""
+    h = hashlib.sha1(json.dumps([quick, DESIGNS, RTL_DESIGNS, DESIGN_ARGS, CONFIGS, RTL_EXTRA, inspect.getsource(sweep), inspect.getsource(seq)]).encode())
+    for f in [BIN] + [os.path.join(NL, d + ".net") for d in DESIGNS + RTL_DESIGNS]:
+        h.update(open(f, "rb").read())
+    return h.hexdigest()
+
+
+def tool(script, *args, env=None):
+    return subprocess.run([sys.executable, os.path.join(ROOT, "tools", script), *args], capture_output=True, text=True, env=dict(os.environ, **(env or {})))
+
+
+def compared(kind, name, out, note=""):
+    """(ok, line) for each comparison with monolithic Verilator that a run reports."""
+    lines = [l for l in out.stdout.splitlines() if "monolithic" in l or "registers and memories compared" in l]
+    return [(out.returncode == 0 and ("MATCH" in l or "all equal" in l), f"{kind} {l}{note}")
+            for l in lines or [f"{name}: {(out.stdout + out.stderr).strip().splitlines()[-1:]}"]]
+
+
+def split_run(d, n, th, r):
+    out = tool("split_run.py", "xcheck", d, str(n), "--threads", th, *(["--clock-ratio", r] if r else []))
+    return [(out.returncode == 0 and "MATCH" in l, f"split  {l}") for l in out.stdout.strip().splitlines() or [f"{d}: error {out.stderr[-300:]}"]]
+
+
+def gsplit(d, part, n, th, r, env, g):
+    env = {**env, **({"HDLPDES_NBAGATE": g} if g else {}), **({"HDLPDES_GATECHECK": "1"} if g == "5" else {})}
+    return compared("gsplit", f"{d} {part}", tool("gsplit.py", "xcheck", d, part, str(n), "--threads", th, "--state", *(["--clock-ratio", r] if r else []), env=env),
+                    " (gate mode 5)" if g == "5" else "")
+
+
+def reported():
+    """Without HDLPDES_EXACT_RESETS, a reset in mid-run comes one clock edge late: the run has to say so."""
+    ok = "another partition asserted a reset" in tool("gsplit.py", "xcheck", "softrst", "inst:designs/specs/softrst_3.json", "3000", "--threads", "1").stdout
+    return [(ok, f"gsplit softrst: a reset in mid-run is {'' if ok else 'NOT '}reported")]
+
+
+def unneeded():
+    """What follows a reset that ends at a falling edge changes at rising edges only."""
+    got = re.findall(r"p2 -> p1: .*changes on (.*)", tool("gsplit.py", "xcheck", "negclk", "inst:designs/specs/negclk_3.json", "100", "--threads", "1").stdout)
+    ok = len(got) == 1 and "↓" not in got[0]
+    return [(ok, f"gsplit negclk: {'no' if ok else 'UNNEEDED'} messages at falling edges")]
+
+
+def fuzz(seed, more):
+    out = tool("fuzz.py", str(seed), "--jobs", "1", *more)
+    line = next((x for x in out.stdout.splitlines() if x.startswith(("EQUAL", "refused", "FAIL"))), f"FAIL {seed}: no result: {out.stderr[-300:]}")
+    return [(out.returncode == 0 and not line.startswith("FAIL"), f"random {line}")]
+
+
+def auto(d, w, r, k):
+    return compared("auto  ", d, tool("autosplit.py", "run", d, "--window", w, "--parts", k, "--tag", "_test", "--rounds", "2", "--effort", "10", "--top", "1",
+                                      "--reps", "1", *(["--clock-ratio", r] if r else [])))
+
+
+def cases():
+    """[(name, what it shares its build directories with, function that returns [(ok, line)])]"""
+    C = []
     if "--split" in sys.argv:
-        for d, n, th, r in SPLIT:
-            out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "split_run.py"), "xcheck", d,
-                                  str(n), "--threads", th] + (["--clock-ratio", r] if r else []),
-                                 capture_output=True, text=True)
-            for line in (out.stdout.strip().splitlines() or [f"{d}: error {out.stderr[-300:]}"]):
-                ok = out.returncode == 0 and "MATCH" in line
-                fails += not ok
-                print(f"{'PASS' if ok else 'FAIL'}  split  {line}", flush=True)
-    if "--split" in sys.argv:
+        C += [(f"split {d}", d, lambda c=c: split_run(*c)) for c in SPLIT for d in c[:1]]
         for (d, part, n, th, r, *more), g in itertools.product(GSPLIT, ("1", "5") if "--gated" in sys.argv else ("",)):
-            env = dict(os.environ, **(more[0] if more else {}), **({"HDLPDES_NBAGATE": g} if g else {}), **({"HDLPDES_GATECHECK": "1"} if g == "5" else {}))
-            out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsplit.py"), "xcheck", d, part,
-                                  str(n), "--threads", th, "--state"] + (["--clock-ratio", r] if r else []),
-                                 capture_output=True, text=True, env=env)
-            lines = [l for l in out.stdout.splitlines() if "monolithic" in l or "registers and memories compared" in l]
-            for line in lines or [f"{d} {part}: {(out.stdout + out.stderr).strip().splitlines()[-1:]}"]:
-                ok = out.returncode == 0 and ("MATCH" in line or "all equal" in line)
-                fails += not ok
-                print(f"{'PASS' if ok else 'FAIL'}  gsplit {line}{' (gate mode 5)' if g == '5' else ''}", flush=True)
-        # without HDLPDES_EXACT_RESETS, a reset in mid-run comes one clock edge late: the run has to say so
-        out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsplit.py"), "xcheck", "softrst",
-                              "inst:designs/specs/softrst_3.json", "3000", "--threads", "1"], capture_output=True, text=True)
-        ok = "another partition asserted a reset" in out.stdout
-        fails += not ok
-        print(f"{'PASS' if ok else 'FAIL'}  gsplit softrst: a reset in mid-run is {'' if ok else 'NOT '}reported", flush=True)
-        # what follows a reset that ends at a falling edge changes at rising edges only
-        out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsplit.py"), "xcheck", "negclk",
-                              "inst:designs/specs/negclk_3.json", "100", "--threads", "1"], capture_output=True, text=True)
-        got = re.findall(r"p2 -> p1: .*changes on (.*)", out.stdout)
-        ok = len(got) == 1 and "↓" not in got[0]
-        fails += not ok
-        print(f"{'PASS' if ok else 'FAIL'}  gsplit negclk: {'no' if ok else 'UNNEEDED'} messages at falling edges", flush=True)
+            C.append((f"gsplit {d} {part}" + f" gate {g}" * bool(g), d, lambda a=(d, part, n, th, r, more[0] if more else {}, g): gsplit(*a)))
+        C += [("gsplit softrst reported", "softrst", reported), ("gsplit negclk unneeded", "negclk", unneeded)]
     for args in RANDOM if "--random" in sys.argv else ():
-        out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "fuzz.py"), *args.split()], capture_output=True, text=True)
-        lines = out.stdout.strip().splitlines()
-        bad = [x for x in lines if x.startswith("FAIL")] or ([f"no result: {out.stderr[-300:]}"] if out.returncode or not lines else [])
-        for line in bad + [x for x in lines if x.startswith("refused")]:
-            print(f"{'FAIL' if line in bad else '    '}  random {line}", flush=True)
-        fails += len(bad)
-        print(f"{'FAIL' if bad else 'PASS'}  {sum(x.startswith('EQUAL') for x in lines)} random designs equal ({args})", flush=True)
-    if "--auto" in sys.argv:
-        for d, w, r, k in AUTO:
-            out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "autosplit.py"), "run", d, "--window", w, "--parts", k, "--tag", "_test",
-                                  "--rounds", "2", "--effort", "10", "--top", "1", "--reps", "1"] + (["--clock-ratio", r] if r else []),
-                                 capture_output=True, text=True)
-            lines = [l for l in out.stdout.splitlines() if "monolithic" in l or "registers and memories compared" in l]
-            for line in lines or [f"{d}: {(out.stdout + out.stderr).strip().splitlines()[-1:]}"]:
-                ok = out.returncode == 0 and ("MATCH" in line or "all equal" in line)
-                fails += not ok
-                print(f"{'PASS' if ok else 'FAIL'}  auto   {line}", flush=True)
+        a = args.split()
+        k = a.index("--with") if "--with" in a else len(a)
+        for x in a[:k]:
+            lo, _, hi = x.partition(":")
+            C += [(f"random {n} {' '.join(a[k:])}", f"fz{n}", lambda n=n, m=a[k:]: fuzz(n, m)) for n in range(int(lo), int(hi or lo) + 1)]
+    return C
+
+
+def side_by_side(C, jobs):
+    """Runs the cases, `jobs` at a time but never two of the same design (they build the same things), and prints what each of them
+    found when it is done. Returns the number of failures."""
+    groups, failed = {}, []
+    for c in C:
+        groups.setdefault(c[1], []).append(c)
+
+    def group(cs):
+        for name, _, run in cs:
+            try:
+                found = run()
+            except Exception as e:  # noqa: BLE001
+                found = [(False, f"{name}: {e!r}")]
+            failed.extend(line for ok, line in found if not ok)
+            print("".join(f"{'PASS' if ok else 'FAIL'}  {line}\n" for ok, line in found), end="", flush=True)
+    if jobs > 1:                                 # (each builds with one CPU, and its waiting threads make way for others)
+        os.environ["HDLPDES_CPUS"] = "1"
+    with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
+        list(ex.map(group, sorted(groups.values(), key=len, reverse=True)))
+    os.environ.pop("HDLPDES_CPUS", None)
+    return len(failed)
+
+
+def main():
+    def option(name, default):
+        return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+    quick, only, fails = "--quick" in sys.argv, option("--only", ""), 0
+    if not only:
+        stamp, key = os.path.join(ROOT, "build", "sweep.txt"), sweep_key(quick)
+        if "--sweep" not in sys.argv and os.path.exists(stamp) and key in open(stamp).read().split():
+            print("PASS  Time Warp sweep: same simulator, netlists and configurations as when it last passed (--sweep runs it)", flush=True)
+        else:
+            fails += sweep(quick)
+            if not fails:
+                print(key, file=open(stamp, "a"))
+    fails += side_by_side([c for c in cases() if re.search(only, c[0])], int(option("--jobs", len(os.sched_getaffinity(0)))))
+    for c in AUTO if "--auto" in sys.argv else ():       # (one after the other: they measure, and use all CPUs themselves)
+        for ok, line in auto(*c) if re.search(only, f"auto {c[0]}") else ():
+            fails += not ok
+            print(f"{'PASS' if ok else 'FAIL'}  {line}", flush=True)
     print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 
