@@ -449,7 +449,8 @@ results compared at the transaction level.
   - *Memory, measured on the 16 GB machine:*
     - monolithic Verilator build: 1.9 GB peak, 9.5 min;
     - yosys elaboration: 2 GB;
-    - gsplit: 6.5 GB (several copies of a 500 MB JSON);
+    - gsplit: 6.5 GB (several copies of a 500 MB JSON; 3 GB since 2026-12-24, see the
+      note on rounds below);
     - partition builds: ~2 GB each.
 
     The earlier 3–9 GB projection for Verilator was pessimistic.
@@ -479,7 +480,10 @@ results compared at the transaction level.
     - Partition builds are cached per command and source, and retried with
       `-fno-gate` after a Verilator 5.032 internal error (V3Gate) on one partition.
     - The expansion/duplication rounds are cached (`rounds.json`); each round
-      re-elaborates the whole design (~3.5 min).
+      re-elaborates the whole design (~3.5 min). Since 2026-12-24 it does not: the
+      modules of the units stay the same from round to round, so they go through Yosys
+      once, and what the analysis finds out about their ports is kept. All eight rounds
+      of x4cp together take 3.5 min.
   - *Exact:* the 4-way clock-domain split (`designs/specs/ot_eg_dom4.json`: CPU and
     memories / crypto / peripherals / clock-reset-power-AON) matches monolithic
     Verilator for all 150,000 cycles at 1 and 4 threads. The regression list and

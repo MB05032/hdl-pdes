@@ -30,6 +30,18 @@ def _keep(o):
     return "1" in str(o.get("attributes", {}).get("keep", "0"))
 
 
+def keeps(M, t, memo):
+    "Whether Yosys keeps instances of the module t that nobody reads: there is something in it that has to stay."
+    if t not in memo:
+        memo[t] = True
+        memo[t] = _keep(M[t]) or any(stays(M, c, memo) for c in M[t]["cells"].values()) or any(map(_keep, M[t]["netnames"].values()))
+    return memo[t]
+
+
+def stays(M, c, memo):
+    return c["type"] in SIDE or _keep(c) or c["type"] in M and keeps(M, c["type"], memo)
+
+
 def _nets(v):
     return [x for x in v if x.__class__ is int]
 
@@ -126,22 +138,13 @@ def cut(F, top, single=frozenset(), split=None):
                     drv[x] = cn if o is None or o == cn else (*o, cn) if o.__class__ is tuple else (o, cn)
     kept = {}
 
-    def keeps(t):
-        if t not in kept:
-            kept[t] = True
-            kept[t] = _keep(M[t]) or any(map(stays, M[t]["cells"].values())) or any(map(_keep, M[t]["netnames"].values()))
-        return kept[t]
-
-    def stays(c):
-        return c["type"] in SIDE or _keep(c) or c["type"] in M and keeps(c["type"])
-
     def drivers(v):
         for o in _of(drv.__getitem__, v):
             if o.__class__ is tuple:
                 yield from o
             elif o is not None:
                 yield o
-    todo = [cn for cn, c in cells.items() if stays(c)]
+    todo = [cn for cn, c in cells.items() if stays(M, c, kept)]
     for g in (ports, nets):
         for v in g.values():
             if v.get("direction", "input") != "input" or _keep(v):
