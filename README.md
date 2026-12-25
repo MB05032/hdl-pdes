@@ -520,6 +520,10 @@ python3 tools/test.py --split                                   # regression lis
 python3 tools/fuzz.py 1:20                                      # random designs, cut at random
 ```
 
+The first of these commands for a split analyses and builds it, which for a chip takes one core for minutes. From then on `xcheck`, `bench`
+and `profile` start at once, until the design, the spec file, an option or one of the tools changes. So before a run that needs several
+cores or a quiet machine, let `xcheck ... 100 --threads 1` build the split.
+
 **Partition a design automatically** (all of it: units, trace, search, build, check, measurements; the
 measurements need a quiet machine):
 

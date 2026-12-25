@@ -83,6 +83,7 @@ import hashlib
 import json
 import math
 import os
+import pickle
 import re
 import shutil
 import statistics
@@ -5431,6 +5432,49 @@ class Split:
         return exe
 
 
+class Built(Split):
+    """What the runs of a built split need of it, without its netlist. Analysing a chip takes one core for minutes and some gigabytes, and
+    all the other cores that the run was given wait for it. So this is kept (see kept, main), until something changes that the split depends on."""
+    KEEP = ("design", "mode", "dir", "k", "cls", "mods", "clocks", "chans", "nclasses", "unit_part", "laxreset", "gated", "comb_through",
+            "cells", "nets", "pname", "early")   # (the last four: signal_names)
+
+    def __init__(self, sp):
+        self.exe, self.text, self.waits = sp.build(), sp.describe(), sp.same_step()
+        vars(self).update({x: v for x, v in vars(sp).items() if x in self.KEEP})
+        self.time = os.stat(self.exe).st_mtime_ns
+
+    def build(self):
+        return self.exe
+
+    def describe(self):
+        return self.text
+
+    def same_step(self):
+        return self.waits
+
+
+def kept(a):
+    """(File that keeps the split of this command line once it is built, hash of all that the split depends on, the split from there or None)"""
+    spec = os.path.abspath(a.partition.removeprefix("inst:"))
+    if a.mode == "predict" or ":" in a.partition.removeprefix("inst:") or not spec.endswith(".json"):
+        return None, None, None
+    env = sorted(x for x in os.environ.items() if x[0].startswith("HDLPDES_") and x[0][8:] not in ("CPUS", "FNSTAT", "JOBS", "PROCS", "PROF", "STATE", "SUM", "VERBOSE", "WARM"))
+    line = json.dumps([a.design, spec, a.tag, a.flow, a.no_replicate, a.expand_comb, a.dup_max, env])
+    f = os.path.join(BUILD, a.design, f"built_{hashlib.sha1(line.encode()).hexdigest()[:12]}.pkl")
+    here, rates = os.path.dirname(os.path.abspath(__file__)), json.load(open(spec)).get("rates")
+    tools = {os.path.abspath(m.__file__) for m in [*sys.modules.values()] if getattr(m, "__file__", None)}
+    h = hashlib.sha1(json.dumps([line, vr.vinfo()[0], vr.definition(a.design)]).encode())
+    for x in [spec, *([os.path.join(os.path.dirname(spec), rates)] if rates else []), *vr.sources(a.design), *sorted(x for x in tools if os.path.dirname(x) == here)]:
+        h.update(open(x, "rb").read())
+    try:
+        key, sp = pickle.load(open(f, "rb"))
+        if key == h.hexdigest() and os.stat(sp.exe).st_mtime_ns == sp.time and not VERBOSE:     # (HDLPDES_VERBOSE: to see what the analysis says)
+            return f, key, sp
+    except (OSError, EOFError, AttributeError, ValueError, pickle.UnpicklingError):
+        pass
+    return f, h.hexdigest(), None
+
+
 def run(exe, cycles, seed=1, po=None, threads=1, ratios=(), sums=False):
     r = subprocess.run([exe, str(cycles), str(seed), po or "-", str(threads)] + list(ratios), capture_output=True, text=True,
                        env=dict(os.environ, HDLPDES_SUM="1") if sums else None)
@@ -5551,10 +5595,14 @@ def main():
     ap.add_argument("--state", action="store_true", help="xcheck: also compare all registers and memories at the end")
     ap.add_argument("--out")
     a = ap.parse_args()
-    sp = Split(a.design, a.partition, a.tag, a.flow, not a.no_replicate, a.expand_comb, a.dup_max / 100)
+    keep, key, sp = kept(a)
+    sp = sp or Split(a.design, a.partition, a.tag, a.flow, not a.no_replicate, a.expand_comb, a.dup_max / 100)
     print(sp.describe(), flush=True)
     if sp.comb_through:
         sys.exit(2)
+    if keep and a.mode != "info" and not isinstance(sp, Built):
+        sp = Built(sp)                           # (the netlist is not needed any more: the simulators can have its memory)
+        pickle.dump((key, sp), open(keep, "wb"), protocol=5)
     th = [int(x) for x in a.threads.split(",")] if a.threads else sorted({1, sp.k})
     if a.mode == "info":
         return
