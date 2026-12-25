@@ -13,6 +13,7 @@ usage:
 <design> is a benchmark name with designs/netlists/<design>_rtl.net present.
 """
 import argparse
+import glob
 import json
 import os
 import re
@@ -78,7 +79,19 @@ META["ot_eg"] = {"clocks": ["clk_i"], "reset": ("rst_ni", 0)}
 # The other inputs of the top module get the benchmark's random stimulus.
 DEFS = os.path.join(ROOT, "designs", "defs")               # (and $HDLPDES_DEFS)
 CFLAGS = os.environ.get("HDLPDES_CFLAGS", "-O2 -march=native")
+# Verilator puts code that runs once (constructors, start values, the first settling) into files of their own, *__Slow.cpp, and
+# compiles them without optimization. An -O2 in its -CFLAGS would undo that: in Earl Grey's largest partition these files took
+# 40% of the compile time. So the -O goes to the files that run all the time only. Where both kinds hold a copy of an inline
+# function, the linker keeps the first one it sees: with --whole-archive that is the optimized one (see VK_OBJS in verilated.mk)
+OPT = ([x for x in CFLAGS.split() if x.startswith("-O")] or ["-O2"])[-1]
+MODEL_CFLAGS = [a for x in CFLAGS.split() if not x.startswith("-O") for a in ("-CFLAGS", x)]
+MAKE_OPT = [f"OPT_FAST={OPT}", f"OPT_GLOBAL={OPT}", "OPT_SLOW=-O0"]
 _DEF = {}
+
+
+def whole(lib):
+    """Linker argument for one of Verilator's archives: all of its objects, in their order."""
+    return f"-Wl,--whole-archive,{lib},--no-whole-archive"
 
 
 def definition(design):
@@ -300,7 +313,7 @@ def build(design, threads, noinline=False):
     open(tb, "w").write(testbench(design))
     cmd = [VERILATOR, "--cc", "--exe", "-j", "4", "-O3", "--x-assign", "fast",
            "--x-initial", "fast", "--noassert", "-Wno-fatal", "-Wno-lint", "-Wno-style",
-           "--top-module", design, "--Mdir", d, "-CFLAGS", CFLAGS]
+           "--top-module", design, "--Mdir", d, *MODEL_CFLAGS]
     if threads > 1:
         cmd += ["--threads", str(threads)]
     if noinline:
@@ -314,8 +327,10 @@ def build(design, threads, noinline=False):
         if not re.search(r"\bVl(NbaGeneric|NBACommit)Queue\b", open(os.path.join(d, f"V{design}___024root.h")).read()):
             break
     open(tb, "w").write(testbench(design, evals(design, d)))
-    r = subprocess.run(["make", "-s", "-C", d, "-f", f"V{design}.mk", "-j", "4", "OPT_FAST=-O2", f"V{design}"],   # (or -Os, for tb.cpp)
-                       capture_output=True, text=True)
+    for x in glob.glob(os.path.join(d, "*.verilator_deplist.tmp")):     # (an interrupted make leaves its list of objects behind, and the next adds to it)
+        os.remove(x)
+    r = subprocess.run(["make", "-s", "-C", d, "-f", f"V{design}.mk", "-j", str(len(os.sched_getaffinity(0))), *MAKE_OPT,
+                        "USER_LDFLAGS=-Wl,--whole-archive", "USER_LDLIBS=-Wl,--no-whole-archive", f"V{design}"], capture_output=True, text=True)
     if r.returncode:
         sys.exit(f"compiling the Verilator model of {design} failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
     return exe
