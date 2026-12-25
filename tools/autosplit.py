@@ -131,10 +131,11 @@ def agglomerate(on, w, cap):
 
 
 def state_graph(tree, P):
-    """P's own logic as a graph of what holds state: (cells, costs, nets). A node is a flip-flop, a memory (with the cost of the
-    combinational logic that it samples; logic that several of them sample counts in equal parts) or a child instance (cost
+    """P's own logic as a graph of what holds state: (cells, costs, nets, logic). A node is a flip-flop, a memory (with the cost of
+    the combinational logic that it samples; logic that several of them sample counts in equal parts) or a child instance (cost
     0). Nodes without a cell are P's input ports and the logic behind its output ports: they keep together what they
-    connect. A net (driver, readers as a bit mask, bits): bits of a node that these nodes read, through combinational logic."""
+    connect. A net (driver, readers as a bit mask, bits): bits of a node that these nodes read, through combinational logic.
+    logic {nodes as a bit mask: cost of the combinational logic that feeds just these}."""
     H, M = tree.H, tree.H[tree.mod[P]]
     names, cost, node, comb = [], [], {}, []
     for cn, c in sorted(M["cells"].items()):
@@ -183,7 +184,9 @@ def state_graph(tree, P):
                 names.append(None)
                 cost.append(0.0)
             reach[cn] = m
+    logic = collections.Counter()
     for cn in comb:
+        logic[reach[cn]] += costs.cell_cost(M["cells"][cn])
         to = bits(reach[cn])
         for i in to:
             cost[i] += costs.cell_cost(M["cells"][cn]) / len(to)
@@ -201,7 +204,21 @@ def state_graph(tree, P):
                 m |= 1 << node[r] if r in node else reach[r]
             if m & ~(1 << i):
                 nets[(i, m & ~(1 << i))] += 1
-    return names, cost, [(i, m, n) for (i, m), n in nets.items()]
+    return names, cost, [(i, m, n) for (i, m), n in nets.items()], logic
+
+
+def copied(logic, unit):
+    """Cost of the copies of combinational logic if the nodes that it feeds are in these units: every unit computes itself what it
+    reads of it (gsplit.replicate)."""
+    return sum(c * (len({unit[i] for i in bits(m)}) - 1) for m, c in logic.items() if m)
+
+
+def spread(tree, P, static):
+    """What opening P costs: the copies of its own logic (see above) if every child is a unit of its own, relative to P (static
+    costs of the instances with all below them)."""
+    cells, _, _, logic = state_graph(tree, P)
+    M = tree.H[tree.mod[P]]["cells"]
+    return copied(logic, [cn if cn and M[cn]["type"] in tree.H else bool(cn) for cn in cells]) / max(1.0, static[P])
 
 
 def nested_parts(cost, nets, n, most=200):
@@ -280,14 +297,17 @@ def pieces(cost, cap, parts):
 
 def flat_units(tree, P, cost, cap, parts):
     """P's own logic (`cost` in total) in units of about `cap`: the flip-flops of each, as names of cells in the flattened
-    design. The combinational logic goes with the flip-flops it feeds, a memory with the logic that reads it."""
-    cells, w, nets = state_graph(tree, P)
+    design. The combinational logic goes with the flip-flops it feeds, a memory with the logic that reads it. No units if
+    the copies of logic that several of them need would cost more than all of it."""
+    cells, w, nets, logic = state_graph(tree, P)
     M = tree.H[tree.mod[P]]["cells"]
     seq = [i for i, cn in enumerate(cells) if cn is not None and M[cn]["type"] not in tree.H and M[cn]["type"] != "$mem_v2"]
     n = min(pieces(cost, cap, parts), len(seq))
     if n < 2:
         return []
     part, out = cut(w, nets, n), collections.defaultdict(list)
+    if copied(logic, part) > sum(w):
+        return []
     for i in seq:
         out[part[i]].append((P + "." if P else "") + cells[i])
     return sorted(out.values())
@@ -296,7 +316,7 @@ def flat_units(tree, P, cost, cap, parts):
 def clusters(tree, P, qs, tot, cap, parts):
     """The instances qs, children of P, in groups that cost about `cap` each: those that exchange most, directly or through P's
     own logic, are together."""
-    cells, _, nets = state_graph(tree, P)
+    cells, _, nets, _ = state_graph(tree, P)
     pre, want = P + "." if P else "", set(qs)
     w = [tot[pre + cn] if cn is not None and pre + cn in want else 0.0 for cn in cells]
     n = min(pieces(sum(w), cap, parts), len(qs))
@@ -312,16 +332,28 @@ def clusters(tree, P, qs, tot, cap, parts):
 def frontier(tree, own, limit, parts, thin=0.15, most=100, opened=()):
     """The units: {instance: number of its unit}. Starting from the top, an instance that costs more than `limit` of the
     design (or is one of `opened`) is opened if its own logic is a small part of it (logic of an opened instance is
-    compiled as flattened glue, which is slower than the source), and in any case if it is clearly more than one of
-    `parts` equal partitions. Opening can leave hundreds of tiny instances. If there are more than `most` units, the tiny
-    ones of one parent form units of about half the limit, or join its largest one if they are tiny together."""
+    compiled as flattened glue, which is slower than the source) and so are the copies of that logic that its children need
+    (see `spread`). If it is clearly more than one of `parts` equal partitions, it is opened unless the copies cost more
+    than itself. Opening can leave hundreds of tiny instances. If there are more than `most` units, the tiny ones of one
+    parent form units of about half the limit, or join its largest one if they are tiny together."""
     tot = costs.subtree(tree, own)
     T = tot[""] or 1.0
-    items, stack = [], list(tree.kids.get("", []))
+    static = costs.subtree(tree, costs.static_costs(tree))
+    items, stack, more = [], list(tree.kids.get("", [])), {}
+
+    def opens(P):
+        if P in opened or tot[P] <= limit * T:
+            return P in opened
+        large, m = tot[P] > 1.3 / parts * T, tree.mod[P]
+        if not large and own.get(P, 0.0) > thin * tot[P]:
+            return False
+        if m not in more:
+            more[m] = spread(tree, P, static)
+        return more[m] <= (1.0 if large else thin)
     while stack:
         P = stack.pop()
         kids = tree.kids.get(P, [])
-        if kids and (P in opened or tot[P] > limit * T and (own.get(P, 0.0) <= thin * tot[P] or tot[P] > 1.3 / parts * T)):
+        if kids and opens(P):
             stack += kids
         else:
             items.append(P)
@@ -405,11 +437,19 @@ def static_load(tree, own, sp):
 
 
 def measured_costs(tree, own, sp, A, parts):
-    """The static costs of all instances, scaled so that every unit of a traced split has the cost it had in the run."""
+    """The static costs of all instances, scaled so that every unit of a traced split has the cost it had in the run. (Not if most
+    of that can be copies of the logic of an opened instance: such units count with the mean factor of the others.)"""
     cost = in_split(A["cost"], machine(), parts)
     st = static_load(tree, own, sp)
-    f = {P: cost[u] / st[u] if st[u] else 0.0 for P, u in sp.unit_part.items()}
-    mean = float(cost.sum()) / max(1e-9, st.sum())
+    static = costs.subtree(tree, own)
+    below = collections.defaultdict(set)         # units with a part of this instance
+    for P, u in sp.unit_part.items():
+        for Q in ancestors(tree, P):
+            below[Q].add(u)
+    bad = set().union(*(us for Q, us in below.items() if len(us) > 1 and spread(tree, Q, static) > 1.0))
+    good = [u for u in range(sp.k) if u not in bad] or list(range(sp.k))
+    mean = float(cost[good].sum()) / max(1e-9, st[good].sum())
+    f = {P: mean if u in bad else cost[u] / st[u] if st[u] else 0.0 for P, u in sp.unit_part.items()}
     new, stack = {}, [("", mean)]                # (logic of opened instances: the mean factor)
     while stack:
         P, x = stack.pop()
