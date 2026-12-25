@@ -1298,6 +1298,7 @@ def cmd_build(a):
         print(f"{a.design}: {n[0] - n[1]} unit(s) merged into others, {why}; now one: "
               + "; ".join(" + ".join(of[q][0] for q in sorted(of) if find(q) == r) for r in sorted(both))[:1000], flush=True)
         write_if_changed(P["units"], json.dumps(new, indent=1))
+    gsplit.Elaborated.last = None                # (the simulators need the memory)
     was = count(json.load(open(first))) if "merged" in json.load(open(P["units"])) else sp.k
     if sp.k < min(was, 4 * a.parts):
         print(f"{a.design}: only {sp.k} of {was} units are left to choose from, because the others cannot be simulated apart (see above). Good splits are unlikely")
@@ -1423,6 +1424,7 @@ def cmd_compile(a):
                           "K": r["K"], "pred": {k: r[k] for k in ("wall", "busy", "evt", "msgs", "evals", "unit")}})
             json.dump(built, open(P["built"], "w"))
             print(f"{os.path.basename(f)}: {time.time() - t0:.0f} s", flush=True)
+    gsplit.Elaborated.last = None
 
 
 def cmd_measure(a):

@@ -5,7 +5,8 @@ Yosys' JSON reader makes an object of some 160 bytes for every bit of every conn
 OpenPiton tiles cut into units. Python's makes an integer of 32 bytes for each of them.
 
 Yosys' RTLIL reader starts a token over whenever it has read another 8 KB of it: the contents of a memory of one megabyte
-take 25 seconds. The steps that only move cells need not see them: dump() writes a name instead, and load() puts them back.
+take 25 seconds. So dump() writes a name instead. The steps that only move cells need not see the contents, load() puts them
+back. For the others contents() has them as commands of a script, which Yosys reads line by line.
 (Only for those: of all other parameters Yosys checks the width. The priorities of 500 write ports are 250,000 bits.)
 """
 import array
@@ -46,30 +47,43 @@ def _const(v):
         return f"{len(v)}'{v}"
     if not v.rstrip(" ").strip("01xz"):          # (a space at the end marks a string that looks like a number)
         v = v[:-1]
+    if v.isascii() and v.isprintable() and '"' not in v and "\\" not in v:
+        return f'"{v}"'
     return '"' + "".join(_ESC.get(c, c if " " <= c < "\x7f" else "".join(f"\\{b:03o}" for b in c.encode())) for c in v) + '"'
 
 
 def _name(v):
     "The name of long memory contents."
-    n = _names.setdefault(v, f"long constant {len(_names)}")
+    n = _names.setdefault(v, f"long_constant_{len(_names)}")
     _long[n] = v
     return f'"{n}"'
 
 
-def dump(F, path, full=False):
-    """Writes the design F. What read_rtlil makes of the file is what read_json would make of the JSON, created in the same
-    order (Yosys goes through its dictionaries backwards) and with the same names for nets that have none. Unless full is
-    set, long memory contents are names, for load() in this process."""
-    auto = 0
+def contents(F):
+    "Commands that give the memories of F, written by dump(), their long contents, and make sure that none is left without."
+    v = dict.fromkeys(c["parameters"]["INIT"] for m in F["modules"].values() for c in m["cells"].values() if c["type"] in _MEM)
+    v = [x for x in v if len(x) > LONG]
+    return [f"setparam -set INIT {len(x)}'b{x} r:INIT={_names[x]}" for x in v] + ["select -assert-none r:INIT=long_constant_*"] * bool(v)
+
+
+def dump(F, path, first=None):
+    """Writes the design F, without the source lines. What read_rtlil makes of the file is what read_json would make of the JSON,
+    created in the same order (Yosys goes through its dictionaries backwards) and with the same names for nets that have none.
+    Long memory contents are names, for load() in this process and contents(). Returns {module: number of its first net without
+    a name}; first: what this was for all modules, if F is a part of them."""
+    auto, n = 0, dict(first or {})
     with open(path, "w") as f:
         for mn, m in reversed(F["modules"].items()):
             if m.get("memories") or m.get("processes"):
                 sys.exit(f"module {mn} has memories or processes: they have to be cells")
-            auto = _module(f, mn, m, auto, full)
-        f.write(f"autoidx {auto + 1}\n")
+            n[mn] = auto = n.get(mn, auto)
+            auto = _module(f, mn, m, auto)
+        n[""] = max(n.get("", 0), auto)
+        f.write(f"autoidx {n[''] + 1}\n")
+    return n
 
 
-def _module(f, mn, m, auto, full):
+def _module(f, mn, m, auto):
     ports, nets, cells = m.get("ports", {}), m.get("netnames", {}), m["cells"]
     lists = [v["bits"] for g in (ports, nets) for v in g.values()] + [v for c in cells.values() for v in c["connections"].values()]
     # where a net bit is found: number of the wire that stands for it (from 1) << 32 | position there
@@ -115,7 +129,7 @@ def _module(f, mn, m, auto, full):
         return out[0] if len(out) == 1 else "{ " + " ".join(reversed(out)) + " }"
 
     def attributes(o, S, pre="  "):
-        S.extend(f"{pre}attribute {_id(k)} {_const(v)}\n" for k, v in reversed(o.get("attributes", {}).items()))
+        S.extend(f"{pre}attribute {_id(k)} {_const(v)}\n" for k, v in reversed(o.get("attributes", {}).items()) if k != "src")
 
     def wire(nm, v, more=""):
         attributes(nets.get(nm, {}), L)
@@ -154,8 +168,7 @@ def _module(f, mn, m, auto, full):
     for cn, c in reversed(cells.items()):
         attributes(c, C)
         C.append(f"  cell {_id(c['type'])} {_id(cn)}\n")
-        mem = c["type"] in _MEM and not full
-        C.extend(f"    parameter {_id(k)} {_name(v) if mem and k == 'INIT' and isinstance(v, str) and len(v) > LONG else _const(v)}\n"
+        C.extend(f"    parameter {_id(k)} {_name(v) if k == 'INIT' and c['type'] in _MEM and len(v) > LONG else _const(v)}\n"
                  for k, v in reversed(c.get("parameters", {}).items()))
         C.extend(f"    connect {_id(k)} {signal(v)}\n" for k, v in reversed(c["connections"].items()))
         C.append("  end\n")

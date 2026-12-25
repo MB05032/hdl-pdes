@@ -559,7 +559,7 @@ tools/ipart.py rocket_s4 --k 4 --algo vprof+2 --out p.json
 ```
 
 **OpenTitan Earl Grey** (the first build takes about 10 minutes and 2 GB for monolithic Verilator; the
-split analysis needs about 6.5 GB):
+split analysis needs about 3 GB):
 
 ```sh
 python3 tools/gen_ot.py                                        # fetch, boot images, plain Verilog
