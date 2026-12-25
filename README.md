@@ -516,6 +516,7 @@ make && make designs && make test       # interpreted kernels and their correctn
 python3 tools/gsplit.py info   mdsoc_2x2 partan:hier:4          # partitions, channels, phases
 python3 tools/gsplit.py xcheck mdsoc_2x2 partan:hier:4 2000 --threads 1,4
 python3 tools/gsplit.py bench  systolic16 'partan:band:row\[(\d+)\]:4' --threads 1,2,4
+python3 tools/speed.py systolic16 200000 mono:1 mono:4 build/gsplit/systolic16/*/     # simulators that are already built, in turns
 python3 tools/test.py --split                                   # regression list (--gated, --auto, --random: see there)
 python3 tools/fuzz.py 1:20                                      # random designs, cut at random
 ```
@@ -690,6 +691,7 @@ tools/nbagate.py  change-gated logic functions: rewrite of Verilator's generated
 tools/regroup.py  cuts Verilator's functions by activity and instance, for nbagate.py
 tools/rtlil.py    writes netlists in Yosys' text format, which takes Yosys a fraction of the memory that JSON does
 tools/cut.py      cuts a flat netlist into one module per partition, with ports for the bits that others read
+tools/speed.py    the speed of built simulators side by side, from any cycle on, in as few runs as that takes
 tools/statecheck.py   compares the registers and memories of a split with those of monolithic Verilator (xcheck --state)
 tools/fuzz.py     random designs, cut at random or by autosplit.py, against monolithic Verilator
 tools/            ipart.py, autopart.py, cdcmap.py, activity.py, costs.py, costmodel.py, costdata.py,
