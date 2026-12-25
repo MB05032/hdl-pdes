@@ -1098,7 +1098,7 @@ def run_split(design, exe, k, window, ratios, threads=None, prof=False, stat=Non
         if v:
             env[x] = v
     out = ran([exe, str(hi), "1", "-", str(threads or k)] + list(vr.ratio_args(design, ratios)), env=env).stdout.strip().splitlines()
-    res = json.loads(out[-1])
+    res = gsplit.timed(json.loads(out[-1]), threads or k)
     r = {"wall": res["tsc"] / res["cycles"], "hz": res["tsc"] / res["wall_sec"], "msgs": res["messages"] / res["cycles"]}
     if prof:
         n = res["cycles"]

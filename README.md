@@ -578,8 +578,9 @@ HDLPDES_NBAGATE=1 python3 tools/gsplit.py xcheck ot_eg inst:designs/specs/ot_eg_
 HDLPDES_NBAGATE=1,1,0,0 build/gsplit/ot_eg/ot_eg_x4cp_inst_v5055_gated/Vsplit 1000000 1 - 4 1   # gate p0, p1
 ```
 
-`HDLPDES_VTHREADS=1,1,2` with 3 runtime threads needs 4 free cores. Both the runtime and
-Verilator's workers busy-wait, so oversubscription is 10–20× slower. `profile` with
+`HDLPDES_VTHREADS=1,1,2` with 3 runtime threads needs 4 free cores: waiting threads spin. With fewer
+CPUs than threads they take turns instead, which is good enough for `xcheck` and says nothing about
+speed (`bench` and `profile` warn). `profile` with
 `HDLPDES_NBAGATE` set runs gated and ungated and saves the faster choice per partition, which
 `HDLPDES_NBAGATE=auto` then uses.
 
@@ -598,6 +599,7 @@ Most options are environment variables, read when the split is generated or when
 | `HDLPDES_EVALS=1`, `2` | monolithic Verilator: evaluate a falling clock edge and the data inputs that change with it together or one after the other. Default: together, if the model is triggered by rising edges of input clocks only |
 | `HDLPDES_PROF=1` | per-partition eval cost, evals per cycle, idle time, per-channel message and change counts |
 | `HDLPDES_PROCS=a,b,…` | map partitions to processes connected over TCP |
+| `HDLPDES_CPUS=N` | run time: other programs run beside this one, only N CPUs are left for it. A run with more threads than that (or than the CPUs it is bound to) lets waiting threads give up their CPU instead of spinning |
 | `HDLPDES_OPT=1` (`_OPT_D`, `_OPT_MAXSTATE`) | optimistic execution with checkpoint and rollback |
 | `HDLPDES_DEFER=1` | apply rising-edge-only inputs just before the next rising edge |
 | `HDLPDES_PRUNE_LOOPBACKS=1` | drop loopbacks that no same-step sampler needs (kept by default) |

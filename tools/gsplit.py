@@ -3901,7 +3901,15 @@ class Split:
             f'constexpr int K = {K};',
             f'static uint64_t NR = {1024 if getattr(self, "la_decl", None) or os.environ.get("HDLPDES_OPT") else 64};   // least slots per channel (power of 2; HDLPDES_RING)',
             'static int64_t r[K], rst0, rstT, T; static uint64_t cycles;',
-            'static inline void spin() { _mm_pause(); }',
+            '// A thread that has to wait spins, which needs a CPU for every thread. With fewer CPUs it would spin away the time of',
+            '// the threads that have work: then it gives its CPU away instead. That is for checks, such a run says nothing about',
+            '// speed ("crowded" in the last line of the output). HDLPDES_CPUS=N: other runs go on beside this one, N CPUs are left',
+            'static int ncpu = 0; static bool crowded = false;',
+            'static void willSpin(int n) {',
+            '  cpu_set_t s; ncpu = sched_getaffinity(0, sizeof s, &s) ? 1 << 20 : CPU_COUNT(&s);',
+            '  if (const char* e = getenv("HDLPDES_CPUS")) ncpu = std::min(ncpu, atoi(e));',
+            '  crowded = n > ncpu; }',
+            'static inline void spin() { if (crowded) sched_yield(); else _mm_pause(); }',
             '// next time > t at which clock c has a rising (e=1) / falling (e=0, includes t=0) edge',
             'static inline int64_t nextEdge(int64_t t, int c, int e) {',
             '  int64_t m = t < 0 ? 0 : t / r[c] + 1; if ((m & 1) != e) m++; return m * r[c]; }',
@@ -4037,6 +4045,7 @@ class Split:
             L.append(f'      case {p}: P[p] = new S{p}; break;')
         L += ['    } };',
               f'  if (nthr < 1) nthr = 1; if (nthr > {k}) nthr = {k};',
+              f'  willSpin(nthr * {max(vthreads(p) for p in range(k))});',
               '  // which thread steps which partition: round-robin, or HDLPDES_MAP=t0,t1,... (one per partition)',
               '  std::vector<std::vector<int>> mine(nthr);',
               '  { const char* e = getenv("HDLPDES_MAP");',
@@ -4143,6 +4152,7 @@ class Split:
               '  printf("{\\"cycles\\": %llu, \\"wall_sec\\": %.6f, \\"messages\\": %llu, \\"tsc\\": %llu",',
               '         (unsigned long long)cycles, s, (unsigned long long)msgs, (unsigned long long)(c1 - c0));',
               '  if (sums) for (size_t p = 0; p < P.size(); p++) printf("%s\\"%016llx\\"%s", p ? ", " : ", \\"sums\\": [", (unsigned long long)P[p]->sum, p + 1 < P.size() ? "" : "]");',
+              '  if (crowded) printf(", \\"crowded\\": %d", ncpu);',
               '  printf("}\\n"); return 0; }']
         return "\n".join(L) + "\n"
 
@@ -4249,7 +4259,7 @@ class Split:
               '  if (me) { char x = 1; writen(rp[1], &x, 1); readn(gp[me][0], &x, 1); }',
               '  else { char x; for (int q = 1; q < np; q++) readn(rp[0], &x, 1); t0 = std::chrono::steady_clock::now();',
               '    for (int q = 1; q < np; q++) writen(gp[q][1], &x, 1); }',
-              '  const int nt = std::max(1, std::min<int>(tpp, loc.size()));',
+              '  const int nt = std::max(1, std::min<int>(tpp, loc.size())); willSpin(np * tpp);',
               '  auto work = [&](int i) { std::vector<uint64_t> b; uint64_t n = 0;',
               '    for (;;) { bool any = false, all = true;',
               '      for (size_t j = i; j < loc.size(); j += nt) { const int p = loc[j];',
@@ -5441,6 +5451,13 @@ def run(exe, cycles, seed=1, po=None, threads=1, ratios=(), sums=False):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
+def timed(res, threads):
+    """Says so if a run that was timed had more threads than CPUs."""
+    if res.get("crowded"):
+        print(f"warning: {threads} threads on {res['crowded']} CPU(s): they took turns, this says nothing about speed", file=sys.stderr)
+    return res
+
+
 def profile(sp, cycles, ratios, threads=1, env=None):
     """Per-partition eval() cost (TSC cycles per simulated cycle) from an instrumented run."""
     exe = sp.build()
@@ -5449,7 +5466,7 @@ def profile(sp, cycles, ratios, threads=1, env=None):
                          env=dict(os.environ, HDLPDES_PROF="1", **(env or {}))).stdout.strip().splitlines()
     pr = next(json.loads(l)["prof"] for l in out if l.startswith('{"prof"'))
     p2 = next(json.loads(l)["prof2"] for l in out if l.startswith('{"prof2"'))
-    res = json.loads(out[-1])
+    res = timed(json.loads(out[-1]), threads)
     tot = sum(r[0] + r[2] + r[4] + r[6] for r in pr)
     rows = []
     for p, r in enumerate(pr):
@@ -5504,6 +5521,7 @@ def bench(sp, threads, target, reps, ratios, mono=True):
     rows = []
 
     def row(kind, th, res):
+        timed(res[0], th)
         w = statistics.median(x["wall_sec"] for x in res)
         rows.append({"design": sp.design, "partition": os.path.basename(sp.dir), "k": sp.k, "kind": kind,
                      "flow": sp.mode, "classes": sp.nclasses,
