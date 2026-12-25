@@ -5359,7 +5359,7 @@ class Split:
             srcs = [vf] + (vr.sources(self.design) if self.mode == "rtl" else [])
             cmd = [vr.VERILATOR, "--cc", "-O3", "--x-assign", "fast", "--x-initial", "fast", "--noassert",
                    "-Wno-fatal", "-Wno-lint", "-Wno-style", "--top-module", mn, "--Mdir", md,
-                   "-CFLAGS", CFLAGS] + (["--threads", str(VTHREADS)] if VTHREADS > 1 else []) + \
+                   *vr.MODEL_CFLAGS] + (["--threads", str(VTHREADS)] if VTHREADS > 1 else []) + \
                 [f"+define+{x}" for x in vr.defines(self.design)] + os.environ.get("HDLPDES_VARGS", "").split() + srcs
             lib, stamp = os.path.join(md, f"V{mn}__ALL.a"), os.path.join(md, "cmd.txt")
             # HDLPDES_ICOGATE=0 disables; Verilator 5.050 and later gate the ico region themselves
@@ -5368,7 +5368,7 @@ class Split:
             if ng and vr.vversion() >= (5, 50):
                 # nbagate needs the logic in functions of their own (5.050+ inlines small ones)
                 cmd.insert(cmd.index("-O3") + 1, "-fno-inline-cfuncs")
-            key = " ".join(cmd) + (" +icogate" if icog else "") + \
+            key = " ".join(cmd + vr.MAKE_OPT) + (" +icogate" if icog else "") + \
                 (" +nbagate:" + hashlib.sha1(b"".join(open(x, "rb").read() for x in GATESRC)).hexdigest()[:12] if ng else "") + \
                 (" +trace6" if self.trace else "") + (" +check" if ng and CHECK else "") + (" +rates:" + rsum if ng and rf else "") + \
                 (" +asks:" + hashlib.sha1(json.dumps(asks[mn]).encode()).hexdigest()[:12] if ng else "") + "\n" + open(vf).read()
@@ -5399,7 +5399,7 @@ class Split:
                 log(f"{mn}: " + msg)
                 if "skipped" in msg:
                     print(f"{mn}: {msg}", file=sys.stderr)
-            sh(["make", "-s", "-C", md, "-f", f"V{mn}.mk", "-j", str(jobs), f"V{mn}__ALL.a"])
+            sh(["make", "-s", "-C", md, "-f", f"V{mn}.mk", "-j", str(jobs), *vr.MAKE_OPT, f"V{mn}__ALL.a"])
             open(stamp, "w").write(key)
             return md, lib
         # many small partitions build side by side; a few large ones one after the other (memory)
@@ -5426,7 +5426,7 @@ class Split:
         cmd = ["g++", "-std=c++20", *CFLAGS.split(), "-pthread", cpp, "-o", exe] + inc
         for md, _ in objs:
             cmd += ["-I", md]
-        cmd += [a for _, a in objs] + vobjs + ["-latomic"]
+        cmd += [vr.whole(a) for _, a in objs] + vobjs + ["-latomic"]
         sh(cmd)
         return exe
 
