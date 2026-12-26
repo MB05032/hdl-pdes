@@ -3,8 +3,9 @@
 
   tools/speed.py DESIGN [FROM:]TO SIMULATOR ... [--build] [--within 1] [--most 5] [--clock-ratio clk=2,...] [--out FILE]
 
-SIMULATOR is [NAME=]mono:THREADS, monolithic Verilator, or [NAME=]DIR[:THREADS[:GATE]], a split that tools/gsplit.py or
-tools/autosplit.py built (default: a thread per partition; HDLPDES_NBAGATE=1). The first one is what the others are compared with.
+SIMULATOR is [NAME=]mono:THREADS, monolithic Verilator ([NAME=]mono:FILE: the program of such a model, made with another version of
+Verilator for example), or [NAME=]DIR[:THREADS[:GATE]], a split that tools/gsplit.py or tools/autosplit.py built (default: a thread
+per partition; HDLPDES_NBAGATE=1). The first one is what the others are compared with.
 
 All run the same TO cycles, in turns. The time counts from cycle FROM on, in the same run, so the boot of a chip needs no runs of
 its own that are subtracted later. A simulator is done when its two fastest runs agree within --within percent, after --most runs at the
@@ -28,6 +29,8 @@ def simulator(design, x):
     """(name, function that returns the executable, its number of threads for the command line, HDLPDES_NBAGATE)"""
     name, _, y = x.rpartition("=") if "=" in x else ("", "", x)
     a = y.split(":")
+    if a[0] == "mono" and os.path.isfile(a[-1]):
+        return name or os.path.basename(os.path.dirname(os.path.abspath(a[1]))), lambda: a[1], [], "0"
     if a[0] == "mono":
         th = int(a[1]) if len(a) > 1 else 1
         return name or f"verilator, {th} thread{'s' * (th > 1)}", lambda: vr.build(design, th), [], "0"
