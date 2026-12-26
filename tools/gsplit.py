@@ -5555,9 +5555,9 @@ class Split:
             return None
         if not hasattr(self, "ratetab"):
             tab = json.loads(gzip.open(self.ratefile).read())
-            self.ratetab = tab["rates"]
             sets = [int(x, 16) for x in tab.get("sets", ())]
             self.sigtab = tab.get("cycles", 0), {x: sets[i] for x, i in tab.get("changed", {}).items()}
+            self.ratetab = tab["rates"]          # (last: other threads of build() take it as the sign that both are there)
         fs = [self.signal_names(p) for p in range(self.k) if self.cls[p] == mn]
 
         def of(names):
