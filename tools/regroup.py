@@ -14,11 +14,11 @@ statements and puts them together again:
   * Two statements keep their order if one writes what the other reads or writes (whole members and locals; array
     elements count as the array). Statements that write the same variable stay together: apart, the variable would take
     a value in between, and its readers would see it change in every cycle.
-  * A statement that reads a busy variable (one that changes in more than BUSY of the cycles, as measured in a trace) has
-    to run often. Those that have to run in the same cycles go together. The trace says in which cycles each busy variable
-    changed, and a function runs whenever one of its statements has to, so its price is known: clusters are joined as
-    long as running some statements in vain costs less than one more function. The other statements belong to the instance
-    of the variables they write; the instance tree is cut into clusters of bounded size.
+  * Statements that have to run in the same cycles go together. A trace says in which cycles each variable changed, and a
+    function runs whenever one of its statements has to, so its price is known: clusters are joined as long as running
+    some statements in vain costs less than one more function and the values that go from one to the other. Statements
+    that read nothing that changed in the trace belong to the instance of the variables they write, and the instance tree
+    is cut into clusters of bounded size.
   * Combinational logic that depends on both input ports and registers is there twice, once in each region. If the caller
     says which output ports are needed when (Model.asks), the copy in the nba region is only kept for what is needed right
     after the clock edge. The rest is left to the copy in the ico region, which then runs once, when its inputs have arrived
@@ -26,9 +26,10 @@ statements and puts them together again:
     Otherwise the ico region has settled what the ports changed when a clock edge comes: the statements that are the same,
     word for word, in both regions get functions of their own in the nba region (Model.twins), and changes in the ico region
     do not wake them.
-  * Busy statements of the ico region are kept apart by the phases in which they are needed.
+  * Statements of the ico region are kept apart by the phases in which they are needed.
   * A list scheduler emits the statements in an order that the dependencies allow, in as few runs per cluster as it
-    can. Every run becomes a function. Locals used by more than one become members.
+    can, and in a run those under the same condition one after the other. Every run becomes a function. Locals used by
+    more than one become members.
 
 The original functions stay for ungated evaluation (`__VgOn` = 0).
 """
@@ -38,9 +39,9 @@ import os
 import re
 
 MAXW, MINW = 700, 80            # largest cluster of quiet statements and smallest function of them (variables and operators)
-BUSY = 0.1                       # changes per cycle from which on a variable is busy
-OP, CALL, KEEP = 0.6, 110, 8     # TSC cycles: an operator, running a function (finding it, comparing what it writes), having one
-CENTERS = 1200                   # clusters of busy statements to start with (see together)
+BUSY = 0.1                       # share of the cycles from which on a function is busy, and a variable of which only the number of changes is known
+OP, CALL, KEEP, GIVE = 0.6, 60, 8, 4     # TSC cycles: an operator, running a function, having one, a word that goes from one to another
+CENTERS = 1200                   # clusters of statements to start with (see together)
 PRO = "auto& vlSelfRef = std::ref(*vlSelf).get();\n"
 LOCAL = re.compile(r"((?:::)?(?:VlWide<\d+>|VlUnpacked<.*>|[CSIQE]Data|double|float)\s*(?:/\*[^*]*\*/)?)\s*(\w+)\s*;", re.S)
 IDENT = re.compile(r"(?<![\w.])[A-Za-z_]\w*")
@@ -65,14 +66,14 @@ class Node:
 class Regroup:
     def __init__(self, m, N, rates, sigs=None, busy=float(os.environ.get("HDLPDES_BUSY", BUSY)), maxw=int(os.environ.get("HDLPDES_MAXW", MAXW)), minw=int(os.environ.get("HDLPDES_MINW", MINW))):
         """rates: {member: (changes per cycle, in each workload)}. sigs: (number of recorded cycles, {member: those in which it
-        changed, one bit each}); without them, a busy variable counts as one that always changes"""
+        changed, one bit each}); a busy variable without them counts as one that always changes"""
         self.m, self.N, self.rates, self.busy, self.maxw, self.minw = m, N, rates, busy, maxw, minw
         self.zero = (0.0,) * len(next(iter(rates.values())))
         self.est = dict(rates)                   # ... and estimates for the other members
         self.ncyc, self.sigs = sigs or (1, {x: 1 for x, r in rates.items() if max(r) >= busy})
         self.esig = dict(self.sigs)
         self.call = float(os.environ.get("HDLPDES_CALL", CALL))      # (tools/fuzz.py makes functions cheap, to get many of them)
-        self.keep = KEEP * self.call / CALL
+        self.keep, self.give = KEEP * self.call / CALL, GIVE * self.call / CALL
         self.ntemp, self.cdef = 0, {}            # conditions kept in a temporary
         self.settled = set()                     # the statements of the ico region
         self.decl = {}                           # promoted-local candidates: name -> C++ type
@@ -463,11 +464,12 @@ class Regroup:
         i = name.find(self.top)
         return tuple(name[i + len(self.top):].split("__DOT__")[:-1]) if i >= 0 else None
 
-    def cluster(self, V):
-        """Sets the cluster of every node: one of `together` if it reads a busy variable, else one of the instance tree."""
+    def estimate(self, V):
+        """Sets how often, and in which cycles, something that a node reads changes. For a variable that the trace does not
+        know (a temporary of Verilator's) it is what holds for the node that writes it (V is in the order of the data flow)."""
         def top(rs):
             return tuple(map(max, zip(self.zero, *rs)))
-        for v in V:                              # (in Verilator's order: an unknown rate is the largest one behind it)
+        for v in V:
             v.rate = top([(self.rates if x in v.W else self.est).get(x, self.zero) for x in v.R])
             for x in v.R:
                 v.sig |= (self.sigs if x in v.W else self.esig).get(x, 0)
@@ -475,12 +477,16 @@ class Regroup:
                 if x not in self.rates:
                     self.est[x] = top([v.rate, self.est.get(x, self.zero)])
                     self.esig[x] = v.sig | self.esig.get(x, 0)
+
+    def cluster(self, V):
+        """Sets the cluster of every node: one of `together` if something that it reads changed in the trace, else one of the
+        instance tree."""
         for v in reversed(V):                    # (a temporary goes with what reads it)
             if v.twin and all(x.startswith("__Vgl") for x in v.W):
                 v.twin = all(V[j].twin for j in v.succ if not v.W.isdisjoint(V[j].R | V[j].W))
         hot = collections.defaultdict(list)
         for v in V:
-            if max(v.rate) >= self.busy:
+            if v.sig or max(v.rate) >= self.busy:
                 v.cl, v.sig = (HOT,), v.sig or (1 << self.ncyc) - 1
                 hot[v.twin, v.need].append(v)
                 continue
@@ -492,7 +498,7 @@ class Regroup:
                     n += 1
                 v.path = a[:n]
         for c, vs in hot.items():
-            self.together(c, vs)
+            self.together((HOT, *c), vs)
         # quiet temporaries: to the first quiet node that uses them
         for v in reversed(V):
             if v.cl is None and v.path is None:
@@ -523,21 +529,30 @@ class Regroup:
                 root[q] = bin_
                 room -= sub[q]
         walk(())
+        size = collections.Counter()
         for v in V:
             if v.cl is None:
                 q = v.path
                 while q not in root:
                     q = q[:-1]
-                v.cl = ("q", v.twin) + root[q]
+                c = ("q", v.twin, v.need) + root[q]
+                v.cl = (*c, size[c] // self.maxw)        # (the statements of one instance can be many)
+                size[c] += v.w
 
     def gain(self, w, p, w2, p2, both):
         """What it costs per recorded cycle that two sets of statements run whenever one of them has to (weights; cycles in which
         each of them and one of them has to), less what one function saves against two."""
         return OP * (w * (both - p) + w2 * (both - p2)) - self.call * (p + p2 - both)
 
+    def words(self, x):
+        """Size of a variable in words (a memory: as one, what is written there is not compared)."""
+        n, _ = self.shape(x)
+        return n if 0 < n <= 64 else 1
+
     def together(self, c, vs):
-        """Clusters of busy statements: those that have to run in the same cycles go together, and others as long as running
-        them in vain costs less than one more function. Greedy: always the pair that gains most."""
+        """Clusters of statements: those that have to run in the same cycles go together, and others as long as running them in
+        vain costs less than one more function and the values that one computes for the other, which have to be stored and
+        compared. Greedy: always the pair that gains most."""
         by = collections.defaultdict(list)
         for v in vs:
             by[v.sig].append(v)
@@ -553,9 +568,18 @@ class Regroup:
                 W.append(w)
                 M.append(list(q))
         P, live, best = [s.bit_count() for s in S], set(range(len(S))), {}
+        src = {x: i for i, q in enumerate(M) for v in q for x in v.W}
+        out = [collections.Counter() for _ in M]         # how many words each one computes for each other one
+        for i, q in enumerate(M):
+            for x in set().union(*(v.R for v in q)):
+                if src.get(x, i) != i:
+                    out[src[x]][i] += self.words(x)
+
+        def price(i, j):
+            return self.gain(W[i], P[i], W[j], P[j], (S[i] | S[j]).bit_count()) - self.give * (P[i] * out[i][j] + P[j] * out[j][i])
 
         def look(i):
-            best[i] = min(((self.gain(W[i], P[i], W[j], P[j], (S[i] | S[j]).bit_count()), j) for j in live if j != i), default=(0, -1))
+            best[i] = min(((price(i, j), j) for j in live if j != i), default=(0, -1))
         for i in live:
             look(i)
         while live:
@@ -566,18 +590,24 @@ class Regroup:
             S[i], W[i], M[i] = S[i] | S[j], W[i] + W[j], M[i] + M[j]
             P[i] = S[i].bit_count()
             live.discard(j)
+            out[i].update(out[j])
+            for k in live:
+                if j in out[k]:
+                    out[k][i] += out[k].pop(j)
+            del out[i][i]
             for k in live:
                 if k == i or best[k][1] in (i, j):
                     look(k)
                 else:
-                    best[k] = min(best[k], (self.gain(W[i], P[i], W[k], P[k], (S[i] | S[k]).bit_count()), i))
+                    best[k] = min(best[k], (price(i, k), i))
         for i in live:
             for v in M[i]:
-                v.cl = (HOT, *c, i)
+                v.cl = (*c, i)
 
     # ---------------------------------------------------------------- order
     def order(self, V):
-        """Runs of nodes: a topological order that stays in a cluster as long as something in it is ready."""
+        """Runs of nodes: a topological order that stays in a cluster as long as something in it is ready, and there with the
+        statements that share a condition, which then need one if (see emit)."""
         npred = [v.npred for v in V]
         ready, left = collections.defaultdict(set), collections.Counter()
         for i, v in enumerate(V):
@@ -608,12 +638,29 @@ class Regroup:
                 c = min(full, key=lambda c: min(ready[c]))
             else:
                 c = max(cs, key=lambda c: (size[c] / left[c], -min(ready[c])))
-            run, h = [], list(ready[c])
-            heapq.heapify(h)
+            run, h, last, todo = [], collections.defaultdict(list), (), set()
+
+            def put(i):                          # under every condition that opens its first statement, and under none
+                p = tuple(q[0] for q in V[i].its[0].conds)
+                for k in range(len(p) + 1):
+                    heapq.heappush(h[p[:k]], i)
+                todo.add(i)
+            for i in ready[c]:
+                put(i)
             ready[c] = set()
             size.pop(c, None)
-            while h:
-                i = heapq.heappop(h)
+            while todo:                          # next: what shares most conditions with the last statement, then the first one
+                k = len(last)
+                while True:
+                    q = h[last[:k]]
+                    while q and q[0] not in todo:
+                        heapq.heappop(q)
+                    if q:
+                        break
+                    k -= 1
+                i = heapq.heappop(q)
+                todo.discard(i)
+                last = tuple(q[0] for q in V[i].its[-1].conds)
                 run.append(i)
                 left[c] -= V[i].w + 1
                 for j in V[i].succ:
@@ -622,7 +669,7 @@ class Regroup:
                         size.pop(V[j].cl, None)
                     if not npred[j]:
                         if V[j].cl == c:
-                            heapq.heappush(h, j)
+                            put(j)
                         else:
                             ready[V[j].cl].add(j)
             done += len(run)
@@ -636,12 +683,15 @@ class Regroup:
             s = 0
             for i in r:
                 s |= V[i].sig
-            L.append([c, list(r), sum(V[i].w for i in r), s, max(s.bit_count(), 0 if c[0] == HOT else max(max(V[i].rate) for i in r) * self.ncyc)])
+            L.append([c, list(r), sum(V[i].w for i in r), s, max(s.bit_count(), 0 if c[0] == HOT else max(max(V[i].rate) for i in r) * self.ncyc),
+                      set().union(*(V[i].R for i in r)), set().union(*(V[i].W for i in r))])
 
         def cost(a, b):
+            if a[0][2] != b[0][2]:               # (other phases need it)
+                return 1
             if a[0][0] != HOT and b[0][0] != HOT:
                 return -1 if a[0] == b[0] or a[2] < self.minw and b[2] < self.minw else 1
-            return self.gain(a[2], a[4], b[2], b[4], max((a[3] | b[3]).bit_count(), a[4], b[4])) - self.keep * self.ncyc
+            return self.gain(a[2], a[4], b[2], b[4], max((a[3] | b[3]).bit_count(), a[4], b[4])) - self.keep * self.ncyc - self.give * a[4] * sum(map(self.words, a[6] & b[5]))
         price = [cost(a, b) for a, b in zip(L, L[1:])]
         while price:
             k = min(range(len(price)), key=price.__getitem__)
@@ -654,10 +704,12 @@ class Regroup:
             a[2] += b[2]
             a[3] |= b[3]
             a[4] = max(a[3].bit_count(), a[4], b[4])
+            a[5] |= b[5]
+            a[6] |= b[6]
             price[k:k + 2] = [cost(a, L[k + 1])] if k + 1 < len(L) else []
             if k:
                 price[k - 1] = cost(L[k - 1], a)
-        return [q[:3] for q in L]
+        return [q[:3] + q[4:5] for q in L]
 
     # ---------------------------------------------------------------- output
     def emit(self, its):
@@ -724,28 +776,38 @@ class Regroup:
             for a, ports in enumerate(m.asks["comb"]):
                 self.back(seqs.get("eval_ico", ()), set(ports) | must, 1 << a)
             self.back(seqs.get("eval_nba", ()), set(m.asks["edge"]) | must, 1)
-        texts, lists, twins, gone, ico = [], {}, {}, set(), []
+        texts, lists, twins, gone, ico, work = [], {}, {}, set(), [], {}
         for r, seq in seqs.items():
-            ncalls, nguards = [], []
-            for f0, guard, its in seq:
+            for i, (_, _, its) in enumerate(seq):
                 if its is None:
-                    ncalls.append(f0)
-                    nguards.append(guard)
                     continue
-                V = self.nodes(its, r == "eval_nba")
+                V = work[r, i] = self.nodes(its, r == "eval_nba")
                 self.stat["statements"] += len(its)
                 if r == "eval_ico":
                     self.settled.update(map(self.key, its))
                 else:
                     if phased:
-                        V = self.drop(V, gone)
+                        V = work[r, i] = self.drop(V, gone)
                     for v in V:
                         v.need = 0
+        for _ in range(2):                       # (each region reads temporaries that the other one writes)
+            for V in work.values():
+                self.estimate(V)
+        for r, seq in seqs.items():
+            ncalls, nguards = [], []
+            for i, (f0, guard, its) in enumerate(seq):
+                if its is None:
+                    ncalls.append(f0)
+                    nguards.append(guard)
+                    continue
+                V = work[r, i]
                 self.cluster(V)
-                for c, run, w in self.order(V):
+                for c, run, w, often in self.order(V):
                     fn = f"{r[5:]}_group__{len(texts)}"
                     texts.append([x for q in run for x in V[q].its])
                     self.log.append((fn, c, w, max(sum(V[q].w * min(1.0, V[q].rate[i]) for q in run) for i in range(len(self.zero)))))
+                    if often >= self.busy * self.ncyc:
+                        m.busy.add(fn)
                     if r == "eval_ico":
                         ico.append(len(texts) - 1)
                         m.parts[fn] = [(V[q].R, V[q].W, self.keeps(V[q])) for q in run]
@@ -786,7 +848,6 @@ class Regroup:
                 "".join(f"    {self.decl[x]} {x};\n" for x in sorted(local[g])) + t))
         m.regrouped = lists
         m.replaced = {fn for fn in A if A[fn]}
-        m.busy = {fn for fn, c, _, _ in self.log if c[0] == HOT}
         # A region has temporaries of its own, and one that functions share goes stale when the other region runs. Then it can
         # get its old value again, and who reads it is not told, although the other region has overwritten what they compute
         # from it with something else. So these readers have to hear of the changes in the other region themselves.

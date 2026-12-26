@@ -401,11 +401,11 @@ def make(seed, a):
     rates = {s: [r.choice((0.0, 0.001, 0.03, 0.3, 1.0))] for s in g.signals if r.random() < 0.9}
     tab, call = {"workloads": ["w"], "rates": rates}, None
     r = random.Random(f"cycles {seed}")                  # (of its own: a seed keeps its design)
-    if r.random() < 0.75:                                # the cycles in which the busy ones change: some share them, most do not
+    if r.random() < 0.75:                                # the cycles in which they change: some share them, most do not
         n = 64 * r.randint(1, 3)
-        sets = [sum((r.random() < q) << i for i in range(n)) or 1 for q in (0.1, 0.3, 0.3, 0.5, 0.8)] + [(1 << n) - 1]
+        sets = [sum((r.random() < q) << i for i in range(n)) or 1 for q in (0.01, 0.03, 0.1, 0.3, 0.3, 0.5, 0.8)] + [(1 << n) - 1]
         tab.update(cycles=n, sets=[f"{x:x}" for x in sets],
-                   changed={s: len(sets) - 1 if q[0] == 1 else r.randrange(len(sets)) for s, q in rates.items() if q[0] >= 0.05 and r.random() < 0.9})
+                   changed={s: len(sets) - 1 if q[0] == 1 else r.randrange(len(sets)) for s, q in rates.items() if q[0] and r.random() < 0.9})
         call = r.choice((1, 10, None))                   # (how much a function costs, see regroup.CALL: a cheap one can be small)
     with gzip.open(os.path.join(d, "rates.json.gz"), "wt") as f:
         json.dump(tab, f)

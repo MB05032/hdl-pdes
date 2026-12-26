@@ -27,7 +27,7 @@ usage (how it works, what it was measured on and where it ends: docs/PARTITIONIN
   tools/autosplit.py polish DESIGN ...                 variants of the best split (compiles, then needs a quiet machine)
   tools/autosplit.py scale DESIGN --shapes 1x8,2x4 --link 10 ...   what other computers would bring, by the replay
   tools/autosplit.py check DESIGN ...                  the best split against monolithic Verilator
-  tools/autosplit.py run DESIGN --window A:B           all of it, --rounds times
+  tools/autosplit.py run DESIGN --window A:B           all of it, with several rounds of search, compile and measure
   tools/autosplit.py calibrate                         fits the machine constants to all splits measured so far
 """
 import argparse
@@ -917,7 +917,7 @@ def assemble(sp, tg, windows, ratios):
     for r in rows:
         st[r[0] + 1] += 1
     cyc = sum(wcyc)
-    # changes per cycle of every signal, by names that hold in any split, and in which cycles the busy ones changed
+    # changes per cycle of every signal, by names that hold in any split, and in which cycles it changed
     rates, changed, n = {}, {}, ln * len(range(2, count, 4))
     for p in range(sp.k):
         name, bits_ = gsplit.Split.signal_names(sp, p), recs[p][4][1]
@@ -925,7 +925,7 @@ def assemble(sp, tg, windows, ratios):
             y = name(x)
             for z in {y, gsplit.whole_name(y)} if y else ():     # (another split may cut a bus into other parts)
                 rates[z] = max(rates.get(z, 0.0), round(c / n, 5))
-                if c >= SHOWN * n:
+                if c:
                     changed[z] = changed.get(z, 0) | int.from_bytes(bits_[i].tobytes(), "little")
     A = {k: np.array(v, np.float32 if k in ("rW", "rS") else np.int32) for k, v in A.items()}
     A.update(work=np.array(work, complex).reshape(-1, 4), cost=cost / cyc, rO=np.array(rO), step=np.cumsum(st), ev=np.array(ev),
@@ -1032,11 +1032,11 @@ def moved(a, b, work, K):
 
 
 # ------------------------------------------------------------------------------ fused splits
-SHOWN, KEPT = 0.05, 1024         # signals that change at least so often are recorded cycle by cycle; cycles kept for them
+KEPT = 1024                      # recorded cycles that the table of the change rates keeps
 
 
 def rates_table(names, Ts):
-    """How often the signals change, as counted in traces (one value per workload), and for the busy ones in which cycles."""
+    """How often the signals change, as counted in traces (one value per workload), and in which cycles."""
     out = {"workloads": names, "rates": {x: [T["rates"].get(x, 0.0) for T in Ts] for x in sorted(set().union(*(T["rates"] for T in Ts)))}}
     if not all(T.get("changed", (0,))[0] >= 64 for T in Ts):
         return out
@@ -1360,7 +1360,7 @@ def cmd_trace(a):
     P = paths(a.design)
     sp = analysed(a.design, P["units"], True)
     lo, hi = map(int, a.window.split(":"))
-    n = 4 * a.windows
+    n = 4 * max(4, min(a.windows, (hi - lo) // 256))     # (at most half of a short run, in windows of 32 cycles or more)
     ln = min(a.len, max(8, (hi - lo) // (2 * n)))
     win = (lo, ln, max(ln, (hi - lo - ln) // max(1, n - 1)), n)
     tree = costs.Tree(a.design)
@@ -1386,7 +1386,7 @@ def cmd_trace(a):
             os.remove(f"{tg}.{p}")
         c = in_split(A["cost"], machine(), a.parts)
         total += c / len(a.names.split(","))
-        print(f"{a.design} {name}: {a.windows} windows of {ln} cycles from {win[0]} to {hi}, {len(A['rU'])} evals; work of all units "
+        print(f"{a.design} {name}: {n // 4} windows of {ln} cycles from {win[0]} to {hi}, {len(A['rU'])} evals; work of all units "
               f"{c.sum():,.0f} TSC per cycle; {r['cycles'] / r['wall_sec']:,.0f} cycles/s, {time.time() - t0:.0f} s", flush=True)
     if a.verbose:
         inv = collections.defaultdict(list)
@@ -1617,11 +1617,16 @@ def cmd_run(a):
     if open(f).read() != old:
         cmd_build(a)
         cmd_trace(a)
-    for _ in range(a.rounds):
+    best = math.inf
+    for i in range(a.rounds):                    # (every round corrects the replay; after the third one only as long as that pays)
         if not cmd_search(a):
             break
         cmd_compile(a)
         cmd_measure(a)
+        now = min(json.loads(x)["wall"] for x in open(paths(a.design, a.tag)["meas"]))
+        if i > 1 and now > 0.99 * best:
+            break
+        best = now
     cmd_polish(a)
     cmd_check(a)
 
@@ -1644,14 +1649,15 @@ def cmd_scale(a):
         for shape in a.shapes.split(","):
             M, C = map(int, shape.split("x"))
             for link in map(float, a.link.split(",") if M > 1 else ["0"]):
-                par = dict(params, M=M, link=link, post=a.post, size=size)
+                par = dict(params, M=M, link=link, post=a.post, size=size, rest=a.rest)
                 seeds = [r["part"] for r in sorted(rows, key=lambda r: r["wall"]) if max(r["part"]) < M * C][:4]
                 res, msg = search(f, par, M * C, a.effort, a.secs, a.threads, seeds, keep=2, stride=stride, seed=a.seed)
                 r = next(r for r in res if not r["clash"])
                 spec = spec_of(sp, tree, r["part"], f"tools/autosplit.py scale {shape}, workload {a.names}", rates=rates)
                 if M > 1:
                     spec["machines"] = [p // C for p in range(M * C)]
-                write_if_changed(os.path.join(P["dir"], f"scale_{shape}" + f"_{link:g}us" * (M > 1) + f"_{size:g}times" * (size != 1) + ".json"), json.dumps(spec, indent=1))
+                if not a.rest:                   # (the runtime cannot do that)
+                    write_if_changed(os.path.join(P["dir"], f"scale_{shape}" + f"_{link:g}us" * (M > 1) + f"_{size:g}times" * (size != 1) + ".json"), json.dumps(spec, indent=1))
                 print(f"  {shape}" + f", {link:g} µs apart" * (M > 1) + f": {r['wall']:,.0f} TSC/cycle, {one / r['wall']:.2f} times one core; busy {100 * r['bal'] / r['wall']:.0f}%, "
                       f"{r['msgs']} messages, {r['evals']} evals", flush=True)
     R.close()
@@ -1762,8 +1768,8 @@ def main():
     ap.add_argument("--exact-resets", action="store_true", help="units: follow asynchronous resets between partitions like any other signal "
                     "(slower; trace turns it on by itself if a design asserts resets in mid-run and its outputs change)")
     ap.add_argument("--window", default="2000:42000", help="cycles A:B the workload is sampled and measured in")
-    ap.add_argument("--windows", type=int, default=16, help="sampled windows (as many again for each other measurement)")
-    ap.add_argument("--len", type=int, default=128, help="cycles per window")
+    ap.add_argument("--windows", type=int, default=64, help="sampled windows (as many again for each other measurement)")
+    ap.add_argument("--len", type=int, default=64, help="cycles per window")
     ap.add_argument("--names", default="w", help="the workloads, comma-separated: each has its trace and measurements; what counts is the mean")
     ap.add_argument("--prepare", default="", help="command that selects a workload, {} for its name")
     ap.add_argument("--clock-ratio", default="")
@@ -1780,12 +1786,13 @@ def main():
     ap.add_argument("--fresh", action="store_true", help="search: ignore earlier measurements")
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--again", action="store_true", help="measure: also what was measured before")
-    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--rounds", type=int, default=6, help="run: rounds of search, build and measurement at most (three, and more while each is worth 1%%)")
     ap.add_argument("--cycles", type=int, default=0, help="check: cycles to compare (default: to the end of the window)")
     ap.add_argument("--shapes", default="1x8,2x4", help="scale: computers to try, machines x cores of each")
     ap.add_argument("--link", default="10", help="scale: one-way delays between two machines, in microseconds")
     ap.add_argument("--post", type=float, default=1, help="scale: what a message to another machine costs each end, in microseconds")
     ap.add_argument("--sizes", default="1", help="scale: as if all logic took this many times as long (to judge larger designs)")
+    ap.add_argument("--rest", type=float, default=0, help="scale: as if this share of the logic of a rising edge ran after the messages that it sends")
     ap.add_argument("--tag", default="", help="suffix of the candidate files (independent searches)")
     ap.add_argument("--raw", action="store_true", help="trace: keep the raw records")
     ap.add_argument("--verbose", action="store_true")

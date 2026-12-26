@@ -33,9 +33,14 @@ rewrite makes a function run only when it might change something:
     counted and timed. From that, the functions that ran in nearly every eval they were
     triggered in become hot: they always run, and what only hot functions read is neither
     saved nor compared. The share of evals that makes a function hot is the one with the
-    least total time. If even that costs more than running everything, the model goes back
-    to Verilator's own code until the next sample. Busy logic costs what it costs in
-    Verilator, idle logic nothing, and both kinds can share a partition.
+    least total time. If even that takes longer than Verilator's own code, which runs
+    everything, the model goes back to that code until the next sample. Both are timed by
+    turns, 128 evals each, and older times count less and less. Evals that other partitions
+    wait for count twice, because only the gate can put off what these do not need. Where most
+    logic rests, Verilator's own code takes many times as long, and all partitions wait for the
+    one that tries it. So the longer the gate has been clearly better, the longer the model does
+    without a comparison (on Earl Grey the comparisons had taken 10% of the time). Busy logic
+    costs what it costs in Verilator, idle logic nothing, and both kinds can share a partition.
 
 Exactness: a skipped function's inputs equal those of its last run and its outputs hold
 what that run wrote, so running it would change nothing. A function that is put off runs
@@ -1069,6 +1074,8 @@ class Model:
               "    CData __VgStat = 0;",
               "    CData __VgTime = 0;                  // 1: time every function, 2: record in __VgTr which ones run",
               "    CData __VgTry = 0;",
+              "    CData __VgRest = 0;                  // samples without a comparison with Verilator's own code ...",
+              "    CData __VgSkip = 0;                  // ... and those that are left",
               "    uint32_t __VgPer = 0;",
               "    uint64_t __VgHash = 0, __VgT0 = 0, __VgIn = 0;",
               "    uint64_t __VgTt[2] = {};",
@@ -1450,6 +1457,7 @@ inline uint64_t ng_t0(const Root* r) { return VL_UNLIKELY(r->__VgPhase == NG_SAM
 RUNTIME = r'''
 constexpr uint32_t NG_SETTLES = 4, NG_SAMPLES = 64, NG_TRIES = 4, NG_TRYEVALS = 64, NG_PERIOD = 8192, NG_LONGEST = 65536;   // evals
 constexpr uint32_t NG_DENSE = 512;           // the period with __VgStat set (statistics of a whole run, see ng_dump)
+constexpr uint32_t NG_REST = 63;             // samples at most between two comparisons with Verilator's own code
 constexpr float NG_CLOCK = 25, NG_CALL = 12;  // TSC cycles: reading the clock; finding and calling a function
 inline void ng_mark(Root* r, uint32_t a, uint32_t b) {
   for (uint32_t k = a; k < b; k++) r->__VgDirty[NG_DL[k].w] |= NG_DL[k].m;
@@ -1613,8 +1621,9 @@ void ng_next(Root* r) {
       return;
     case NG_SAMPLE:
       ng_decide(r);
-      r->__VgTry = 0;
-      r->__VgTt[0] = r->__VgTt[1] = 0;
+      r->__VgTry = r->__VgOn == 1 && !r->__VgSkip ? 0 : NG_TRIES;
+      if (r->__VgSkip) r->__VgSkip--;
+      for (uint64_t& x : r->__VgTt) x -= x / 10;
       if (r->__VgStat) {                     // how long does every function take now, with the gate's work for it?
         r->__VgPhase = NG_COUNT;
         r->__VgWin = NG_SAMPLES;
@@ -1628,19 +1637,21 @@ void ng_next(Root* r) {
       break;
     case NG_TRY:
       r->__VgTry++;
+      if (r->__VgTry == 2 && r->__VgTt[1] > 2 * r->__VgTt[0]) r->__VgTry = NG_TRIES;    // (once each is enough)
       break;
     default:
       r->__VgWin = ~0u;
       return;
   }
-  // Is this faster than Verilator's own code, which runs everything without any bookkeeping? By turns, both are timed.
-  if (r->__VgOn == 1 && r->__VgTry < NG_TRIES) {
+  // Is Verilator's own code faster, which runs everything without any bookkeeping? By turns, both are timed.
+  if (r->__VgTry < NG_TRIES) {
     r->__VgPhase = NG_TRY;
     r->__VgWin = NG_TRYEVALS + NG_SETTLES;
     ng_go(r, !(r->__VgTry & 1));
     return;
   }
   const bool plain = r->__VgPlain = r->__VgTt[1] < r->__VgTt[0];
+  if (r->__VgPhase == NG_TRY) r->__VgSkip = r->__VgRest = 4 * r->__VgTt[1] < 5 * r->__VgTt[0] ? 0 : std::min(2 * r->__VgRest + 1u, NG_REST);
   uint64_t h = 1469598103934665603ULL + plain;   // the same choice as last time: look again later
   for (uint32_t w = 0; w < NG_NW && !plain; w++) h = (h ^ r->__VgHot[w]) * 1099511628211ULL;
   r->__VgPer = r->__VgStat ? NG_DENSE : h == r->__VgHash && r->__VgPer ? std::min(2 * r->__VgPer, NG_LONGEST) : NG_PERIOD;
@@ -1698,7 +1709,7 @@ bool @R___ng_enter(@R* vlSelf) {
     @CLEAR
     if (VL_UNLIKELY(i == 10000)) VL_FATAL_MT(__FILE__, __LINE__, "", "evaluation did not converge");
   }
-  if (tm && vlSelf->__VgWin <= NG_TRYEVALS) vlSelf->__VgTt[0] += __rdtsc() - t0;
+  if (tm && vlSelf->__VgWin <= NG_TRYEVALS) vlSelf->__VgTt[0] += (ask ? 2 : 1) * (__rdtsc() - t0);
 @CHECK1  if (VL_UNLIKELY(--vlSelf->__VgWin == 0)) ng_next(vlSelf);
   return true;
 }
@@ -1719,7 +1730,7 @@ void @R___ng_leave(@R* vlSelf) {
     vlSelf->__VgWin = 1;
     return;
   }
-  if (vlSelf->__VgPhase == NG_TRY && vlSelf->__VgWin <= NG_TRYEVALS) vlSelf->__VgTt[1] += __rdtsc() - vlSelf->__VgT0;
+  if (vlSelf->__VgPhase == NG_TRY && vlSelf->__VgWin <= NG_TRYEVALS) vlSelf->__VgTt[1] += (vlSelf->__VgAsk ? 2 : 1) * (__rdtsc() - vlSelf->__VgT0);
   if (VL_UNLIKELY(--vlSelf->__VgWin == 0)) ng_next(vlSelf);
 }
 '''

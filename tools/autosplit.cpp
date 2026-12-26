@@ -102,6 +102,7 @@ struct Param {
   // Several machines: the partitions are dealt out in blocks of K / M. Between two of them a message takes lat2, and costs each end `post`
   int M = 1; double lat2 = 0, post = 0;
   double size = 1;                               // as if all logic took this many times as long
+  double rest = 0;                               // as if this share of the logic of a rising edge ran after its messages are sent
   int mach(int P) const { return P * M / K; }
 };
 
@@ -369,7 +370,8 @@ struct Engine {
           R.idle[P] += t0[P] - tp[P];
           const double c = cost(b + P * maxn, P, 0, rising);
           R.busy[P] += c; if (detail) R.per[P][rising ? 0 : maxn] += c;
-          tp[P] = done[P * maxn][!rising] = t0[P] + c;
+          tp[P] = t0[P] + c;
+          done[P * maxn][!rising] = tp[P] - (rising && has[b + P * maxn] ? A.rest * Cw[b + P * maxn] : 0.0);
         }
         for (const Ev& e : evs) {
           if (!(e.mask & ev)) continue;
@@ -457,7 +459,7 @@ int main(int argc, char** argv) {
     if (k == "lat") A.lat = v; else if (k == "msg") A.msg = v; else if (k == "word") A.word = v; else if (k == "app") A.app = v;
     else if (k == "appw") A.appw = v; else if (k == "step") A.step = v; else if (k == "fix") A.fix = v; else if (k == "cin") A.cin = v; else if (k == "pi") A.pi = v;
     else if (k == "cold") A.cold = v; else if (k == "cold1") A.cold1 = v; else if (k == "big") A.big = v;
-    else if (k == "M") A.M = v; else if (k == "link") A.lat2 = v * ticks(); else if (k == "post") A.post = v * ticks(); else if (k == "size") A.size = v;
+    else if (k == "M") A.M = v; else if (k == "link") A.lat2 = v * ticks(); else if (k == "post") A.post = v * ticks(); else if (k == "size") A.size = v; else if (k == "rest") A.rest = v;
     else if (k == "K") A.K = v; else if (k == "threads") threads = v; else if (k == "stride") stride = v;
     else if (k == "secs") secs = v; else if (k == "seed") seed = v; else if (k == "keep") keep = v; else if (k == "starts") starts = v; else if (k == "rough") rough = v; else if (k == "firsts") firsts = v; else if (k == "effort") effort = v;
     else { fprintf(stderr, "unknown parameter %s\n", k.c_str()); exit(2); }
