@@ -15,7 +15,8 @@
               with the least time per cycle. Nothing is compiled for it.
   4. check    The best candidates are compiled as real splits, compared with monolithic Verilator and measured.
               The time that each partition spent in evals corrects the costs of the units in it, and the search
-              runs again.
+              runs again. In the end the best split is also tried with whole instances where the search put all of
+              their units together, and without the change gate where that hardly helps.
 
 usage (how it works, what it was measured on and where it ends: docs/PARTITIONING.md):
   tools/autosplit.py units|build DESIGN ...            (compute-heavy)
@@ -23,6 +24,8 @@ usage (how it works, what it was measured on and where it ends: docs/PARTITIONIN
   tools/autosplit.py search DESIGN --parts 4 ...       (compute-heavy)
   tools/autosplit.py compile DESIGN ...                (compute-heavy)
   tools/autosplit.py measure DESIGN ...                (needs a quiet machine)
+  tools/autosplit.py polish DESIGN ...                 variants of the best split (compiles, then needs a quiet machine)
+  tools/autosplit.py scale DESIGN --shapes 1x8,2x4 --link 10 ...   what other computers would bring, by the replay
   tools/autosplit.py check DESIGN ...                  the best split against monolithic Verilator
   tools/autosplit.py run DESIGN --window A:B           all of it, --rounds times
   tools/autosplit.py calibrate                         fits the machine constants to all splits measured so far
@@ -462,7 +465,7 @@ def ancestors(tree, P):
 
 # ------------------------------------------------------------------------------ analysed splits
 KEEP = ("design", "mode", "trace", "k", "cls", "mods", "chans", "pin", "clocks", "dom", "reset", "width", "unit_part", "unit_of",
-        "glue_seq", "expand_all", "duplicated", "dir", "skipfall", "gated", "comb_through", "notes", "nclasses", "exe", "G",
+        "glue_seq", "glue_name", "expand_all", "duplicated", "dir", "skipfall", "gated", "comb_through", "notes", "nclasses", "exe", "G",
         "cells", "nets", "pname", "early", "exact_resets", "laxreset")
 
 
@@ -1066,15 +1069,15 @@ def write_rates(design, names):
     return f
 
 
-def spec_of(sp, tree, part, note="", coarse=False, rates=None):
+def spec_of(sp, tree, part, note="", whole=False, rates=None):
     """The partition spec of an assignment of units (sp: the unit-level split). By default the units stay as they were
-    replayed: the same instances flattened, the same flip-flops of flattened logic in each partition. coarse: a subtree
-    that lies in one partition is one unit (faster code, but a combinational path through it can cost a phase)."""
+    replayed: the same instances flattened, the same flip-flops of flattened logic in each partition. whole: a subtree
+    that lies in one partition is one unit."""
     units = {P: part[q] for P, q in sp.unit_part.items()}
     expand = {P: part[sp.unit_of[q]] for P, q in sp.expand_all.items() if q in sp.unit_of}
     glue = {cn: part[q] for cn, q in sp.glue_seq.items()}
     dup = sorted(sp.duplicated)
-    if coarse:
+    if whole:
         under = collections.defaultdict(set)
         for P, q in list(units.items()) + [(P + ".", q) for P, q in expand.items()]:
             for Q in ancestors(tree, P):
@@ -1094,7 +1097,14 @@ def spec_of(sp, tree, part, note="", coarse=False, rates=None):
     for cn, q in glue.items():
         by[gsplit.cell_path(cn)][q] += 1
     g = {"@" + P: c.most_common(1)[0][0] for P, c in by.items()}
-    g.update({cn: q for cn, q in glue.items() if q != g["@" + gsplit.cell_path(cn)]})
+    names = getattr(sp, "glue_name", {})
+    net = collections.defaultdict(set)           # (flip-flops by the names of their nets, with the bit if a net is divided)
+    for cn, q in glue.items():
+        net[names.get(cn, (cn,))[0]].add(q)
+    for cn, q in glue.items():
+        if q != g["@" + gsplit.cell_path(cn)]:
+            n, i = names.get(cn, (cn, 0))
+            g[n if len(net[n]) == 1 else f"{n}[{i}]"] = q
     spec = {"units": dict(sorted(units.items())), "from": note}
     if rates:
         spec["rates"] = rates
@@ -1392,7 +1402,7 @@ def cmd_search(a):
     A = load_traces(a.design, a.names.split(","))
     params = machine()
     rows = [json.loads(x) for x in open(P["meas"])] if os.path.exists(P["meas"]) and not a.fresh else []
-    rows = [r for r in rows if len(r["part"]) == sp.k]
+    rows = [r for r in rows if len(r["part"]) == sp.k and not r.get("variant")]
     corr = factors(sp, A, rows, params, P) if rows else None
     if a.verbose and rows:
         print("  work of the partitions, measured over replayed: " + "; ".join(os.path.basename(r["spec"])[:-5] + "".join(
@@ -1441,24 +1451,23 @@ def cmd_compile(a):
     sp = analysed(a.design, P["units"], True)
     tree = costs.Tree(a.design)
     built = json.load(open(P["built"])) if os.path.exists(P["built"]) else []
-    have = {(tuple(b["part"]), b["coarse"]) for b in built}
+    have = {tuple(b["part"]) for b in built}
     rates = write_rates(a.design, a.names.split(","))
     for r in json.load(open(P["cand"]))["pick"]:
-        for coarse in ((False, True) if a.coarse else (False,)):
-            if (tuple(r["part"]), coarse) in have:
-                continue
-            f = os.path.join(P["dir"], f"a{a.tag}{len(built)}{'c' if coarse else ''}.json")
-            write_if_changed(f, json.dumps(spec_of(sp, tree, r["part"], f"tools/autosplit.py, workload {a.names}", coarse, rates), indent=1))
-            t0 = time.time()
-            q = analysed(a.design, f)
-            if q is None:
-                bad = json.load(open(P["bad"])) if os.path.exists(P["bad"]) else []
-                json.dump(bad + [{k: r[k] for k in ("part", "K", "msgs", "evals")}], open(P["bad"], "w"))
-                continue
-            built.append({"spec": f, "exe": q.exe, "k": q.k, "part": r["part"], "map": part_map(sp, r["part"], q), "coarse": coarse,
-                          "K": r["K"], "pred": {k: r[k] for k in ("wall", "busy", "evt", "msgs", "evals", "unit")}})
-            json.dump(built, open(P["built"], "w"))
-            print(f"{os.path.basename(f)}: {time.time() - t0:.0f} s", flush=True)
+        if tuple(r["part"]) in have:
+            continue
+        f = os.path.join(P["dir"], f"a{a.tag}{len(built)}.json")
+        write_if_changed(f, json.dumps(spec_of(sp, tree, r["part"], f"tools/autosplit.py, workload {a.names}", rates=rates), indent=1))
+        t0 = time.time()
+        q = analysed(a.design, f)
+        if q is None:
+            bad = json.load(open(P["bad"])) if os.path.exists(P["bad"]) else []
+            json.dump(bad + [{k: r[k] for k in ("part", "K", "msgs", "evals")}], open(P["bad"], "w"))
+            continue
+        built.append({"spec": f, "exe": q.exe, "k": q.k, "part": r["part"], "map": part_map(sp, r["part"], q), "K": r["K"],
+                      "pred": {k: r[k] for k in ("wall", "busy", "evt", "msgs", "evals", "unit")}})
+        json.dump(built, open(P["built"], "w"))
+        print(f"{os.path.basename(f)}: {time.time() - t0:.0f} s", flush=True)
     gsplit.Elaborated.last = None
 
 
@@ -1512,6 +1521,67 @@ def cmd_measure(a):
               f"replayed {[round(x) for x in r['pred']['evt']]}; messages {r['msgs']:.0f} / {r['pred']['msgs']}")
 
 
+def whole(a, sp, r):
+    """The spec of a measured split with instances as units again that had been opened and lie in one partition: their logic is
+    compiled from the source, which is a little faster than from the netlist. None if that is less than 1% of the design."""
+    spec, tree = json.load(open(r["spec"])), costs.Tree(a.design)
+    new = spec_of(sp, tree, r["part"], spec["from"], True, spec.get("rates"))
+    own, inside = costs.static_costs(tree), lambda P, units: any(Q in units for Q in ancestors(tree, P + "."))
+    gain = sum(c for P, c in own.items() if inside(P, new["units"]) and not inside(P, spec["units"])) / sum(own.values())
+    print(f"{os.path.basename(r['spec'])}: {100 * gain:.1f}% of the design is logic of opened instances that lie in one partition", flush=True)
+    return new if gain > 0.01 else None
+
+
+def ungated(a, sp, r):
+    """The spec of a measured split without the change gate in the partitions that hardly gain from it. Where all logic is always
+    busy, the gate costs a few percent even if it leaves everything to Verilator's code. To find these partitions, the split runs
+    with Verilator's code in all of them. From Verilator 5.050 on, that code is slower in a gated build than in one without a gate
+    (the gate needs functions that these versions would inline), so that more partitions are worth a try."""
+    lo, hi = map(int, a.window.split(":"))
+    busy, q = [], analysed(a.design, r["spec"])
+    for name in r["by"]:
+        prepare(a, name)
+        busy.append(min((run_split(a.design, r["exe"], r["k"], (lo, hi), a.clock_ratio, prof=True, gate="0") for _ in range(2)),
+                        key=lambda x: x["wall"])["busy"])
+    busy, of = np.mean(busy, axis=0), collections.defaultdict(list)
+    for p in range(r["k"]):                      # (partitions with the same model stay alike)
+        of[q.cls[p]].append(p)
+    near = 1.3 if vr.vversion() >= (5, 50) else 1.1
+    no = {p for ps in of.values() if all(busy[p] < near * r["busy"][p] for p in ps) for p in ps}
+    print(f"{os.path.basename(r['spec'])}: evals {[round(x) for x in r['busy']]}, without gating {[round(x) for x in busy]}", flush=True)
+    return dict(json.load(open(r["spec"])), ungated=sorted(u for u, p in q.unit_of.items() if p in no)) if no else None
+
+
+def cmd_polish(a):
+    """Two variants of the fastest split, which the replay cannot tell apart: whole instances, then fewer gates. Those that may pay
+    are built, and timed by turns with the split that they come from. The faster one stays."""
+    P = paths(a.design, a.tag)
+    sp = analysed(a.design, P["units"], True)
+    rows = [json.loads(x) for x in open(P["meas"])]
+    best = min(rows, key=lambda r: r["wall"])
+    if any("variant" in r and r["part"] == best["part"] for r in rows):
+        return                                   # (done before)
+    for mark, change in (("w", whole), ("u", ungated)):
+        rows = [json.loads(x) for x in open(P["meas"])]
+        r = min(rows, key=lambda r: r["wall"])
+        spec = change(a, sp, r)
+        if spec is None:
+            continue
+        f = r["spec"][:-5] + mark + ".json"
+        write_if_changed(f, json.dumps(spec, indent=1))
+        q = analysed(a.design, f)
+        if q is None:
+            continue
+        built = [b for b in json.load(open(P["built"])) if b["spec"] != f]
+        old = next(b for b in built if b["spec"] == r["spec"])
+        built.append(dict(old, spec=f, exe=q.exe, k=q.k, map=part_map(sp, r["part"], q), variant=old.get("variant", "") + mark))
+        json.dump(built, open(P["built"], "w"))
+        with open(P["meas"], "w") as out:        # (both are measured now)
+            out.writelines(json.dumps(x) + "\n" for x in rows if x is not r)
+        gsplit.Elaborated.last = q = None
+        cmd_measure(a)
+
+
 def cmd_check(a):
     """The fastest measured split against monolithic Verilator: the outputs cycle by cycle, all registers at the end; copied to
     best.json."""
@@ -1552,7 +1622,40 @@ def cmd_run(a):
             break
         cmd_compile(a)
         cmd_measure(a)
+    cmd_polish(a)
     cmd_check(a)
+
+
+def cmd_scale(a):
+    """What other computers would bring, by the replay alone: a search for each shape, MACHINESxCORES, on the trace and with the
+    corrections of the splits measured here. Nothing is built. The specs are kept as DESIGN/scale_SHAPE.json, for HDLPDES_PROCS."""
+    P = paths(a.design, a.tag)
+    sp = analysed(a.design, P["units"], True)
+    names = a.names.split(",")
+    A, params, tree, rates = load_traces(a.design, names), machine(), costs.Tree(a.design), write_rates(a.design, names)
+    rows = [json.loads(x) for x in open(P["meas"])] if os.path.exists(P["meas"]) else []
+    rows = [r for r in rows if len(r["part"]) == sp.k and not r.get("variant")]
+    f = P["bin"] + ".scale"
+    write_engine(sp, A, f, np.exp(np.log(factors(sp, A, rows, params, P)).mean(axis=0)) if rows else None)
+    R, stride = Replay(f), max(1, min(len(A["rU"]) // 40000, len(A["wcyc"]) // len(names) // 4))
+    for size in map(float, a.sizes.split(",")):
+        one = R([0] * sp.k, dict(params, size=size), 1)["wall"]
+        print(f"{a.design}" + f", {size:g} times the work" * (size != 1) + f": one core {one:,.0f} TSC/cycle, the largest unit {100 * max(R([0] * sp.k, params, 1)['unit']) / sum(R([0] * sp.k, params, 1)['unit']):.1f}% of the work")
+        for shape in a.shapes.split(","):
+            M, C = map(int, shape.split("x"))
+            for link in map(float, a.link.split(",") if M > 1 else ["0"]):
+                par = dict(params, M=M, link=link, post=a.post, size=size)
+                seeds = [r["part"] for r in sorted(rows, key=lambda r: r["wall"]) if max(r["part"]) < M * C][:4]
+                res, msg = search(f, par, M * C, a.effort, a.secs, a.threads, seeds, keep=2, stride=stride, seed=a.seed)
+                r = next(r for r in res if not r["clash"])
+                spec = spec_of(sp, tree, r["part"], f"tools/autosplit.py scale {shape}, workload {a.names}", rates=rates)
+                if M > 1:
+                    spec["machines"] = [p // C for p in range(M * C)]
+                write_if_changed(os.path.join(P["dir"], f"scale_{shape}" + f"_{link:g}us" * (M > 1) + f"_{size:g}times" * (size != 1) + ".json"), json.dumps(spec, indent=1))
+                print(f"  {shape}" + f", {link:g} µs apart" * (M > 1) + f": {r['wall']:,.0f} TSC/cycle, {one / r['wall']:.2f} times one core; busy {100 * r['bal'] / r['wall']:.0f}%, "
+                      f"{r['msgs']} messages, {r['evals']} evals", flush=True)
+    R.close()
+    os.remove(f)
 
 
 def cmd_calibrate(a):
@@ -1568,7 +1671,7 @@ def cmd_calibrate(a):
         d = m.group(1)
         for f in sorted(x for x in os.listdir(out_dir(d)) if re.fullmatch(r"measured.*\.jsonl", x)):
             rows = [json.loads(x) for x in open(os.path.join(out_dir(d), f))]
-            rows = [r for r in rows if "by" in r]
+            rows = [r for r in rows if "by" in r and not r.get("variant")]
             if rows:
                 D.append((d, f[8:-6], rows))
     if not D:
@@ -1649,7 +1752,7 @@ def cmd_calibrate(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["units", "build", "trace", "search", "compile", "measure", "check", "run", "calibrate"])
+    ap.add_argument("command", choices=["units", "build", "trace", "search", "compile", "measure", "polish", "check", "run", "scale", "calibrate"])
     ap.add_argument("design", nargs="?")
     ncpu = len(os.sched_getaffinity(0))
     ap.add_argument("--limit", type=float, default=0.06, help="open instances above this share of the design's cost")
@@ -1675,11 +1778,14 @@ def main():
     ap.add_argument("--top", type=int, default=2, help="candidates to build per round")
     ap.add_argument("--slack", type=float, default=0.07, help="search: build candidates replayed up to this much slower than the best measured split")
     ap.add_argument("--fresh", action="store_true", help="search: ignore earlier measurements")
-    ap.add_argument("--coarse", action="store_true", help="compile: also a variant with whole subtrees as units")
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--again", action="store_true", help="measure: also what was measured before")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--cycles", type=int, default=0, help="check: cycles to compare (default: to the end of the window)")
+    ap.add_argument("--shapes", default="1x8,2x4", help="scale: computers to try, machines x cores of each")
+    ap.add_argument("--link", default="10", help="scale: one-way delays between two machines, in microseconds")
+    ap.add_argument("--post", type=float, default=1, help="scale: what a message to another machine costs each end, in microseconds")
+    ap.add_argument("--sizes", default="1", help="scale: as if all logic took this many times as long (to judge larger designs)")
     ap.add_argument("--tag", default="", help="suffix of the candidate files (independent searches)")
     ap.add_argument("--raw", action="store_true", help="trace: keep the raw records")
     ap.add_argument("--verbose", action="store_true")

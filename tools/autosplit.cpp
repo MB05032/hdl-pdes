@@ -32,6 +32,7 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+#include <x86intrin.h>
 
 using std::vector;
 typedef uint8_t u8;
@@ -98,7 +99,18 @@ struct Param {
   // small partition) to `cold1` (in a large one), half way where the cold caches would cost `big` per clock cycle.
   double cold = 0.2, cold1 = 0.6, big = 3e4;
   int K = 4;
+  // Several machines: the partitions are dealt out in blocks of K / M. Between two of them a message takes lat2, and costs each end `post`
+  int M = 1; double lat2 = 0, post = 0;
+  double size = 1;                               // as if all logic took this many times as long
+  int mach(int P) const { return P * M / K; }
 };
+
+static double ticks() {                          // TSC cycles per microsecond
+  static const double r = [] {
+    const auto t = std::chrono::steady_clock::now(); const uint64_t c = __rdtsc(); double us;
+    while ((us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count()) < 20000) {}
+    return (__rdtsc() - c) / us; }();
+  return r; }
 
 struct Result {
   double wall = 0, bal = 0;                      // time per cycle; mean busy time per partition
@@ -229,7 +241,7 @@ struct Engine {
     for (int P = 0; P < K; P++) for (auto& [key, c] : ch[P]) {
       const int k = key[0] <= Z ? 0 : kOf(phases[P], key[0]), f = (c[1] & FALL) != 0;
       wait[key[1]][0].push_back({P, k, f}); nmsg++;
-      for (int e = 0; e <= f; e++) pub[P][k][e] += A.msg + A.word * c[0];
+      for (int e = 0; e <= f; e++) pub[P][k][e] += A.msg + A.word * c[0] + (A.mach(P) != A.mach(key[1]) ? A.post : 0.0);
     }
     for (int P = 0; P < K; P++) for (auto& w : wait[P]) {
       std::sort(w.begin(), w.end(), [](const Wait& a, const Wait& b) { return a.q != b.q ? a.q < b.q : a.k != b.k ? a.k < b.k : a.f > b.f; });
@@ -238,7 +250,7 @@ struct Engine {
     // each message is received once, by the first eval that waits for it
     for (int P = 0; P < K; P++) { std::set<std::pair<int, int>> got;
       for (size_t i = 1; i <= wait[P].size(); i++) { const size_t k = i % wait[P].size();
-        for (auto& w : wait[P][k]) if (got.insert({w.q, w.k}).second) for (int e = 0; e <= w.f; e++) rcv[P][k][e] += A.app; } }
+        for (auto& w : wait[P][k]) if (got.insert({w.q, w.k}).second) for (int e = 0; e <= w.f; e++) rcv[P][k][e] += A.app + (A.mach(P) != A.mach(w.q) ? A.post : 0.0); } }
     evs.clear();
     for (int P = 0; P < K; P++) for (size_t k = 0; k < phases[P].size(); k++) evs.push_back({phases[P][k], P, (int)k + 1, act[P][k + 1]});
     std::sort(evs.begin(), evs.end(), [](const Ev& a, const Ev& b) { return a.ph != b.ph ? a.ph < b.ph : a.P < b.P; });
@@ -325,7 +337,7 @@ struct Engine {
         if (l >= T.step[s] && rstep[l] == hs && ridx[l] == idx) {
           g = std::max(g - (firstI[u] == idx ? T.rCc[r] : T.rCp[r]), 0.0);
         }
-        g *= 1 + cf[P] * T.rX[r];
+        g *= A.size * (1 + cf[P] * T.rX[r]);
         if (l < T.step[s]) firstI[u] = idx;
         ridx[r] = idx; rstep[r] = hs; lastR[u] = r;
         const size_t at = (size_t)hs * row + P * maxn + idx;
@@ -340,7 +352,8 @@ struct Engine {
       double c = Cx[at] + pub[P][k][!rising] + rcv[P][k][!rising] + (k == 0 ? A.step + (rising ? 0.0 : pi[P]) : 0.0);
       if (has[at]) { const double e = fx[P] + Cw[at]; c += e; R.evals_t[P] += e; R.nev[P]++; }
       return c; };
-    auto there = [&](const Wait& w) { const auto& d = done[w.q * maxn + w.k]; return (w.f ? std::max(d[0], d[1]) : d[0]) + A.lat; };
+    auto there = [&](const Wait& w, int P) { const auto& d = done[w.q * maxn + w.k];
+      return (w.f ? std::max(d[0], d[1]) : d[0]) + (A.mach(w.q) == A.mach(P) ? A.lat : A.lat2); };
     si = 0;
     for (int w = off; w < T.nW; w += stride) {
       std::fill(tp.begin(), tp.end(), 0.0); std::fill(done.begin(), done.end(), std::array<double, 2>{});
@@ -349,7 +362,7 @@ struct Engine {
         const bool rising = ev & 0x55555555;
         for (int P = 0; P < K; P++) {
           double t = tp[P];
-          if (vis[P] & ev) for (const Wait& q : wait[P][0]) t = std::max(t, there(q));
+          if (vis[P] & ev) for (const Wait& q : wait[P][0]) t = std::max(t, there(q, P));
           t0[P] = t;
         }
         for (int P = 0; P < K; P++) {
@@ -361,7 +374,7 @@ struct Engine {
         for (const Ev& e : evs) {
           if (!(e.mask & ev)) continue;
           double t = tp[e.P];
-          for (const Wait& q : wait[e.P][e.k]) t = std::max(t, there(q));
+          for (const Wait& q : wait[e.P][e.k]) t = std::max(t, there(q, e.P));
           R.idle[e.P] += t - tp[e.P];
           const double c = cost(b + e.P * maxn + e.k, e.P, e.k, true);
           R.busy[e.P] += c; if (detail) R.per[e.P][e.k] += c;
@@ -379,20 +392,22 @@ struct Engine {
 };
 
 // A first assignment without replays: annealing on the largest load plus a price for every word that crosses, for every pair of
-// partitions that talk, and for every value that crosses within a time step (which takes a phase of its own).
+// partitions that talk, and for every value that crosses within a time step (which takes a phase of its own). Between machines
+// the last two cost `far` more.
 struct Quick {
-  const Trace& T; const vector<double>& w; const int K; const double word, pair, comb;
+  const Trace& T; const vector<double>& w; const Param& A; const int K; const double word, pair, comb, far;
   vector<vector<int>> out, in; vector<int> p, cnt, prs; vector<double> load; double S = 0;
-  Quick(const Trace& t, const vector<double>& work, int k, double a, double b, double c)
-      : T(t), w(work), K(k), word(a), pair(b), comb(c), out(t.nU), in(t.nU), p(t.nU, 0), cnt((size_t)t.nP * k, 0), prs(k * k, 0), load(k, 0.0) {
+  Quick(const Trace& t, const vector<double>& work, const Param& pm, double a, double b, double c, double f)
+      : T(t), w(work), A(pm), K(pm.K), word(a), pair(b), comb(c), far(f), out(t.nU), in(t.nU), p(t.nU, 0), cnt((size_t)t.nP * K, 0), prs(K * K, 0), load(K, 0.0) {
     for (int x = 0; x < T.nP; x++) { bool ext = false;
       for (int i = T.rdO[x]; i < T.rdO[x + 1]; i++) if (T.rd[i] != T.src[x]) { in[T.rd[i]].push_back(x); cnt[(size_t)x * K]++; ext = true; }
       if (ext) out[T.src[x]].push_back(x); }
     for (double x : w) load[0] += x;
   }
   void cross(int x, int s, int k, int d) {       // port x, driven in partition s, begins (d = 1) or ceases (-1) to be read in k
-    S += d * (word * T.words[x] + (T.depO[x + 1] > T.depO[x] ? comb : 0.0));
-    int& n = prs[s * K + k]; if (d > 0 ? n++ == 0 : --n == 0) S += d * pair;
+    const double more = A.mach(s) == A.mach(k) ? 0.0 : far;
+    S += d * (word * T.words[x] + (T.depO[x + 1] > T.depO[x] ? comb + more : 0.0));
+    int& n = prs[s * K + k]; if (d > 0 ? n++ == 0 : --n == 0) S += d * (pair + more);
   }
   void move(int u, int b) {
     const int a = p[u]; if (a == b) return;
@@ -425,10 +440,10 @@ struct Quick {
 
 static double objective(const Result& r) { return (r.wall + 0.05 * r.bal) * (1 + r.clash); }
 
-static void canon(vector<int>& p, const vector<int>& fix) {
+static void canon(vector<int>& p, const vector<int>& fix, const Param& A) {     // numbers in the order in which they come, machine by machine
   for (int f : fix) if (f >= 0) return;
-  vector<int> m(64, -1); int n = 0;
-  for (int& x : p) { if (m[x] < 0) m[x] = n++; x = m[x]; }
+  vector<int> m(A.K, -1), at(A.M, -1); int n = 0;
+  for (int& x : p) { int& a = at[A.mach(x)]; if (a < 0) a = n++ * (A.K / A.M); if (m[x] < 0) m[x] = a++; x = m[x]; }
 }
 
 int main(int argc, char** argv) {
@@ -442,11 +457,13 @@ int main(int argc, char** argv) {
     if (k == "lat") A.lat = v; else if (k == "msg") A.msg = v; else if (k == "word") A.word = v; else if (k == "app") A.app = v;
     else if (k == "appw") A.appw = v; else if (k == "step") A.step = v; else if (k == "fix") A.fix = v; else if (k == "cin") A.cin = v; else if (k == "pi") A.pi = v;
     else if (k == "cold") A.cold = v; else if (k == "cold1") A.cold1 = v; else if (k == "big") A.big = v;
+    else if (k == "M") A.M = v; else if (k == "link") A.lat2 = v * ticks(); else if (k == "post") A.post = v * ticks(); else if (k == "size") A.size = v;
     else if (k == "K") A.K = v; else if (k == "threads") threads = v; else if (k == "stride") stride = v;
     else if (k == "secs") secs = v; else if (k == "seed") seed = v; else if (k == "keep") keep = v; else if (k == "starts") starts = v; else if (k == "rough") rough = v; else if (k == "firsts") firsts = v; else if (k == "effort") effort = v;
     else { fprintf(stderr, "unknown parameter %s\n", k.c_str()); exit(2); }
   };
   for (int i = 3; i < argc; i++) set(argv[i]);
+  if (A.K > 64 || A.K % A.M) { fprintf(stderr, "K has to be a multiple of M, and at most 64\n"); return 2; }
   auto show = [&](const vector<int>& p, const Result& r) {
     printf("{\"wall\": %.1f, \"bal\": %.1f, \"msgs\": %d, \"evals\": %d, \"clash\": %d, \"busy\": [", r.wall, r.bal, r.msgs, r.evals, r.clash);
     for (int P = 0; P < A.K; P++) printf("%s%.1f", P ? ", " : "", r.busy[P]);
@@ -482,7 +499,7 @@ int main(int argc, char** argv) {
   vector<double> work(T.nU, 0);
   double ft = 0; for (double x : T.far) ft += x / T.nW / A.K;     // (as if in equal partitions)
   const double cf = A.cold + (A.cold1 - A.cold) * ft * ft / (ft * ft + A.big * A.big);
-  for (int r = 0; r < T.nR; r++) work[T.rU[r]] += T.rC[r] * (1 + cf * T.rX[r]);
+  for (int r = 0; r < T.nR; r++) work[T.rU[r]] += A.size * T.rC[r] * (1 + cf * T.rX[r]);
   double cycs = 0; for (int w : T.wcyc) cycs += w;
   for (int u = 0; u < T.nU; u++) work[u] = work[u] / cycs + 1;
   vector<vector<int>> nb(T.nU);                        // connected units
@@ -513,14 +530,14 @@ int main(int argc, char** argv) {
       cur = eval(p);
     } else for (int i = 0; i < firsts && (!i || el() < 0.15 * tsec); i++) {      // the best of a few quick first ones, for different prices
       auto L = [&](double a, double b) { return a * pow(b / a, U(1)); };
-      Quick q(T, work, A.K, L(A.word, 10 * A.word), L(A.msg + A.app, 4 * (A.msg + A.app)), L(0.05 * A.fix, 2 * A.fix));
+      Quick q(T, work, A, L(A.word, 10 * A.word), L(A.msg + A.app, 4 * (A.msg + A.app)), L(0.05 * A.fix, 2 * A.fix), A.M > 1 ? L(0.01, 1) * A.lat2 + 2 * A.post : 0.0);
       q.anneal(g, 200000);
       const double j = eval(q.p); if (j < cur) { cur = j; p = q.p; }
     }
     vector<int> bp = p; double bj = cur;
     std::map<vector<int>, double> top;
     auto note = [&](const vector<int>& q, double j) {
-      vector<int> c = q; canon(c, T.fix); top.emplace(c, j);
+      vector<int> c = q; canon(c, T.fix, A); top.emplace(c, j);
       if ((int)top.size() > 4 * keep) { vector<std::pair<double, vector<int>>> v; for (auto& t : top) v.push_back({t.second, t.first}); std::sort(v.begin(), v.end()); top.clear(); for (int i = 0; i < 2 * keep; i++) top.emplace(v[i].second, v[i].first); } };
     note(p, cur);
     const double T0 = s < (int)seeds.size() ? 0.01 : 0.03, T1 = 0.0008;
@@ -535,7 +552,9 @@ int main(int argc, char** argv) {
       // (half of the time a unit with work to do: moving idle ones rarely matters)
       auto pick = [&] { return freeU[U(1) < 0.5 ? g() % freeU.size() : std::min<size_t>(std::upper_bound(cum.begin(), cum.end(), U(cum.back())) - cum.begin(), freeU.size() - 1)]; };
       const int u = pick();
-      if (m < 0.45) {                                  // one unit, to a neighbour's partition or any
+      if (A.M > 1 && U(1) < 0.1) {                     // swap two partitions
+        const int b = g() % A.K; for (int v = 0; v < T.nU; v++) if (T.fix[v] < 0) q[v] = p[v] == p[u] ? b : p[v] == b ? p[u] : p[v];
+      } else if (m < 0.45) {                                  // one unit, to a neighbour's partition or any
         int to = nb[u].size() && U(1) < 0.7 ? p[nb[u][g() % nb[u].size()]] : int(g() % A.K);
         if (to == q[u]) to = g() % A.K;
         q[u] = to;
