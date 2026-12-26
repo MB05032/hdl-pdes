@@ -42,6 +42,7 @@ MAXW, MINW = 700, 80            # largest cluster of quiet statements and smalle
 BUSY = 0.1                       # share of the cycles from which on a function is busy, and a variable of which only the number of changes is known
 OP, CALL, KEEP, GIVE = 0.6, 60, 8, 4     # TSC cycles: an operator, running a function, having one, a word that goes from one to another
 CENTERS = 1200                   # clusters of statements to start with (see together)
+BETWEEN, REACH = 300, 3000       # most weight between two writes of a variable for one node, and nodes to look at (see nodes)
 PRO = "auto& vlSelfRef = std::ref(*vlSelf).get();\n"
 LOCAL = re.compile(r"((?:::)?(?:VlWide<\d+>|VlUnpacked<.*>|[CSIQE]Data|double|float)\s*(?:/\*[^*]*\*/)?)\s*(\w+)\s*;", re.S)
 IDENT = re.compile(r"(?<![\w.])[A-Za-z_]\w*")
@@ -74,6 +75,7 @@ class Regroup:
         self.esig = dict(self.sigs)
         self.call = float(os.environ.get("HDLPDES_CALL", CALL))      # (tools/fuzz.py makes functions cheap, to get many of them)
         self.keep, self.give = KEEP * self.call / CALL, GIVE * self.call / CALL
+        self.between = int(os.environ.get("HDLPDES_BETWEEN", BETWEEN))
         self.ntemp, self.cdef = 0, {}            # conditions kept in a temporary
         self.settled = set()                     # the statements of the ico region
         self.decl = {}                           # promoted-local candidates: name -> C++ type
@@ -327,46 +329,62 @@ class Regroup:
         return pred
 
     def nodes(self, its, twins):
-        """Items that write the same variable form one node, unless something in between depends on one and is needed by the
-        other: then they are different values of that variable."""
+        """Items that write the same variable form one node, together with everything that depends on one and is needed by the other: apart,
+        the variable would take a value in between, and its readers would see it change in every cycle. Only if too much lies
+        between the two, they stay different values of that variable."""
         n, pred = len(its), self.edges(its)
-        up = list(range(n))
+        up, w, lev = list(range(n)), [q.w for q in its], [0] * n     # the pieces so far: weight, and a level above those of all that come before
+        succ, pre = [[] for _ in its], [list(p) for p in pred]
 
         def find(i):
             while up[i] != i:
                 up[i] = up[up[i]]
                 i = up[i]
             return i
-        lastw, reader = {}, {}
+
+        def reach(a, to, ok):
+            "The pieces that can be reached from the piece a, as far as `ok` says; None if they are many."
+            seen, q = {a}, [a]
+            while q:
+                for x in {find(i) for i in to[q.pop()]}:
+                    if x not in seen and ok(x):
+                        if len(seen) > REACH:
+                            return None
+                        seen.add(x)
+                        q.append(x)
+            return seen
+        lastw = {}
         for i, it in enumerate(its):
+            for j in pred[i]:
+                j = find(j)
+                succ[j].append(i)
+                lev[i] = max(lev[i], lev[j] + 1)
             for x in it.W:
-                j = lastw.get(x)
-                if j is not None and reader.get(x, -1) <= j:     # (nobody has read the value in between)
-                    a, b = find(i), find(j)
-                    up[max(a, b)] = min(a, b)
+                a, b = find(lastw.get(x, i)), find(i)
                 lastw[x] = i
-            for x in it.R:
-                reader[x] = i
-        for _ in range(50):                      # nodes on a cycle fall apart again
-            succ = collections.defaultdict(set)
-            for i in range(n):
-                a = find(i)
-                for j in pred[i]:
-                    b = find(j)
-                    if a != b:
-                        succ[b].add(a)
-            bad = self.cyclic(n, succ, find)
-            if not bad:
-                break
-            self.stat["split again"] += len(bad)
-            grp = collections.defaultdict(list)
-            for i in range(n):
-                grp[find(i)].append(i)
-            for r in bad:
-                for i in grp[r]:
-                    up[i] = i
-        else:
-            raise ValueError("cannot order the statements")
+                if a == b:
+                    continue
+                to_b = reach(b, pre, lambda x: lev[x] >= lev[a])            # what is on a path from a to b
+                between = reach(a, succ, lambda x: x == b or lev[x] < lev[b] if to_b is None else x in to_b)
+                if to_b is None and between is not None:
+                    between = reach(b, pre, between.__contains__)
+                if between is None or len(between) > 2 and sum(w[x] for x in between) > self.between:
+                    self.stat["apart"] += 1
+                    continue
+                r = min(between)
+                lev[r] = lev[b]
+                for x in between - {r}:
+                    up[x] = r
+                    w[r] += w[x]
+                    succ[r] += succ[x]
+                    pre[r] += pre[x]
+                q = [r]
+                while q:                         # what follows gets a higher level
+                    k = q.pop()
+                    for x in {find(j) for j in succ[k]} - {k}:
+                        if lev[x] <= lev[k]:
+                            lev[x] = lev[k] + 1
+                            q.append(x)
         mem = collections.defaultdict(list)
         for i in range(n):
             mem[find(i)].append(i)
@@ -421,42 +439,6 @@ class Regroup:
         out = [v for v in V if not v.lazy]
         self.link(out)                           # (what is gone may have kept two others in order)
         return out
-
-    @staticmethod
-    def cyclic(n, succ, find):
-        """Roots of merged nodes that lie on a cycle."""
-        deg = collections.Counter()
-        roots = {find(i) for i in range(n)}
-        for a, to in succ.items():
-            for b in to:
-                deg[b] += 1
-        q, seen = [r for r in roots if not deg[r]], 0
-        while q:
-            a = q.pop()
-            seen += 1
-            for b in succ.get(a, ()):
-                deg[b] -= 1
-                if not deg[b]:
-                    q.append(b)
-        if seen == len(roots):
-            return []
-        left = {r for r in roots if deg[r]}
-        # (what is only behind a cycle: remove from the far end)
-        pre = collections.defaultdict(set)
-        out = {a: {b for b in succ.get(a, ()) if b in left} for a in left}
-        for a in left:
-            for b in out[a]:
-                pre[b].add(a)
-        q = [a for a in left if not out[a]]
-        while q:
-            b = q.pop()
-            left.discard(b)
-            for a in pre[b]:
-                out[a].discard(b)
-                if not out[a] and a in left:
-                    q.append(a)
-        cnt = collections.Counter(find(i) for i in range(n))
-        return [r for r in left if cnt[r] > 1]
 
     # ---------------------------------------------------------------- clusters
     def path(self, name):

@@ -641,6 +641,7 @@ def replicate(F, top, assign, fixed, dup=()):
     nb = 1 + max([x for q in T["netnames"].values() for x in q["bits"] if isinstance(x, int)] +
                  [x for c in cells.values() for v in c["connections"].values() for x in v if isinstance(x, int)])
     remap = {}     # (replica name, original bit) -> replica bit
+    twins = collections.defaultdict(list)        # original bit -> [(partition, replica bit)]
     for (cn, p), name in copies.items():
         if name == cn:
             continue
@@ -651,6 +652,7 @@ def replicate(F, top, assign, fixed, dup=()):
                 for x in c["connections"][pn]:
                     if isinstance(x, int):
                         remap[(name, x)] = nb
+                        twins[x].append((p, nb))
                         v.append(nb)
                         nb += 1
                     else:
@@ -658,6 +660,14 @@ def replicate(F, top, assign, fixed, dup=()):
                 c["connections"][pn] = v
         cells[name] = c
         assign[name] = p
+    # the nets of a copy are called like those of the original: without a name, every bit would be a wire of its own
+    for nm, q in list(T["netnames"].items()):
+        new = {}
+        for i, x in enumerate(q["bits"]):
+            for p, y in twins.get(x, ()):
+                new.setdefault(p, ["x"] * len(q["bits"]))[i] = y
+        for p, v in new.items():
+            T["netnames"][f"{nm}$rep{p}"] = {**q, "bits": v}
     # every reader takes a combinational input from the copy in its own partition
     for name, c in cells.items():
         p = assign[name]
@@ -5530,7 +5540,8 @@ class Split:
         cells, nets = self.cells[p], self.nets[p]
         ports = {b: pn for (q, pn), b in self.pname.items() if q == p and (q, pn) not in getattr(self, "early", {})}
 
-        def plain(nm):                           # (a name that Yosys or cut() made up)
+        def plain(nm):                           # (None: Yosys or cut() made it up. For copied logic: see replicate)
+            nm = re.sub(r"\$rep\d+(?=\[|$)", "", nm or "")
             return nm if nm and "$" not in nm else None
 
         def name(x):

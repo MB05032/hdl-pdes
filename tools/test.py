@@ -10,7 +10,7 @@ of the generic splits at the end as well. With --gated the generic splits are bu
 change-gated (tools/nbagate.py): as they normally run (HDLPDES_NBAGATE=1), and with a gate
 that changes its mode every few evals (5) and is checked after every eval (HDLPDES_GATECHECK).
 
---random runs tools/fuzz.py: random designs, cut at random, with all settings of the gate.
+--random runs tools/fuzz.py: random designs, cut at random, with all settings of the gate. And it groups random statements.
 
 --auto partitions small designs automatically (tools/autosplit.py run: trace, search, build,
 measure) and compares the results with monolithic Verilator.
@@ -18,15 +18,18 @@ measure) and compares the results with monolithic Verilator.
 The cases of --split and --random run side by side, one per CPU (--jobs N: N of them), so any number of CPUs will do. The sweep
 is a test of src/ and the netlists. It takes all CPUs for itself, and is left out if it has passed with the same binary, netlists
 and configurations before (--sweep runs it anyway). --only RE: the cases whose name matches, without the sweep."""
+import collections
 import concurrent.futures
 import hashlib
 import inspect
 import itertools
 import json
 import os
+import random
 import re
 import subprocess
 import sys
+import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "build", "hdlpdes")
@@ -221,6 +224,48 @@ def fuzz(seed, more):
     return [(out.returncode == 0 and not line.startswith("FAIL"), f"random {line}")]
 
 
+def pieces(cases=1500):
+    """Regroup.nodes() on random statements: its pieces can be put in an order, and without a limit on their weight they are the ones
+    that brute force finds: the statements that write the same variable, with all that lies between them."""
+    from regroup import Item, Regroup
+    rng, wrong, loops = random.Random(1), 0, 0
+    g = types.SimpleNamespace(edges=Regroup.edges, stat=collections.Counter())
+    g.link = lambda V: Regroup.link(g, V)
+    for _ in range(cases):
+        n = rng.choice((8, 15, 30))
+        nv, its, up = rng.choice((n // 2, n, 2 * n)) + 3, [], list(range(n))
+        for _ in range(n):
+            it = Item()
+            it.w, it.need, it.W, it.R = rng.choice((1, 5, 20)), 0, set(rng.sample(range(nv), rng.choice((1, 1, 2)))), set(rng.sample(range(nv), rng.choice((0, 1, 2, 3))))
+            its.append(it)
+        for x in range(nv):
+            q = [up[i] for i, it in enumerate(its) if x in it.W]
+            up = [q[0] if u in q else u for u in up]
+        while True:
+            after = [0] * n                      # bit b of after[a]: the piece b depends on the piece a
+            for i, ps in enumerate(Regroup.edges(its)):
+                for j in ps:
+                    after[up[j]] |= 1 << up[i]
+            for k, a in itertools.product(range(n), range(n)):
+                if after[a] >> k & 1:
+                    after[a] |= after[k]
+            pair = next(((a, b) for a in range(n) for b in range(a) if after[a] >> b & after[b] >> a & 1), None)
+            if not pair:
+                break
+            up = [pair[0] if u == pair[1] else u for u in up]
+        for g.between in (1e9, 30, 5):
+            V = Regroup.nodes(g, its, False)
+            left, ready = [v.npred for v in V], [v for v in V if not v.npred]
+            for v in ready:
+                for j in v.succ:
+                    left[j] -= 1
+                    if not left[j]:
+                        ready.append(V[j])
+            loops += len(ready) < len(V)
+            wrong += g.between == 1e9 and sorted(v.at for v in V) != sorted([i for i in range(n) if up[i] == u] for u in set(up))
+    return [(not wrong and not loops, f"random statements, {cases} cases: {wrong} not grouped as by brute force, {loops} without an order")]
+
+
 def auto(d, w, r, k):
     return compared("auto  ", d, tool("autosplit.py", "run", d, "--window", w, "--parts", k, "--tag", "_test", "--rounds", "2", "--effort", "10", "--top", "1",
                                       "--reps", "1", *(["--clock-ratio", r] if r else [])))
@@ -235,6 +280,8 @@ def cases():
             C.append((f"gsplit {d} {part}" + f" gate {g}" * bool(g), d, lambda a=(d, part, n, th, r, more[0] if more else {}, g): gsplit(*a)))
         C += [("gsplit softrst reported", "softrst", reported), ("gsplit negclk unneeded", "negclk", unneeded),
               ("gsplit picorv32_mc4 between", "picorv32_mc4", between)]
+    if "--random" in sys.argv:
+        C.append(("random statements", "", pieces))
     for args in RANDOM if "--random" in sys.argv else ():
         a = args.split()
         k = a.index("--with") if "--with" in a else len(a)
