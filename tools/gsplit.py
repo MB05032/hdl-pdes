@@ -163,7 +163,8 @@ def vthreads(p):
 #   2, 3  for comparisons: no function gated (with the gate's code), every function gated
 # A list such as "0,1,1" gives one value per partition (the last entry for the rest); "auto"
 # is the choice `profile` saved in the split's nbagate.txt (1 everywhere until then), also
-# when the built binary runs without the variable
+# when the built binary runs without the variable. Partitions that a spec names in "ungated"
+# are compiled without the gate in any case
 NBAGATE = os.environ.get("HDLPDES_NBAGATE", "0") not in ("", "0")
 EXACT_RESETS = os.environ.get("HDLPDES_EXACT_RESETS") == "1"      # see Split._trace
 CHECK = "_check" if NBAGATE and nbagate.CHECK else ""      # models that check their gate after every eval (see nbagate.py)
@@ -437,6 +438,87 @@ def direct_outputs(T):
 
 SEQ_TYPES = {"$dff", "$dffe", "$sdff", "$sdffe", "$sdffce", "$adff", "$adffe", "$aldff", "$aldffe",
              "$dffsr", "$dffsre", "$mem_v2", "$dlatch", "$adlatch", "$dlatchsr", "$sr"}
+
+
+# inputs of flip-flops, latches and memories that say when they change, or that set them to a constant
+CONTROL = {"CLK", "ARST", "SRST", "SET", "CLR", "RD_CLK", "RD_ARST", "RD_SRST", "WR_CLK"}
+
+
+def settle(cells, units, assign, drv_of, ibits):
+    """Adds to assign the partitions of the flip-flops, latches and memories between the units that have none yet: each goes where
+    it leaves the fewest bits to send. A bit that it reads (through logic) counts twice, because it would be sent as a result of
+    logic, late in the cycle; if several of them read it, each has its share. A bit of its own counts for every partition that
+    reads it. Those without a connection to a placed unit are left out."""
+    seq = {cn for cn, c in cells.items() if cn not in units and c["type"] in SEQ_TYPES}
+    todo = [cn for cn in cells if cn in seq and cn not in assign]
+    if not todo:
+        return
+
+    def sources(cn, most=20000):
+        "The bits of units and state cells that cell cn reads: {bit: cell}."
+        c, out, seen = cells[cn], {}, set()
+        stack = list(ibits[cn]) if cn in units else [
+            x for pn, v in c["connections"].items() if c["port_directions"][pn] != "output" and pn not in CONTROL
+            and not (pn == "EN" and "latch" in c["type"]) for x in v if isinstance(x, int)]
+        while stack and len(seen) < most:
+            x = stack.pop()
+            d = drv_of.get(x)
+            if d is None or x in out:
+                continue
+            if d in units or d in seq:
+                out[x] = d
+            elif d not in seen:
+                seen.add(d)
+                stack += ibits[d]
+        return out
+    reads = {cn: {x: d for x, d in sources(cn).items() if d != cn} for cn in todo}
+    shared = collections.Counter(x for r in reads.values() for x in r)
+    readers = {cn: collections.defaultdict(set) for cn in todo}      # state cell -> its bit -> the cells that read it
+    for cn in cells:
+        if cn in units or cn in seq:
+            for x, d in (reads[cn] if cn in reads else sources(cn)).items():
+                if d in readers and d != cn:
+                    readers[d][x].add(cn)
+
+    def votes(cn):
+        "{partition: the bits that are not sent if cn is there}, and how much of its connections that covers"
+        v, n = collections.Counter(), len(readers[cn])
+        for x, d in reads[cn].items():
+            n += 2 / shared[x]
+            if d in assign:
+                v[assign[d]] += 2 / shared[x]
+        for rd in readers[cn].values():
+            v.update({assign[r] for r in rd if r in assign})
+        return v, sum(v.values()) / max(n, 1e-9)
+
+    def best(v):
+        return min(v, key=lambda q: (-round(v[q], 6), q))
+    rest = todo
+    while rest:                                  # those with the best known neighbours first
+        got = {cn: votes(cn) for cn in rest}
+        now = {cn for cn, (v, known) in got.items() if known >= 0.5} or {cn for cn, (v, _) in got.items() if v}
+        if not now:
+            break
+        assign.update((cn, best(got[cn][0])) for cn in now)
+        rest = [cn for cn in rest if cn not in now]
+    for _ in range(3):                           # (and again, now that all neighbours have a place)
+        for cn in todo:
+            v = votes(cn)[0]
+            if v and v[assign[cn]] < v[best(v)] - 1e-6:
+                assign[cn] = best(v)
+
+
+def net_names(T, units):
+    """What the source calls the flip-flops and latches between the units: {cell: (its shortest name of a net, the bit of the net
+    that the cell's lowest bit is)}. (The cells' own names are numbers that depend on the version of Yosys.)"""
+    low = {c["connections"]["Q"][0]: cn for cn, c in T["cells"].items() if cn not in units and c["type"] in SEQ_TYPES and c["connections"].get("Q")}
+    out = {}
+    for nm, v in T["netnames"].items():
+        if not v.get("hide_name"):
+            for i, x in enumerate(v["bits"]):
+                if x in low:
+                    out[low[x]] = min((nm, i), out.get(low[x], (nm, i)), key=lambda n: (len(n[0]), n))
+    return out
 
 
 def gate_latches(F, top, fixed):
@@ -806,6 +888,7 @@ class Split:
         self.seed = seed or os.environ.get("HDLPDES_SEED_FROM")
         self.trace = trace                       # record every eval (tools/autosplit.py)
         self.exact_resets = EXACT_RESETS
+        self.ungated = []
         self.dup_max = dup_max
         self.notes = []
         if spec.endswith(".json") and ":" not in spec:
@@ -837,10 +920,11 @@ class Split:
 
     def _init_inst(self, design, spec, tag):
         """inst:FILE (JSON {"units": {instance path: partition}}) or ipart:ALGO:K.
-        Optional keys (tools/autosplit.py writes them): "glue" {cell or @instance path: partition} places the
-        flip-flops and memories of flattened instances, "expand" {instance: partition} flattens further instances,
+        Optional keys (tools/autosplit.py writes them): "glue" {net or @instance path: partition} places the
+        flip-flops and memories of flattened instances (net[i]: the one whose lowest bit is bit i of the net), "expand" {instance: partition} flattens further instances,
         "dup" [instance] copies clock-making instances into every partition that uses them, "rates" FILE (relative to
-        the spec) says how often the signals change, for the change gate (see _rates), "exact_resets" true: see _trace."""
+        the spec) says how often the signals change, for the change gate (see _rates), "ungated" [partition]: these do without
+        the gate's code (see NBAGATE), "exact_resets" true: see _trace."""
         if spec.startswith("ipart:"):
             algo, _, k = spec[6:].rpartition(":")
             spec = "inst:" + ipart_partition(design, algo, int(k))
@@ -849,6 +933,7 @@ class Split:
         units = {P: int(q) for P, q in sj["units"].items()}
         self.la_decl = sj.get("lookahead", [])
         self.exact_resets |= bool(sj.get("exact_resets"))
+        self.ungated = sj.get("ungated", [])     # (in the numbers of the spec)
         self.ratefile = os.path.join(os.path.dirname(os.path.abspath(f)), sj["rates"]) if sj.get("rates") else None
         self.glue_spec = {P: int(q) for P, q in sj.get("glue", {}).items()}
         tag = tag or re.sub(r"[^A-Za-z0-9_]+", "_", os.path.basename(f).replace(".json", ""))
@@ -1358,8 +1443,22 @@ class Split:
         assign, obits, ibits = {}, {}, {}
         glue_spec = getattr(self, "glue_spec", {})
         home = collections.defaultdict(set)      # instances whose flip-flops lie in several partitions have none themselves
-        for cn, q in glue_spec.items():
-            home[cn[1:] if cn.startswith("@") else cell_path(cn)].add(q)
+        self.glue_name, placed = net_names(top, units), {}
+        for k, q in glue_spec.items():
+            if k.startswith("@"):
+                home[k[1:]].add(q)
+        for cn, c in top["cells"].items() if glue_spec else ():
+            if cn not in units and c["type"] in SEQ_TYPES:   # (by the name of its net, with the bit if several share the net, or its own)
+                net, i = self.glue_name.get(cn, ("", 0))
+                k = next((k for k in (f"{net}[{i}]", net, cn, cn.replace("$flatten", "").replace("\\", ""), "@" + cell_path(cn)) if k in glue_spec), None)
+                if k is not None:
+                    placed[cn] = k
+                    home[cell_path(cn)].add(glue_spec[k])
+        lost = [k for k in glue_spec if not k.startswith("@")]
+        lost = set(lost) - set(placed.values()) if lost else ()
+        if lost:
+            self.notes.append(f"{len(lost)} name(s) under \"glue\" in the spec fit no flip-flop of this netlist ({', '.join(sorted(lost)[:3])}): made from other "
+                              "sources or with another version of Yosys? The split is exact all the same, but not the one that was meant")
         drv_of, rd_of = {}, collections.defaultdict(list)
         for cn, c in top["cells"].items():
             d = cdirs(c)
@@ -1373,11 +1472,9 @@ class Split:
                 if units[cn][1] is not None:
                     assign[cn] = units[cn][1]
                 continue
-            if glue_spec and c["type"] in SEQ_TYPES:   # (also under its name in its own module, after the instance path)
-                q = glue_spec.get(cn, glue_spec.get(cn.replace("$flatten", "").replace("\\", ""), glue_spec.get("@" + cell_path(cn))))
-                if q is not None:
-                    assign[cn] = q
-                    continue
+            if cn in placed:
+                assign[cn] = glue_spec[placed[cn]]
+                continue
             votes = collections.Counter(name2part[bitname[x]] for x in obits[cn]
                                         if x in bitname and bitname[x] in name2part)
             if votes:
@@ -1389,8 +1486,10 @@ class Split:
                 if q in glue_hint and len(home.get(q, ())) < 2:
                     assign[cn] = glue_hint[q]
         if glue_part is None:
-            # instance flow: every unplaced cell joins its nearest placed neighbour
+            # instance flow: state cells go to a partition that they exchange many bits with, and every
+            # other unplaced cell joins its nearest placed neighbour
             # (breadth first from the named units, through glue and unnamed units)
+            settle(top["cells"], units, assign, drv_of, ibits)
             frontier = collections.deque(assign)
             while frontier:
                 cn = frontier.popleft()
@@ -1432,7 +1531,7 @@ class Split:
             if c["type"] == "$mem_v2" and cn not in units:
                 votes = collections.Counter(assign[r] for x in c["connections"].get("RD_DATA", [])
                                             if isinstance(x, int) for r in rd_of.get(x, []) if r in assign)
-                if votes and cn not in glue_spec and "@" + cell_path(cn) not in glue_spec:
+                if votes and cn not in placed:
                     assign[cn] = votes.most_common(1)[0][0]
         seq = {cn: assign[cn] for cn, c in top["cells"].items() if cn not in units and c["type"] in SEQ_TYPES}
         # logic that a primary output follows goes with most of the state that it reads (replicate() leaves it in place)
@@ -5515,6 +5614,7 @@ class Split:
             return exe
         rsum = hashlib.sha1(open(rf, "rb").read()).hexdigest()[:12] if rf else ""
         self.ask = {}
+        plain = {self.unit_of.get(q) for q in self.ungated}
         asks = {mn: self._asks(mn) if NBAGATE else None for mn in self.vfiles}
 
         def one(mn, vf, jobs):
@@ -5529,7 +5629,7 @@ class Split:
             lib, stamp = os.path.join(md, f"V{mn}__ALL.a"), os.path.join(md, "cmd.txt")
             # HDLPDES_ICOGATE=0 disables; Verilator 5.050 and later gate the ico region themselves
             icog = os.environ.get("HDLPDES_ICOGATE", "1" if vr.vversion() < (5, 50) else "0") != "0"
-            ng = NBAGATE and VTHREADS == 1
+            ng = NBAGATE and VTHREADS == 1 and any(self.cls[p] == mn and p not in plain for p in range(self.k))
             if ng and vr.vversion() >= (5, 50):
                 # nbagate needs the logic in functions of their own (5.050+ inlines small ones)
                 cmd.insert(cmd.index("-O3") + 1, "-fno-inline-cfuncs")
@@ -5795,7 +5895,7 @@ def main():
             pick = [int(sp.cls[x["p"]] in sp.gated and x["tsc_per_cycle"] < y["tsc_per_cycle"]) for x, y in zip(on, off)]
             for x, y, c in zip(on, off, pick):
                 if sp.cls[x["p"]] not in sp.gated:
-                    print(f"  p{x['p']}: {y['tsc_per_cycle']:>10,.0f} TSC/cycle, not gated (multithreaded or not recognised)")
+                    print(f"  p{x['p']}: {y['tsc_per_cycle']:>10,.0f} TSC/cycle, not gated (multithreaded, not recognised, or as the spec says)")
                     continue
                 print(f"  p{x['p']}: gated {x['tsc_per_cycle']:>10,.0f} TSC/cycle, ungated {y['tsc_per_cycle']:>10,.0f}: "
                       f"{'gated' if c else 'ungated'} ({x['ng_runs'] / a.cycles:,.1f} function runs/cycle)")

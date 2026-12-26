@@ -395,6 +395,9 @@ def make(seed, a):
         spec["expand"] = {u: units[u] for u in flat}
     if g.f["rst"]:
         spec["exact_resets"] = r.random() < 0.7
+    u = random.Random(f"ungated {seed}")                 # (of its own: a seed keeps its design)
+    if u.random() < 0.3:                                 # partitions with and without a gate side by side
+        spec["ungated"] = [p for p in range(len(ix)) if u.random() < 0.5]
     rates = {s: [r.choice((0.0, 0.001, 0.03, 0.3, 1.0))] for s in g.signals if r.random() < 0.9}
     tab, call = {"workloads": ["w"], "rates": rates}, None
     r = random.Random(f"cycles {seed}")                  # (of its own: a seed keeps its design)

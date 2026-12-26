@@ -206,6 +206,15 @@ def unneeded():
     return [(ok, f"gsplit negclk: {'no' if ok else 'UNNEEDED'} messages at falling edges")]
 
 
+def between():
+    """Registers that no unit holds go where they leave the fewest bits to send. Each of those between the cores of picorv32_mc4 is
+    written by one core and read by the next, so the partitions form a ring."""
+    out = tool("gsplit.py", "xcheck", "picorv32_mc4", "inst:designs/specs/picorv32_mc4_cores.json", "800", "--threads", "4")
+    got = sorted(set(re.findall(r"p(\d) -> p(\d):", out.stdout)))
+    ok = got == [("0", "1"), ("1", "2"), ("2", "3"), ("3", "0")]
+    return compared("gsplit", "picorv32_mc4", out) + [(ok, f"gsplit picorv32_mc4: the registers between the cores are{'' if ok else ' NOT'} with the core that writes them")]
+
+
 def fuzz(seed, more):
     out = tool("fuzz.py", str(seed), "--jobs", "1", *more)
     line = next((x for x in out.stdout.splitlines() if x.startswith(("EQUAL", "refused", "FAIL"))), f"FAIL {seed}: no result: {out.stderr[-300:]}")
@@ -224,7 +233,8 @@ def cases():
         C += [(f"split {d}", d, lambda c=c: split_run(*c)) for c in SPLIT for d in c[:1]]
         for (d, part, n, th, r, *more), g in itertools.product(GSPLIT, ("1", "5") if "--gated" in sys.argv else ("",)):
             C.append((f"gsplit {d} {part}" + f" gate {g}" * bool(g), d, lambda a=(d, part, n, th, r, more[0] if more else {}, g): gsplit(*a)))
-        C += [("gsplit softrst reported", "softrst", reported), ("gsplit negclk unneeded", "negclk", unneeded)]
+        C += [("gsplit softrst reported", "softrst", reported), ("gsplit negclk unneeded", "negclk", unneeded),
+              ("gsplit picorv32_mc4 between", "picorv32_mc4", between)]
     for args in RANDOM if "--random" in sys.argv else ():
         a = args.split()
         k = a.index("--with") if "--with" in a else len(a)
