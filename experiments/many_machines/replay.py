@@ -34,8 +34,10 @@ def small(s, r):
     return (r + 1) * CYC / max(t)
 
 
-def large(s, sx, sy, r, tx=8, ty=4, cyc=4000, seed=1, spread=SPREAD):
-    """sx x sy servers with tx x ty cores. Time per cycle: waiting, prediction if a surprise holds up the server, only the core."""
+def large(s, sx, sy, r, tx=8, ty=4, cyc=4000, seed=1, spread=SPREAD, over=OVER, rest=0.0, ahead=None, look=1):
+    """sx x sy servers with tx x ty cores. Time per cycle: waiting, prediction if a surprise holds up the server, only the core.
+    over: cost of predicting, a share of the work. rest: undoing work takes this share of the time that it took. ahead: nobody runs more than
+    so many cycles ahead of the slowest (None: no limit). look: cycles between sending and use of a message between servers."""
     g = np.random.default_rng(seed)
     X, Y, S = sx * tx, sy * ty, sx * sy
     n = X * Y
@@ -57,17 +59,23 @@ def large(s, sx, sy, r, tx=8, ty=4, cyc=4000, seed=1, spread=SPREAD):
     level = g.gamma(1 / spread ** 2, spread ** 2, (cyc // 50 + 1, S)) if spread else np.ones((cyc // 50 + 1, S))
     fs, fd = server[src[far]], server[dst[far]]
     A, B, W = np.zeros(S), np.zeros(n), np.zeros(S)
+    past, HA, HB, HW = np.zeros((ahead or 1, 2)), np.zeros((look, S)), np.zeros((look, n)), np.zeros((look, S))
     for c in range(cyc):
         on, w = s[link, (c + shift) % CYC], r * level[c // 50]
+        v, h = w * (1 + over), c % look                  # (HA[h]: when the servers had finished the cycle that lies `look` back)
         q, e = A.copy(), on[far]
-        np.maximum.at(q, fd[e], A[fs[e]] + 1)
-        A = q + w * (1 + OVER)
+        np.maximum.at(q, fd[e], HA[h, fs[e]] + 1)
+        t, a = (past[c % ahead], ahead) if ahead else ((0, 0), np.inf)
+        A = np.maximum(q + rest * np.minimum(q - A, a * v), t[0]) + v
         q = B.copy()
-        np.maximum.at(q, dst[on], B[src[on]] + far[on])
-        B = q + w[server] * (1 + OVER)
+        np.maximum.at(q, dst[on], np.where(far[on], HB[h, src[on]] + 1, B[src[on]]))
+        B = np.maximum(q + rest * np.minimum(q - B, a * v[server]), t[1]) + v[server]
+        if ahead:
+            past[c % ahead] = A.max(), B.max()
         q = W.copy()
-        np.maximum.at(q, fd, W[fs] + 1)
+        np.maximum.at(q, fd, HW[h, fs] + 1)
         W = q + w
+        HA[h], HB[h], HW[h] = A, B, W
     return W.max() / cyc, A.max() / cyc, B.max() / cyc
 
 

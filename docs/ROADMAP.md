@@ -1207,6 +1207,11 @@ results compared at the transaction level.
       per server something unexpected arrives in most cycles. So prediction needs rollback that stays
       with the core that a wrong guess reaches: then 1.2–1.4× on 16 servers and 1.3–2.0× on 64,
       otherwise nothing.
+    - *Large partitions* (2026-12-26, same document; costs measured on models of up to 5.9 GB, then
+      scaled): saving the state that a cycle changes takes 1–6% of the cycle, undoing it 0.4–4%. A
+      server that works through 64 GB per cycle needs about 0.1 s for it, and the link adds 0.07–0.2
+      ms. So saving alone costs more than waiting. From about 1 ms of work (0.6 GB) per server and
+      cycle on, prediction is 0.95–1.07× as fast as waiting.
   - *Next.*
     - Gate per function or switch at run time by measured idleness, so that one setting
       serves both busy and sleeping workloads.

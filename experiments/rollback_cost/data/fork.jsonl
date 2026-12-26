@@ -1,0 +1,4 @@
+{"run": "fork", "GB": 1.00, "threads": 1, "pages": 244140, "touched": 9765, "fork_ms": 18.06, "touch_plain_ms": 0.88, "touch_after_fork_ms": 27.87, "us_per_page": 2.854, "end_ms": 28.37}
+{"run": "fork", "GB": 4.00, "threads": 1, "pages": 976562, "touched": 39062, "fork_ms": 58.20, "touch_plain_ms": 2.88, "touch_after_fork_ms": 91.11, "us_per_page": 2.332, "end_ms": 80.12}
+{"run": "fork", "GB": 4.00, "threads": 4, "pages": 976562, "touched": 39062, "fork_ms": 54.72, "touch_plain_ms": 0.85, "touch_after_fork_ms": 52.09, "us_per_page": 5.334, "end_ms": 59.67}
+{"run": "fork", "GB": 4.00, "threads": 1, "pages": 976562, "touched": 14648, "fork_ms": 53.07, "touch_plain_ms": 1.29, "touch_after_fork_ms": 38.41, "us_per_page": 2.622, "end_ms": 70.36}

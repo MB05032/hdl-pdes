@@ -22,4 +22,7 @@ python3 replay.py LOGS matmul sort copy spmv chase48 chase192 shared
 python3 model.py
 ```
 
-Runs are deterministic: a second build of everything gave the same logs, byte by byte.
+Runs are deterministic: a second build of everything gave the same logs, byte by byte (checked for the seven programs of the replays).
+
+The replays charge 10% for predicting and nothing for restoring state. [rollback_cost](../rollback_cost/README.md) has measured both and
+repeats them with those costs, a limit on running ahead, and servers with more work per cycle.
