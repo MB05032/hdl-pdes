@@ -1,0 +1,1 @@
+{"sources": ["build/rtlmeter/e906/e906.v", "build/rtlmeter/e906/e906_core.v"], "clocks": ["clk"], "reset": ["rst_b", 0]}
