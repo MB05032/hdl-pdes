@@ -1,6 +1,7 @@
 # What optimism is worth
 
-Assessment of 2026-12-22 and 23, by measurement. *Prediction* here means optimistic synchronization: a
+Assessment of 2026-12-22 to 26, by measurement; only the parts on many machines and on large partitions
+are models, fed with measured traffic and costs. *Prediction* here means optimistic synchronization: a
 partition guesses a boundary message that has not arrived, runs ahead, and rolls back if the guess was
 wrong. *Waiting* is the conservative runtime of `tools/gsplit.py`.
 
@@ -42,6 +43,19 @@ or one machine alone.
 
 For the larger designs the 6 µs link alone brings 1.38–1.66×, prediction over TCP alone 1.19–1.46×. The
 link helps every workload and needs no rollback.
+
+**Many machines: only if a wrong guess holds up no more than what it reaches.** Take a server chip over
+TCP, on 16 or 64 servers. With dozens of cores per server something unexpected arrives in most cycles, as
+soon as the code misses its caches. The prototype's way, where a wrong guess holds up the whole server,
+then gains nothing. If only the core that it reaches had to redo its work, prediction would be 1.2–1.4×
+and 1.3–2.0× faster than waiting. A 6 µs link without prediction gives 1.6× and 3.2×. See
+[Many machines](#many-machines).
+
+**Large partitions: nothing.** The gains above belong to a chip that one server could simulate in 1 ms
+per cycle, which is about 0.6 GB of model memory. A server that works through 64 GB needs about 0.1 s per
+cycle, and waiting for a TCP link adds 0.07–0.2 ms to that. Saving state costs 1–6 ms, even if no guess is
+ever wrong. From about 1 ms of work per server and cycle on, prediction with the measured traffic is
+0.95–1.07× as fast as waiting. See [Large partitions](#large-partitions).
 
 **So:** do not build prediction into the tool now. If a second machine is wanted, get the delay down and
 use the waiting runtime. It breaks even at a one-way delay of about a tenth of the design's time per
@@ -136,8 +150,9 @@ T is the time per cycle on one machine, L the one-way delay.
 
 So the value peaks where one machine and waiting are equally fast, at a ratio of about 10, and the peak
 is 1 / 0.65 ≈ 1.5. It cannot be much higher, because switching the second machine off is always possible.
-More machines raise that ceiling, in theory. In the only run with four (one core each, TCP, every message
-predicted) they were slower than one machine with two cores: 17.1k against 22.8k cycles/s.
+More machines raise that ceiling, see [Many machines](#many-machines). In the only run with four (one
+core each, TCP, every message predicted) they were slower than one machine with two cores: 17.1k against
+22.8k cycles/s.
 
 ## Rocket
 
@@ -177,6 +192,140 @@ pays. Waiting costs about delay / lookahead per cycle, for example 3 µs with 16
 µs. That is a few percent for dies big enough to deserve a machine each. At such boundaries prediction
 has little left to win.
 
+## Many machines
+
+A second machine can at most halve the time, which caps the value above. More machines shrink the share
+of each, but not the delay: waiting never gets below one delay per cycle, or three with Earl Grey's
+split. This section is a **model**. It assumes that one server alone needs 1 ms per cycle (a guess for a
+chip like an EPYC or a Xeon; it stands for about 0.6 GB of model memory), that the work divides evenly,
+and that predicting costs 10%. If each server has far more to do than that, the next section applies.
+
+**How often may a guess be wrong?** Largest share of cycles, per link and direction, over TCP with 65 µs
+one way, if a wrong guess holds up its whole server and costs all crossings of its cycle:
+
+| gain over waiting | 3× | 2× | 1.5× | 1.2× | none |
+|---|---|---|---|---|---|
+| three crossings per cycle, 16 servers | 1.6% | 7.3% | 15% | 24% | 56% |
+| three crossings per cycle, 64 servers | 4.6% | 8.5% | 13% | 20% | 57% |
+| one crossing per cycle, 16 servers | – | – | 5.7% | 20% | 52% |
+| one crossing per cycle, 64 servers | 2.3% | 6.7% | 12% | 20% | 57% |
+
+**How often is it wrong?** Measured inside OpenPiton with 2×2 RV64 cores (`piton4` on branch
+`autosplit`), whose cores exchange data over a mesh of routers. A cut there crosses the link once per
+cycle. The guess is that nothing comes, over 100,000 cycles:
+
+| all four cores run | requests per core and 1000 cycles | wrong, per link between two cores | not counting credits |
+|---|---|---|---|
+| Dhrystone, or a hash over 4 KB | 0 | 0% | 0% |
+| seven loops that miss the caches | 7–38 | 14–24% | 7–13% |
+
+The seven are a matrix product, a sort, a copy, a sparse matrix, two pointer chases and shared counters.
+About half of the surprises are credits, the answers of the flow control. They come a fixed 2 or 3 cycles
+after 67–89% of the data, so a better guess can catch most of them.
+
+**What follows with 32 cores per server.** A link between two servers then bundles 4 to 8 links between
+cores, and a guess for all of them is wrong in 45–90% of the cycles. Replays with the measured traffic on
+every link, speed relative to waiting over TCP. Cores of one server surprise each other as well, but
+without the delay:
+
+|  | 16 servers | 64 servers |
+|---|---|---|
+| nothing crosses (code in the caches) | 2.0× | 4.7× |
+| a wrong guess holds up the whole server | 0.96–0.98× | 0.98–0.99× |
+| it holds up only the core that it reaches | 1.2–1.4× | 1.3–2.0× |
+| the same, credits guessed after a fixed time | 1.2–1.5× | 1.4–2.5× |
+| the same, all credits guessed right | 1.5–1.7× | 2.4–3.3× |
+| waiting, but over a 6 µs link | 1.6× | 3.2× |
+
+- The prototype holds up the whole server, because partitions of one machine wait for each other. It can
+  predict their messages too, but that has only been tried on small designs, where it cost time.
+- Confining the damage matters more here than a better predictor.
+- The faster link still comes first. What prediction adds on top of it, with damage confined to a core:
+  nothing for the seven loops and 1.2× for code in the caches at 16 servers, 1.1–1.2× and 1.5× at 64.
+- With one server per die, waiting wins, see above.
+
+What the model leaves out:
+
+- OpenPiton's cores have 8 KB of private cache. Server cores have 1 to 2 MB and send less for the same
+  code. On a larger mesh, on the other hand, every link carries the traffic of more cores.
+- The traffic of the larger mesh is made of copies of the measured links, shifted in time. On 2×2 cores
+  such copies give up to 20% more gain than the logged order.
+- Every simulated core has a host core of its own.
+- Restoring state is free here. The costs measured since (3% for saving, 3% for undoing, and at most 16
+  cycles of running ahead) change little: 2.0× and 4.7× become 1.9× and 4.3×, 1.2–1.4× and 1.3–2.0×
+  become 1.2–1.5× and 1.3–1.9×.
+
+## Large partitions
+
+What does a rollback cost if every server holds a partition of 64 GB, for example one die of a chiplet
+design? Measured on the computer above with models far larger than its caches: up to 1092 copies of a
+compiled design, each with machine code of its own and at another moment of its run, 5.9 GB in total. From
+512 copies on, the costs per copy no longer change, so they can be scaled up.
+
+| | changes per cycle, share of the memory in use | saving it | undoing a cycle |
+|---|---|---|---|
+| OpenPiton 2×2, Dhrystone | 0.64% | 4–5% | 3% |
+| C910 with two cores | 0.19% | 1–2% | 0.6% |
+| Earl Grey, `base` | 0.11% | 0.9% | 0.4% |
+| OpenPiton, change-gated | 0.73% | 5–6% | 4% |
+| Earl Grey, change-gated | 0.19% | 3% | 1% |
+
+Saving and undoing are shares of the time that a cycle takes. Saving is done as in the prototype, with a
+second copy of the state. The least it can cost is 0–2%, if the simulator knows in advance what will
+change and only logs the old values. Both need a simulator that knows what changes, as the change gate
+does. Comparing the whole state instead takes 0.9 to 3 times as long as the cycle itself.
+
+So rolling back is cheap next to computing. The size of the partition is what ends the gain. A server chip
+with twelve channels of DDR5-6000 has 22.5 times the memory bandwidth of that computer. If it works
+through 64 GB per cycle, the time per cycle becomes (an estimate):
+
+| | ms per cycle |
+|---|---|
+| computing | 80–120 |
+| waiting for the link, one to three crossings of 65 µs | 0.07–0.2 |
+| saving state, even if no guess is wrong | 1–6 |
+| undoing one cycle | 0.5–4 |
+| repeating it | up to 80–120 |
+
+The delay of the link stays the same while everything else grows with the partition. As soon as a server
+works through more than 1 to 4 GB per cycle, saving costs more than the crossing that it is meant to hide.
+The replays of the last section with these costs, 16 servers and one crossing per cycle, speed relative to
+waiting over TCP:
+
+| work per server and cycle | no guess is wrong | a wrong one holds up a core | the whole server |
+|---|---|---|---|
+| 0.025 ms (15 MB) | 3.2× | 1.3–1.9× | 0.96–0.97× |
+| 0.06 ms (40 MB) | 1.9× | 1.2–1.5× | 0.97–1.00× |
+| 0.25 ms (150 MB) | 1.3× | 1.06–1.11× | 0.98–1.00× |
+| 1 ms (0.6 GB) | 1.17× | 1.00–1.02× | 0.97–0.98× |
+| 100 ms (60 GB) | 1.16× | 0.99–1.02× | 0.97× |
+
+With 64 servers the last two rows are 1.2×, 1.03–1.07× and 0.97–0.98×.
+
+- What is left at the end has nothing to do with the link. It comes from load that shifts between the
+  servers, which the model lets vary by 20% for 50 cycles at a time. If it varies by 5%, 1.16× becomes
+  1.04×. Over 50 cycles the time per cycle of the designs above varies by 0.2–1.1%, with change gating by
+  0.3–9%. A partition with many cores averages that out further.
+- Links between dies take several cycles anyway. With four of them declared as lookahead, the waiting
+  runtime evens out most of that load itself, and 1.16× becomes 1.05×. For small partitions that also
+  hides the link: 1.9× at 0.06 ms becomes 1.07×.
+- It does not take 64 GB per cycle. An activity-driven simulator touches only a part of its memory, but
+  below 1 ms per cycle it would have to be less than 1%. A commercial simulator on a complete SoC needs
+  about 3–7 ms per cycle (medians in [a study at Google](https://arxiv.org/abs/2610.27356): 2.9 ms
+  simulated, 5.6 hours of processor time, clocks of 1–2 GHz).
+- Saving only every 16 cycles writes 4 to 11 times less, but a wrong guess then repeats up to 16 cycles.
+- Nobody may run more than 16 cycles ahead here. Without a limit, rollbacks set off further rollbacks, and
+  with 64 servers the last row falls to 0.2–1.0× where a wrong guess holds up a core.
+- A simulator that cannot be changed has to be saved from outside. `fork()` takes about 14 ms per GB, plus
+  2.3 µs for every page of 4 KB that changes afterwards. For 64 GB that is 1.5–2.4 s per checkpoint.
+- With three crossings per cycle the table holds for three times the work, over a 6 µs link for a tenth.
+
+What this leaves out: no server and no model of that size was measured. Server chips reach a smaller share
+of their nominal bandwidth than the 92% of the computer used here (an EPYC 9005
+[about 450 of 576 GB/s](https://heise.de/-9976883)), which makes the cycle longer and the link even less
+important. If all copies of a core share their machine code, which Verilator does not do in a flat design,
+64 GB of state take about 350 ms per cycle. Saving then costs 8% of that and undoing 9%.
+
 ## One machine
 
 - On four cores the tool's runtime needs 26.7 µs per cycle (`base`) and 34.6 µs (`crypto`). The prototype
@@ -210,7 +359,8 @@ has little left to win.
 ## What prediction would cost
 
 - Each partition keeps a second copy of its state and an undo log, and the generated models must log
-  their memory writes. That ties the runtime to the shape of Verilator's output.
+  their memory writes. That ties the runtime to the shape of Verilator's output. For a partition of 64 GB
+  the copy takes 3–20 GB more, and the log 0.1–0.5 GB per cycle of running ahead.
 - `$display`, DPI calls and waveforms have to wait until the cycle can no longer be rolled back.
 - The speed depends on the workload, and it can fall below one machine.
 
@@ -231,7 +381,7 @@ has little left to win.
   activity.
 - The same configuration differs by up to 5% between sessions, and prediction on `crypto` over TCP by up
   to 15%. TCP window and frame size were chosen from a handful of settings per size.
-- Two workloads of one design, and Rocket. Two machines only.
+- Two workloads of one design, and Rocket. Everything measured is for two machines.
 
 ## What would change the verdict
 
@@ -239,7 +389,9 @@ has little left to win.
   available.
 - A design with short cycles and a balanced split, such as Rocket with the automatic partitioner, has to
   run on two machines.
-- Four or more machines work on one design.
+- 16 or more machines work on one design, each has well under 1 ms of work per cycle, only a slow link is
+  available, and rollback can be confined to the part that a wrong guess reaches, see
+  [Many machines](#many-machines).
 
 The next useful measurement needs two real computers: first the one-way delay between them, then the
 waiting runtime on a design whose ratio is above 10.
@@ -248,3 +400,7 @@ waiting runtime on a design whose ratio is above 10.
 
 [experiments/time_warp/README.md](../experiments/time_warp/README.md) describes the prototype. All
 results are in `experiments/time_warp/data/`, and `tables.py` prints the tables above from them.
+[experiments/many_machines/README.md](../experiments/many_machines/README.md) has the model, the traffic
+logger and the replays of the section on many machines, with their output in `results.txt`.
+[experiments/rollback_cost/README.md](../experiments/rollback_cost/README.md) has the measurements and the
+estimate for large partitions.

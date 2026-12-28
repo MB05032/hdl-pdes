@@ -1,0 +1,152 @@
+1. What changes in a cycle, in blocks of 32 bytes, and what is used in 1000 cycles (whole pages)
+
+design and program      | code MB  state MB | changed KB  share of what is used | per cycle if saved every 4, 16, 64 cycles
+piton4                  |    2.34      0.30 |       16.8      0.64% |  6.06   1.78   0.51
+piton4_matmul           |    2.32      0.38 |        9.1      0.34% |  3.96   1.55   0.68
+piton4_sort             |    2.35      0.49 |        6.8      0.24% |  2.88   1.38   0.63
+piton4_copy             |    2.34      0.43 |        5.9      0.21% |  2.52   1.17   0.57
+piton4_spmv             |    2.35      0.50 |        5.6      0.20% |  2.54   1.32   0.65
+piton4_chase48          |    2.33      0.54 |        3.7      0.13% |  1.60   0.80   0.47
+piton4_chase192         |    2.34      0.57 |        3.7      0.13% |  1.61   0.80   0.46
+piton4_shared           |    2.35      0.51 |        6.5      0.23% |  2.79   1.35   0.60
+piton4_cached           |    2.31      0.27 |       11.4      0.44% |  4.43   1.39   0.36
+rocket_s4               |    0.20      0.07 |        5.3      1.90% |  1.57   0.48   0.13
+eh1                     |    0.10      0.15 |        1.8      0.71% |  0.85   0.34   0.09
+c906                    |    0.96      0.44 |        3.3      0.23% |  1.04   0.30   0.10
+c910                    |    6.46      1.07 |       14.6      0.19% |  5.55   1.92   0.62
+ot_eg_base              |    3.40      0.17 |        3.9      0.11% |  1.78   0.67   0.17
+ot_eg_crypto            |    3.40      0.17 |        5.7      0.16% |  2.23   0.70   0.20
+piton4_gated            |    2.42      0.31 |       20.0      0.73% |  7.43   2.21   0.63
+piton4_matmul_gated     |    2.56      0.39 |       11.1      0.38% |  4.86   1.86   0.79
+piton4_chase192_gated   |    2.56      0.59 |        4.8      0.15% |  2.12   1.01   0.57
+ot_eg_base_gated        |    2.15      0.16 |        4.4      0.19% |  1.92   0.77   0.20
+ot_eg_crypto_gated      |    2.41      0.16 |        6.4      0.25% |  2.47   0.82   0.23
+
+2. Saving and restoring, us per copy of the design and cycle, four threads. Before: the old values are logged just before the cycle is
+evaluated (past the caches: written straight to memory). Second copy: the prototype's way. Alone: only the logging, state in memory.
+Differences below 1% are noise
+
+design and program      | copies   GB | a cycle | with saving: before, past the caches, second copy | saving alone  undoing a cycle | comparing everything
+piton4                  |     4  0.02 |   394.6 |   381.1 ( -3.4%)   390.2 ( -1.1%)   394.5 ( -0.0%) |  9.83 ( 2.5%)   7.67 ( 1.9%) |  631.4
+piton4                  |    32  0.17 |   457.0 |   460.5 ( +0.8%)   459.7 ( +0.6%)   472.7 ( +3.4%) | 10.77 ( 2.4%)   8.82 ( 1.9%) |  627.3
+piton4                  |   128  0.69 |   453.0 |   458.1 ( +1.1%)   458.3 ( +1.2%)   471.2 ( +4.0%) | 13.00 ( 2.9%)  12.07 ( 2.7%) |  621.1
+piton4                  |   512  2.75 |   452.2 |   459.0 ( +1.5%)   459.6 ( +1.6%)   470.0 ( +3.9%) | 14.87 ( 3.3%)  13.41 ( 3.0%) |  604.8
+c910                    |     4  0.06 |  1284.7 |  1280.2 ( -0.3%)  1283.4 ( -0.1%)  1285.8 ( +0.1%) |  8.78 ( 0.7%)   7.00 ( 0.5%) | 1195.9
+c910                    |    32  0.48 |  1298.9 |  1313.9 ( +1.2%)  1303.6 ( +0.4%)  1313.1 ( +1.1%) |  7.88 ( 0.6%)   6.54 ( 0.5%) | 1176.1
+c910                    |   192  2.86 |  1287.4 |  1293.2 ( +0.5%)  1297.1 ( +0.8%)  1309.2 ( +1.7%) |  9.55 ( 0.7%)   7.79 ( 0.6%) | 1165.0
+ot_eg_base              |     4  0.03 |   556.1 |   549.4 ( -1.2%)   559.2 ( +0.6%)   547.3 ( -1.6%) |  5.19 ( 0.9%)   3.00 ( 0.5%) |  858.5
+ot_eg_base              |    32  0.25 |   571.0 |   573.6 ( +0.5%)   561.3 ( -1.7%)   563.2 ( -1.4%) |  3.37 ( 0.6%)   2.69 ( 0.5%) |  820.5
+ot_eg_base              |   128  1.00 |   556.2 |   564.2 ( +1.4%)   558.7 ( +0.5%)   563.8 ( +1.4%) |  3.38 ( 0.6%)   2.65 ( 0.5%) |  824.1
+ot_eg_base              |   384  2.99 |   555.7 |   556.0 ( +0.1%)   556.6 ( +0.2%)   560.8 ( +0.9%) |  3.06 ( 0.6%)   2.41 ( 0.4%) |  813.9
+piton4_shared_code      |     4  0.01 |   165.4 |   146.7 (-11.3%)   169.4 ( +2.4%)   148.0 (-10.5%) | 11.04 ( 6.7%)   8.83 ( 5.3%) |  614.1
+piton4_shared_code      |    32  0.05 |   147.7 |   152.0 ( +2.9%)   154.4 ( +4.6%)   159.2 ( +7.8%) | 11.18 ( 7.6%)   8.80 ( 6.0%) |  639.9
+piton4_shared_code      |   128  0.22 |   150.5 |   158.1 ( +5.0%)   156.9 ( +4.2%)   163.0 ( +8.3%) | 12.33 ( 8.2%)   9.88 ( 6.6%) |  629.0
+piton4_shared_code      |   512  0.86 |   149.8 |   157.5 ( +5.1%)   155.6 ( +3.8%)   161.5 ( +7.8%) | 14.54 ( 9.7%)  12.99 ( 8.7%) |  626.6
+piton4_gated            |     4  0.04 |   305.5 |   290.1 ( -5.1%)   301.6 ( -1.3%)   307.8 ( +0.7%) | 14.11 ( 4.6%)  10.48 ( 3.4%) |  650.2
+piton4_gated            |    32  0.28 |   395.4 |   404.5 ( +2.3%)   404.3 ( +2.3%)   418.7 ( +5.9%) | 13.57 ( 3.4%)  10.67 ( 2.7%) |  620.4
+piton4_gated            |   128  1.11 |   394.9 |   404.4 ( +2.4%)   404.9 ( +2.5%)   417.4 ( +5.7%) | 15.22 ( 3.9%)  12.36 ( 3.1%) |  633.6
+piton4_gated            |   256  2.23 |   392.8 |   402.0 ( +2.3%)   400.7 ( +2.0%)   414.5 ( +5.5%) | 16.67 ( 4.2%)  14.71 ( 3.7%) |  636.1
+piton4_chase192_gated   |   256  2.23 |   376.9 |   376.4 ( -0.1%)   376.8 ( -0.0%)   381.1 ( +1.1%) |  3.51 ( 0.9%)   2.82 ( 0.7%) |  631.4
+ot_eg_base_gated        |     4  0.05 |   167.7 |   137.4 (-18.1%)   156.6 ( -6.6%)   137.6 (-17.9%) |  5.15 ( 3.1%)   3.63 ( 2.2%) |  882.6
+ot_eg_base_gated        |    32  0.37 |   273.7 |   278.4 ( +1.7%)   284.4 ( +3.9%)   281.3 ( +2.8%) |  4.08 ( 1.5%)   3.21 ( 1.2%) |  836.9
+ot_eg_base_gated        |   128  1.49 |   267.3 |   271.1 ( +1.4%)   270.0 ( +1.0%)   275.0 ( +2.9%) |  4.01 ( 1.5%)   3.23 ( 1.2%) |  848.7
+ot_eg_base_gated        |   256  2.97 |   263.1 |   267.3 ( +1.6%)   265.4 ( +0.9%)   269.9 ( +2.6%) |  3.43 ( 1.3%)   2.85 ( 1.1%) |  844.8
+piton4_large            |  1092  5.86 |   452.2 |   456.2 ( +0.9%)   455.9 ( +0.8%)                   | 14.94 ( 3.3%)  13.63 ( 3.0%) |    0.0
+
+memory bandwidth of that computer, GB/s: 4 threads: 23.5 read, 10.5 copied, 1 thread: 17.9 read, 8.7 copied
+
+3. A server with 64 GB in use, 22.5 times the memory bandwidth: ms per cycle (saving: second copy | log alone)
+
+scaled up from          | copies | a cycle | changed MB | saving, no guess wrong | undoing a cycle | saving costs one crossing of 65 us at
+piton4                  |  24262 |   121.9 |        407 |       4.79 |      4.01 |            3.62 |   0.9 GB |   1.0 GB
+c910                    |   8492 |   121.5 |        112 |       2.06 |      0.90 |            0.73 |   2.0 GB |   4.6 GB
+ot_eg_base              |  17939 |   110.8 |         74 |       1.02 |      0.61 |            0.48 |   4.1 GB |   6.8 GB
+piton4_gated            |  23426 |   102.2 |        469 |       5.65 |      4.34 |            3.83 |   0.7 GB |   1.0 GB
+piton4_chase192_gated   |  20345 |    85.2 |         99 |       0.95 |      0.79 |            0.64 |   4.4 GB |   5.2 GB
+ot_eg_base_gated        |  27704 |    81.0 |        136 |       2.09 |      1.06 |            0.88 |   2.0 GB |   3.9 GB
+piton4_shared_code      | 214041 |   356.4 |       3586 |      27.64 |     34.57 |           30.88 |   0.2 GB |   0.1 GB
+waiting for the link, one or three crossings per cycle: 0.065 or 0.195 ms (65 us), 0.006 or 0.018 ms (6 us)
+
+4. A simulator that cannot be changed: a checkpoint with fork(), pages of 4 KB
+
+1 GB, 1 thread(s): fork 18.1 ms per GB, first write to a page 2.85 us, dropping the checkpoint 28.4 ms per GB
+4 GB, 1 thread(s): fork 14.6 ms per GB, first write to a page 2.33 us, dropping the checkpoint 20.0 ms per GB
+4 GB, 4 thread(s): fork 13.7 ms per GB, first write to a page 1.33 us, dropping the checkpoint 14.9 ms per GB
+4 GB, 1 thread(s): fork 13.3 ms per GB, first write to a page 2.62 us, dropping the checkpoint 17.6 ms per GB
+  piton4: 2.6 GB in 0.63 million pages change per cycle. fork 0.93 s, copying the pages 1.48 s on one core
+  c910: 1.0 GB in 0.23 million pages change per cycle. fork 0.93 s, copying the pages 0.55 s on one core
+  ot_eg_base: 1.3 GB in 0.31 million pages change per cycle. fork 0.93 s, copying the pages 0.73 s on one core
+
+5. How much the load varies: standard deviation of the time per cycle, means over so many cycles
+
+                        |      1     10     50    200   1000
+piton4                  |   2.5%   0.7%   0.5%   0.1%   0.0%
+piton4_matmul           |   2.9%   1.5%   1.1%   0.1%   0.0%
+piton4_chase192         |   2.5%   0.4%   0.2%   0.1%   0.1%
+ot_eg_base              |  22.1%   2.5%   0.6%   0.2%   0.2%
+ot_eg_crypto            |  22.0%   2.5%   0.5%   0.1%   0.0%
+c910                    |   2.1%   0.5%   0.4%   0.3%   0.2%
+piton4_gated            |   7.4%   6.2%   4.5%   1.2%   0.1%
+piton4_matmul_gated     |  12.6%  12.0%   9.3%   1.5%   0.5%
+piton4_sort_gated       |   9.7%   8.3%   5.7%   2.9%   1.4%
+piton4_spmv_gated       |   9.0%   7.5%   5.0%   3.0%   1.1%
+piton4_chase192_gated   |   7.6%   5.8%   4.0%   2.0%   0.3%
+piton4_cached_gated     |   1.1%   0.5%   0.3%   0.2%   0.1%
+ot_eg_base_gated        |  31.3%   9.4%   5.6%   5.1%   3.1%
+ot_eg_crypto_gated      |  26.4%   9.1%   8.4%   7.5%   2.0%
+
+6. Replays of ../many_machines with these costs: saving 3% of the work, undoing 3%, at most 16 cycles ahead. Speed of prediction relative to
+waiting over 65 us, by the work of a server per cycle. Nothing unexpected | a wrong guess holds up the server | only the core (seven programs)
+
+16 servers, their load varies by 20%, messages are sent 1 cycle ahead
+    0.0100 ms |  6.52x | 0.95x  0.96x  0.95x  0.96x  0.96x  0.95x  0.96x | 1.31x  1.70x  1.28x  1.73x  1.83x  1.43x  2.15x
+    0.0160 ms |  4.47x | 0.95x  0.96x  0.95x  0.96x  0.96x  0.96x  0.96x | 1.29x  1.63x  1.26x  1.67x  1.75x  1.40x  2.01x
+    0.0250 ms |  3.24x | 0.96x  0.97x  0.96x  0.97x  0.97x  0.97x  0.97x | 1.27x  1.56x  1.25x  1.58x  1.65x  1.37x  1.85x
+    0.0400 ms |  2.43x | 0.97x  0.98x  0.97x  0.98x  0.98x  0.97x  0.99x | 1.24x  1.47x  1.22x  1.48x  1.53x  1.33x  1.67x
+    0.0625 ms |  1.94x | 0.97x  0.99x  0.97x  0.99x  0.99x  0.98x  1.00x | 1.20x  1.37x  1.19x  1.37x  1.42x  1.28x  1.49x
+    0.1000 ms |  1.61x | 0.98x  1.00x  0.98x  1.00x  1.00x  0.99x  1.01x | 1.16x  1.27x  1.15x  1.27x  1.29x  1.21x  1.33x
+    0.1600 ms |  1.40x | 0.98x  1.00x  0.98x  1.00x  1.00x  0.99x  1.01x | 1.12x  1.18x  1.10x  1.18x  1.18x  1.15x  1.20x
+    0.2500 ms |  1.28x | 0.98x  0.99x  0.98x  1.00x  1.00x  0.99x  1.00x | 1.06x  1.10x  1.06x  1.10x  1.10x  1.09x  1.11x
+    0.4000 ms |  1.21x | 0.98x  0.99x  0.98x  0.99x  0.99x  0.98x  0.99x | 1.03x  1.05x  1.02x  1.05x  1.05x  1.05x  1.06x
+    1.0000 ms |  1.17x | 0.97x  0.98x  0.97x  0.98x  0.98x  0.97x  0.98x | 1.00x  1.02x  1.00x  1.02x  1.01x  1.02x  1.02x
+    4.0000 ms |  1.16x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.97x | 0.99x  1.01x  0.99x  1.01x  1.01x  1.01x  1.02x
+   16.0000 ms |  1.16x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.97x | 0.99x  1.01x  0.99x  1.01x  1.01x  1.01x  1.02x
+  100.0000 ms |  1.16x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.97x | 0.99x  1.01x  0.99x  1.01x  1.01x  1.01x  1.02x
+
+64 servers, their load varies by 20%, messages are sent 1 cycle ahead
+    0.0100 ms |  6.18x | 0.95x  0.96x  0.95x  0.96x  0.96x  0.95x  0.96x | 1.29x  1.69x  1.26x  1.61x  1.75x  1.32x  1.98x
+    0.0160 ms |  4.27x | 0.96x  0.96x  0.95x  0.96x  0.96x  0.96x  0.97x | 1.28x  1.64x  1.26x  1.58x  1.69x  1.32x  1.89x
+    0.0250 ms |  3.12x | 0.96x  0.97x  0.96x  0.97x  0.97x  0.97x  0.98x | 1.28x  1.58x  1.25x  1.54x  1.62x  1.32x  1.78x
+    0.0400 ms |  2.35x | 0.97x  0.98x  0.96x  0.98x  0.98x  0.98x  0.99x | 1.26x  1.49x  1.23x  1.47x  1.54x  1.31x  1.63x
+    0.0625 ms |  1.89x | 0.97x  0.99x  0.97x  0.99x  0.99x  0.99x  1.00x | 1.23x  1.40x  1.20x  1.38x  1.43x  1.27x  1.48x
+    0.1000 ms |  1.59x | 0.98x  1.00x  0.98x  0.99x  1.00x  0.99x  1.01x | 1.19x  1.29x  1.17x  1.29x  1.30x  1.22x  1.34x
+    0.1600 ms |  1.40x | 0.98x  1.00x  0.98x  0.99x  1.00x  0.99x  1.01x | 1.13x  1.20x  1.13x  1.19x  1.19x  1.16x  1.22x
+    0.2500 ms |  1.29x | 0.98x  0.99x  0.98x  0.99x  0.99x  0.99x  1.00x | 1.09x  1.13x  1.08x  1.12x  1.12x  1.11x  1.15x
+    0.4000 ms |  1.23x | 0.98x  0.98x  0.98x  0.98x  0.98x  0.98x  0.99x | 1.05x  1.08x  1.05x  1.07x  1.08x  1.07x  1.10x
+    1.0000 ms |  1.20x | 0.97x  0.97x  0.97x  0.98x  0.98x  0.97x  0.98x | 1.04x  1.06x  1.03x  1.05x  1.05x  1.05x  1.07x
+    4.0000 ms |  1.19x | 0.97x  0.97x  0.97x  0.98x  0.98x  0.97x  0.98x | 1.03x  1.06x  1.03x  1.05x  1.05x  1.05x  1.07x
+   16.0000 ms |  1.19x | 0.97x  0.97x  0.97x  0.98x  0.98x  0.97x  0.98x | 1.03x  1.06x  1.03x  1.05x  1.05x  1.05x  1.07x
+  100.0000 ms |  1.19x | 0.97x  0.97x  0.97x  0.98x  0.98x  0.97x  0.98x | 1.03x  1.06x  1.03x  1.05x  1.05x  1.05x  1.07x
+
+16 servers, their load varies by 5%, messages are sent 1 cycle ahead
+    0.0625 ms |  2.01x | 0.96x  0.96x  0.96x  0.96x  0.96x  0.96x  0.97x | 1.15x  1.31x  1.14x  1.33x  1.35x  1.21x  1.46x
+    1.0000 ms |  1.08x | 0.97x  0.98x  0.97x  0.98x  0.98x  0.98x  0.98x | 1.00x  1.01x  1.00x  1.01x  1.01x  1.01x  1.01x
+  100.0000 ms |  1.04x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.97x | 0.98x  0.98x  0.98x  0.98x  0.98x  0.98x  0.98x
+
+64 servers, their load varies by 5%, messages are sent 1 cycle ahead
+    0.0625 ms |  2.01x | 0.96x  0.96x  0.96x  0.96x  0.96x  0.96x  0.97x | 1.15x  1.33x  1.13x  1.31x  1.34x  1.18x  1.43x
+    1.0000 ms |  1.09x | 0.97x  0.98x  0.97x  0.98x  0.98x  0.98x  0.98x | 1.00x  1.00x  0.99x  1.00x  1.01x  1.01x  1.02x
+  100.0000 ms |  1.06x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.97x | 0.98x  0.98x  0.95x  0.98x  0.99x  0.99x  0.98x
+
+16 servers, their load varies by 20%, messages are sent 4 cycles ahead
+    0.0625 ms |  1.07x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.98x | 0.98x  0.98x  0.98x  0.98x  0.98x  0.98x  0.99x
+    1.0000 ms |  1.05x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.98x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.98x
+  100.0000 ms |  1.05x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.97x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.98x
+
+64 servers, their load varies by 20%, messages are sent 4 cycles ahead
+    0.0625 ms |  1.05x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.98x | 0.97x  0.98x  0.97x  0.98x  0.98x  0.98x  0.99x
+    1.0000 ms |  1.03x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.97x | 0.96x  0.97x  0.97x  0.97x  0.97x  0.97x  0.97x
+  100.0000 ms |  1.03x | 0.97x  0.97x  0.97x  0.97x  0.97x  0.97x  0.97x | 0.96x  0.97x  0.97x  0.97x  0.97x  0.97x  0.97x
+
+The same without a limit on running ahead, 64 servers, 100 ms, their load varies by 20%, messages are sent 1 cycle ahead
+  a wrong guess holds up only the core: 0.99x  0.96x  0.25x  0.23x  0.59x  1.04x  0.71x
