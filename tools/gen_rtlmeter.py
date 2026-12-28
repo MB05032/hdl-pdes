@@ -828,7 +828,8 @@ endmodule
 
 
 BP_MESH = """// bsg_mesh_stitch with flat vectors: sv2v translates its packed arrays with the range [S:W] wrongly. W, E, N, S = 0, 1, 2, 3
-module bsg_mesh_stitch #(parameter width_p = "inv", parameter x_max_p = "inv", parameter y_max_p = "inv", parameter nets_p = 1)
+// (small defaults: Yosys builds every module of a file once with those, too)
+module bsg_mesh_stitch #(parameter width_p = 1, parameter x_max_p = 1, parameter y_max_p = 1, parameter nets_p = 1)
   (input [y_max_p*x_max_p*nets_p*4*width_p-1:0] outs_i, output [y_max_p*x_max_p*nets_p*4*width_p-1:0] ins_o,
    input [2*y_max_p*nets_p*width_p-1:0] hor_i, output [2*y_max_p*nets_p*width_p-1:0] hor_o,
    input [2*x_max_p*nets_p*width_p-1:0] ver_i, output [2*x_max_p*nets_p*width_p-1:0] ver_o);
