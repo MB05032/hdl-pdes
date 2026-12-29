@@ -30,7 +30,7 @@ BlackParrot came last: the tools were finished before either was first tried.
   e906   XuanTie E906: a small in-order RV32 core with floating-point unit, caches, interrupt controller, AHB interconnect and
          peripherals, running CoreMark from its instruction memory; made like the C906.
   bp4    BlackParrot: 2 x 2 tiles, each with an in-order RV64GC core, coherent caches and a slice of the L2 cache, on
-         networks with wormhole routers. All four run Dhrystone. RTLMeter's memory, host and loader become synthesizable
+         networks with wormhole routers. The first runs Dhrystone, the others wait. RTLMeter's memory, host and loader become synthesizable
          with the same timing; sv2v takes three minutes and 4 GB for it.
 
 The sources stay third-party files (each with its own licence) under designs/third_party/rtlmeter,
