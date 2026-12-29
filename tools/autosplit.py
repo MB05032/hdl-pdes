@@ -26,6 +26,7 @@ usage (how it works, what it was measured on and where it ends: docs/PARTITIONIN
   tools/autosplit.py measure DESIGN ...                (needs a quiet machine)
   tools/autosplit.py polish DESIGN ...                 variants of the best split (compiles, then needs a quiet machine)
   tools/autosplit.py scale DESIGN --shapes 1x8,2x4 --link 10 ...   what other computers would bring, by the replay
+                                                       (--dies A,B,...: each of these instances on a machine of its own)
   tools/autosplit.py check DESIGN ...                  the best split against monolithic Verilator
   tools/autosplit.py run DESIGN --window A:B           all of it, with several rounds of search, compile and measure
   tools/autosplit.py calibrate                         fits the machine constants to all splits measured so far
@@ -1653,14 +1654,22 @@ def cmd_scale(a):
     A, params, tree, rates = load_traces(a.design, names), machine(), costs.Tree(a.design), write_rates(a.design, names)
     rows = [json.loads(x) for x in open(P["meas"])] if os.path.exists(P["meas"]) else []
     rows = [r for r in rows if len(r["part"]) == sp.k and not r.get("variant")]
-    f = P["bin"] + ".scale"
-    write_engine(sp, A, f, np.exp(np.log(factors(sp, A, rows, params, P)).mean(axis=0)) if rows else None)
+    f, dies, fix = P["bin"] + ".scale" + "d" * bool(a.dies), [x for x in a.dies.split(",") if x], None
+    if dies:                                     # (a unit with parts of several dies goes where most of its instances are)
+        on = collections.defaultdict(collections.Counter)
+        for x, q in [*sp.unit_part.items(), *((gsplit.cell_path(cn), q) for cn, q in sp.glue_seq.items())]:
+            for i, die in enumerate(dies):
+                on[q][i] += f"{x}.".startswith(die + ".")
+        fix = [-2 - on[q].most_common(1)[0][0] if any(on[q].values()) else -1 for q in range(sp.k)]
+    write_engine(sp, A, f, np.exp(np.log(factors(sp, A, rows, params, P)).mean(axis=0)) if rows else None, fix)
     R, stride = Replay(f), max(1, min(len(A["rU"]) // 40000, len(A["wcyc"]) // len(names) // 4))
     for size in map(float, a.sizes.split(",")):
         one = R([0] * sp.k, dict(params, size=size), 1)["wall"]
         print(f"{a.design}" + f", {size:g} times the work" * (size != 1) + f": one core {one:,.0f} TSC/cycle, the largest unit {100 * max(R([0] * sp.k, params, 1)['unit']) / sum(R([0] * sp.k, params, 1)['unit']):.1f}% of the work")
         for shape in a.shapes.split(","):
             M, C = map(int, shape.split("x"))
+            if dies and M != len(dies):
+                sys.exit(f"--dies names {len(dies)} instances for {M} machines")
             for link in map(float, a.link.split(",") if M > 1 else ["0"]):
                 par = dict(params, M=M, link=link, post=a.post, size=size, rest=a.rest)
                 seeds = [r["part"] for r in sorted(rows, key=lambda r: r["wall"]) if max(r["part"]) < M * C][:4]
@@ -1670,7 +1679,7 @@ def cmd_scale(a):
                 if M > 1:
                     spec["machines"] = [p // C for p in range(M * C)]
                 if not a.rest:                   # (the runtime cannot do that)
-                    write_if_changed(os.path.join(P["dir"], f"scale_{shape}" + f"_{link:g}us" * (M > 1) + f"_{size:g}times" * (size != 1) + ".json"), json.dumps(spec, indent=1))
+                    write_if_changed(os.path.join(P["dir"], f"scale_{shape}" + f"_{link:g}us" * (M > 1) + f"_{size:g}times" * (size != 1) + "_dies" * bool(dies) + ".json"), json.dumps(spec, indent=1))
                 print(f"  {shape}" + f", {link:g} µs apart" * (M > 1) + f": {r['wall']:,.0f} TSC/cycle, {one / r['wall']:.2f} times one core; busy {100 * r['bal'] / r['wall']:.0f}%, "
                       f"{r['msgs']} messages, {r['evals']} evals", flush=True)
     R.close()
@@ -1805,6 +1814,7 @@ def main():
     ap.add_argument("--link", default="10", help="scale: one-way delays between two machines, in microseconds")
     ap.add_argument("--post", type=float, default=1, help="scale: what a message to another machine costs each end, in microseconds")
     ap.add_argument("--sizes", default="1", help="scale: as if all logic took this many times as long (to judge larger designs)")
+    ap.add_argument("--dies", default="", help="scale: instances that each belong on a machine of their own, in the order of the machines (A,B,...)")
     ap.add_argument("--rest", type=float, default=0, help="scale: as if this share of the logic of a rising edge ran after the messages that it sends")
     ap.add_argument("--tag", default="", help="suffix of the candidate files (independent searches)")
     ap.add_argument("--raw", action="store_true", help="trace: keep the raw records")

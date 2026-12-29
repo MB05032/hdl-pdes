@@ -57,7 +57,7 @@ struct Trace {
                                                  // that logic that follows only inputs
   vector<int> step, ev;                          // record range per time step; events of each step
   vector<int> win, wcyc;                         // step range per window; clock cycles per window
-  vector<int> fix;                               // per unit: fixed partition or -1
+  vector<int> fix;                               // per unit: its partition if that is fixed, -1 if not, -2 - m if it belongs on machine m
   vector<int> rdC;                               // per (port, reader): the port clocks something there
   vector<int> lcP, lcU;                          // (port, reader unit) pairs where the port reaches a latch of the unit
   vector<int> ltU, ltX, ltE;                     // latches: unit, data port (or enable), and an enable that changes at the same level
@@ -393,6 +393,11 @@ struct Engine {
   }
 };
 
+// Where unit u may go: anywhere, or on its machine
+static bool may(const Trace& T, const Param& A, int u, int b) { const int f = T.fix[u]; return f == -1 || (f >= 0 ? f == b : A.mach(b) == -2 - f); }
+static int some(const Trace& T, const Param& A, int u, std::mt19937_64& g) {
+  const int f = T.fix[u], C = A.K / A.M; return f >= 0 ? f : f == -1 ? int(g() % A.K) : (-2 - f) * C + int(g() % C); }
+
 // A first assignment without replays: annealing on the largest load plus a price for every word that crosses, for every pair of
 // partitions that talk, and for every value that crosses within a time step (which takes a phase of its own). Between machines
 // the last two cost `far` more.
@@ -423,14 +428,14 @@ struct Quick {
   void anneal(std::mt19937_64& g, int n) {
     auto U = [&](double a) { return std::uniform_real_distribution<double>(0, a)(g); };
     const double mean = std::accumulate(w.begin(), w.end(), 0.0) / K + 1;
-    vector<int> fr; for (int u = 0; u < T.nU; u++) { if (T.fix[u] >= 0) move(u, T.fix[u]); else { fr.push_back(u); move(u, g() % K); } }
+    vector<int> fr; for (int u = 0; u < T.nU; u++) { if (T.fix[u] >= 0) move(u, T.fix[u]); else { fr.push_back(u); move(u, some(T, A, u, g)); } }
     if (fr.empty()) return;
     double cur = J(), bj = cur; vector<int> bp = p;
     for (int i = 0; i < n; i++) {
       const double temp = mean * 0.1 * pow(0.003, double(i) / n);
       const int u = fr[g() % fr.size()], a = p[u]; int v = -1, b = g() % K;
       if (U(1) < 0.3) { v = fr[g() % fr.size()]; b = p[v]; }
-      if (a == b) continue;
+      if (a == b || !may(T, A, u, b) || (v >= 0 && !may(T, A, v, a))) continue;
       move(u, b); if (v >= 0) move(v, a);
       const double j = J();
       if (j <= cur || U(1) < exp((cur - j) / temp)) { cur = j; if (j < bj) { bj = j; bp = p; } }
@@ -443,7 +448,7 @@ struct Quick {
 static double objective(const Result& r) { return (r.wall + 0.05 * r.bal) * (1 + r.clash); }
 
 static void canon(vector<int>& p, const vector<int>& fix, const Param& A) {     // numbers in the order in which they come, machine by machine
-  for (int f : fix) if (f >= 0) return;
+  for (int f : fix) if (f != -1) return;
   vector<int> m(A.K, -1), at(A.M, -1); int n = 0;
   for (int& x : p) { int& a = at[A.mach(x)]; if (a < 0) a = n++ * (A.K / A.M); if (m[x] < 0) m[x] = a++; x = m[x]; }
 }
@@ -528,7 +533,7 @@ int main(int argc, char** argv) {
     double cur = 1e300;
     if (s < (int)seeds.size()) {
       p = seeds[s];
-      for (int u = 0; u < T.nU; u++) if (T.fix[u] >= 0) p[u] = T.fix[u];
+      for (int u = 0; u < T.nU; u++) if (!may(T, A, u, p[u])) p[u] = T.fix[u] >= 0 ? T.fix[u] : (-2 - T.fix[u]) * (A.K / A.M) + p[u] % (A.K / A.M);
       cur = eval(p);
     } else for (int i = 0; i < firsts && (!i || el() < 0.15 * tsec); i++) {      // the best of a few quick first ones, for different prices
       auto L = [&](double a, double b) { return a * pow(b / a, U(1)); };
@@ -558,16 +563,17 @@ int main(int argc, char** argv) {
         const int b = g() % A.K; for (int v = 0; v < T.nU; v++) if (T.fix[v] < 0) q[v] = p[v] == p[u] ? b : p[v] == b ? p[u] : p[v];
       } else if (m < 0.45) {                                  // one unit, to a neighbour's partition or any
         int to = nb[u].size() && U(1) < 0.7 ? p[nb[u][g() % nb[u].size()]] : int(g() % A.K);
-        if (to == q[u]) to = g() % A.K;
+        if (to == q[u] || !may(T, A, u, to)) to = some(T, A, u, g);
         q[u] = to;
       } else if (m < 0.75) {                           // swap two units
         const int v = pick();
         std::swap(q[u], q[v]);
       } else {                                         // a unit with some of its neighbours
-        const int to = g() % A.K; q[u] = to; int n = 1 + g() % 4;
+        const int to = some(T, A, u, g); q[u] = to; int n = 1 + g() % 4;
         for (size_t i = 0; i < nb[u].size() && n; i++) { const int v = nb[u][g() % nb[u].size()]; if (T.fix[v] < 0 && p[v] == p[u]) { q[v] = to; n--; } }
       }
-      if (q == p) continue;
+      bool ok = q != p; for (int v = 0; ok && v < T.nU; v++) ok = q[v] == p[v] || may(T, A, v, q[v]);
+      if (!ok) continue;
       const double j = eval(q);
       if (j < cur || U(1) < exp((cur - j) / temp)) { p = q; cur = j; note(p, j); if (j < bj) { bj = j; bp = p; } }
       else if (e > 0.6 && cur > 1.02 * bj) { p = bp; cur = bj; }

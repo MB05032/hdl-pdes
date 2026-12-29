@@ -35,7 +35,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FEATURES = {"neg": 0.35, "lat": 0.35, "mem": 0.35, "div": 0.45, "icg": 0.55, "and": 0.1, "mux": 0.2, "inv": 0.15, "comb": 0.8,
             "clk2": 0.35, "sync": 0.2, "inside": 0.3, "wide": 0.25, "twin": 0.3, "rst": 0.15, "ckd": 0.05, "flat": 0.4, "open": 0, "free": 0, "srst": 0, "pin": 0,
-            "ram": 0, "org": 0}
+            "ram": 0, "org": 0, "nest": 0, "rstn": 0, "init": 0, "ops": 0, "load": 0, "parts": 0}
 # (how many designs have: registers on falling edges, latches, memories, dividers, clock gates with a latch and without one, clock
 # multiplexers, inverted clocks, combinational outputs, a second primary clock, units on two clocks, dividers inside units, signals of
 # more than 64 bits, several instances of a unit, resets made by registers, clocks read as data, flattened units; only with --with open:
@@ -43,7 +43,11 @@ FEATURES = {"neg": 0.35, "lat": 0.35, "mem": 0.35, "div": 0.45, "icg": 0.55, "an
 # without a reset, so that their clocks have edges while everything else is held and in the moment of the release; only with --with srst:
 # registers with a synchronous reset, and logic that reads the reset; only with --with pin: data inputs that are clocks, control the
 # units that make clocks, or reset registers; only with --with ram: memories with two write ports, one of them for a part of a word, and a
-# clocked read port; only with --with org: clock gates with an OR, whose latch is open while the clock is high)
+# clocked read port; only with --with org: clock gates with an OR, whose latch is open while the clock is high; only with --with nest: modules
+# around some units, up to three levels of them and some of them there twice, with registers of their own, buses that carry several signals,
+# and signals that only pass through; only with --with rstn: active-low resets; only with --with init: start values, and registers without a
+# reset; only with --with ops: shifts, signed operators, divisions, parts of a signal at a variable position; only with --with load: resets
+# that load a value from elsewhere; only with --with parts: registers whose halves are set in two blocks, perhaps on two clocks)
 
 
 class Sig:
@@ -56,6 +60,7 @@ class Sig:
 class Unit:
     def __init__(self, name):
         self.name, self.ins, self.outs, self.body, self.decl, self.clocks, self.reset, self.of = name, [], [], [], [], [], "rst", name
+        self.low, self.inside, self.bus = False, [], []  # (an active-low reset port; the units in it; [(signal, width, position)] on its bus)
 
     def twin(self, name):
         "Another instance of the same module."
@@ -106,6 +111,8 @@ class Gen:
             a, b = self.expr(v, sigs, depth - 1), self.expr(v, sigs, depth - 1)
             return r.choice((f"(({a}) == ({b}))", f"(({a}) < ({b}))", f"(^({a}))", f"(|({a}))", f"(&({a}))", f"(({a}) != ({b}))"))
         a = self.expr(w, sigs, depth - 1)
+        if self.f["ops"] and r.random() < 0.3:
+            return self.op(w, a, sigs, depth)
         if x < 0.2:
             return f"({self.cond(sigs, depth - 1)} ? {a} : {self.expr(w, sigs, depth - 1)})"
         if x < 0.27:
@@ -113,6 +120,29 @@ class Gen:
         if x < 0.32 and w <= 32:
             return f"({a} * {self.lit(w)})"
         return f"({a} {r.choice(('+', '^', '^', '&', '|', '-'))} {self.expr(w, sigs, depth - 1)})"
+
+    def op(self, w, a, sigs, depth):
+        "An operator that looks at signs or positions, on a (w bits) and other values."
+        r, b, sg = self.r, self.expr(w, sigs, depth - 1), "$signed"
+        n, z = self.expr(r.choice((2, 5)), sigs, 0), r.randrange(9)
+        if z == 0:
+            return f"({a} << {n})"
+        if z == 1:
+            return f"({a} >> {n})"
+        if z == 2:
+            return f"$unsigned({sg}({a}) >>> {n})"
+        if z == 3 and w <= 64:
+            return f"({a} {r.choice('/%')} ({b} | {w}'d1))"
+        if z == 4:
+            return f"(({sg}({a}) {r.choice(('<', '>', '<=', '>='))} {sg}({b})) ? {a} : {b})"
+        if z == 5 and w <= 32:
+            return f"$unsigned({sg}({a}) {r.choice('*/%')} {sg}({b} | {w}'d1))"
+        if z == 6 and w > 1:
+            return f"$unsigned(-{sg}({a}))"
+        v = r.choice([s for s in sigs if s.w >= 2 * w] or [None])
+        if v:                                            # (inside the signal, wherever it is)
+            return f"{v.name}[{self.expr(4 if v.w >= w + 15 else 1, sigs, 0)} +: {w}]"
+        return f"({a} ~^ {b})"
 
     def cond(self, sigs, depth=1):
         return self.expr(1, sigs, depth)
@@ -129,9 +159,15 @@ class Gen:
     def clocked(self, u, ck, edge, regs, sigs, rst):
         """An always block on a clock that sets these registers."""
         r = self.r
+        free = self.f["init"] and r.random() < 0.4       # (no reset)
+        for q in regs if self.f["init"] and (free or r.random() < 0.5) else ():
+            i = next(i for i, x in enumerate(u.decl) if x.endswith(f" {q.name};"))
+            u.decl[i] = f"{u.decl[i][:-1]} = {self.lit(q.w)};"
         L = [f"  always @({edge} {ck}{'' if self.f['srst'] and r.random() < 0.5 else f' or posedge {rst}'})", f"    if ({rst}) begin"]
-        L += [f"      {q.name} <= {self.lit(q.w)};" for q in regs]
+        L += [f"      {q.name} <= {self.expr(q.w, sigs, 1) if self.f['load'] and r.random() < 0.3 else self.lit(q.w)};" for q in regs]
         L += ["    end else begin"]
+        if free:
+            L = [f"  always @({edge} {ck}) begin", "    begin"]
         todo = list(regs)
 
         def stmts(qs, ind):
@@ -150,7 +186,7 @@ class Gen:
                     for q in g:
                         L.append(f"{ind}{q.name} <= {self.expr(q.w, sigs, r.randint(1, 3))};")
         stmts(todo, "      ")
-        u.body += L + ["    end"]
+        u.body += L + ["    end"] + ["  end"] * free
 
     def comb(self, u, n, sigs):
         """Combinational variables from signals: a mix of assignments and blocks, in which some are used again and set twice."""
@@ -225,6 +261,9 @@ class Gen:
             u.body += [f"  always @(posedge {r.choice(ckp)}) if ({self.cond(src, 2)}) m[{self.expr(a, src, 1)}] <= {self.expr(w, src, 2)};",
                        f"  assign mr = m[{self.expr(a, src, 1)}];"]
             ws.append(Sig("mr", w))
+            if f["init"] and r.random() < 0.5:
+                u.decl.append("  integer k;")
+                u.body.append(f"  initial for (k = 0; k < {1 << a}; k = k + 1) m[k] = k * {self.lit(min(w, 24))};")
         if f["ram"] and r.random() < 0.7:
             w, a = r.choice((4, 8, 32, 70)), r.choice((2, 4, 6))
             u.decl += [f"  reg [{w - 1}:0] n [0:{(1 << a) - 1}];", f"  reg [{w - 1}:0] nr;"]
@@ -233,7 +272,14 @@ class Gen:
                        f"  always @(posedge {r.choice(ckp)}) if ({self.cond(src, 2)}) nr <= n[{self.expr(a, src, 1)}];"]
             ws.append(Sig("nr", w))
         for c, e, qs in blocks:
-            self.clocked(u, c, e, qs, src + ws, "rst")
+            for q in [q for q in qs if q.w > 1 and r.random() < 0.4] if f["parts"] else ():
+                qs = [x for x in qs if x is not q]
+                k = r.randrange(1, q.w)
+                for x, n in ((f"{q.name}[{k - 1}:0]", k), (f"{q.name}[{q.w - 1}:{k}]", q.w - k)):
+                    u.body += [f"  always @({e} {c if r.random() < 0.6 else r.choice(ckp)} or posedge rst)", f"    if (rst) {x} <= {self.lit(n)};",
+                               f"    else if ({self.cond(src + ws, 1)}) {x} <= {self.expr(n, src + ws, 2)};"]
+            if qs:
+                self.clocked(u, c, e, qs, src + ws, "rst")
         rk = [Sig(f"{u.name}_q", r.choice((8, 16, 32))), Sig(f"{u.name}_e", 1)]
         u.outs += [("q", rk[0].w, self.expr(rk[0].w, regs + [lfsr], 1), rk[0].name), ("e", 1, self.fit(r.choice(regs + [lfsr]), 1), rk[1].name)]
         out = []
@@ -313,6 +359,128 @@ class Gen:
             new.append(f"{u.name}_x{k}")
         return u, new
 
+    def turn(self, us, u):
+        "Gives a module, and with it all its instances among the units us, an active-low reset, inverted inside or outside."
+        low = self.r.random() < 0.5
+        body = [x.replace("or posedge rst)", "or negedge rst_n)").replace("if (rst)", "if (!rst_n)") for x in u.body]
+        decl = ["  wire rst_n = ~rst;"] * (not low) + u.decl
+        for x in us:
+            if x.of == u.of:
+                x.body, x.decl, x.low = body, decl, low
+
+    @staticmethod
+    def wid(w):
+        return f"[{w - 1}:0] " if w > 1 else ""
+
+    @staticmethod
+    def nets(u):
+        "[(signal, width)] that unit u drives; a bus, and the signals on it, too"
+        return [(s, w) for _, w, _, s in u.outs] + [(s, w) for s, w, _ in u.bus]
+
+    def needs(self, u):
+        "[(signal, width)] that unit u reads"
+        return [(c, 1) for c in u.clocks] + [(u.reset, 1)] * bool(u.reset) + \
+               [(x, self.width[x]) for _, _, s in u.ins for x in (s if isinstance(s, tuple) else (s,))]
+
+    @staticmethod
+    def at(s, names):
+        "Signal s (or those of a tuple, side by side) where some have other names."
+        return "{" + ", ".join(names.get(x, x) for x in s) + "}" if isinstance(s, tuple) else names.get(s, s)
+
+    def placed(self, u, names):
+        "The lines for an instance of unit u in a module where the signals have these names."
+        con = [f".ck{k}({self.at(c, names)})" for k, c in enumerate(u.clocks)]
+        con += [f".rst_n(~{self.at(u.reset, names)})" if u.low else f".rst({self.at(u.reset, names)})"] * bool(u.reset)
+        con += [f".{p}({self.at(s, names)})" for p, _, s in u.ins] + [f".{p}({s})" for p, _, _, s in u.outs]
+        return [f"  {self.name}_{u.of} {u.name} ({', '.join(con)});"] + \
+               [f"  assign {s} = {u.name}_b[{lo + w - 1}:{lo}];" if w > 1 else f"  assign {s} = {u.name}_b[{lo}];" for s, w, lo in u.bus]
+
+    def around(self, name, us, read, through):
+        """A module with the units us in it. read: the signals that something outside needs; through: [(signal, its name behind the module)]
+        that only pass."""
+        r, u, names = self.r, Unit(name), {}
+        u.inside, u.reset = us, None
+        mine = dict(x for y in us for x in self.nets(y))
+        for s, w in [x for y in us for x in self.needs(y)] + [(s, self.width[s]) for s, _ in through]:
+            if s not in mine and s not in names:
+                names[s] = f"i{len(names)}"
+                u.ins.append((names[s], w, s))
+        outs = [s for s in mine if s in read]
+        u.outs = [(new, self.width[s], names[s], new) for s, new in through]
+        if r.random() < 0.5 and any(s.endswith("_o") for s in outs):   # a register of its own, on a clock of one of its units
+            s, x = r.choice([s for s in outs if s.endswith("_o")]), r.choice([x for x in us if x.clocks] or [None])
+            outs.remove(s)
+            if x:
+                rst = self.at(x.reset, names)
+                u.decl.append("  reg [31:0] z;")
+                u.body += [f"  always @(posedge {self.at(r.choice(x.clocks), names)} or posedge {rst})",
+                           f"    if ({rst}) z <= {self.lit(32)}; else z <= {{z[30:0], z[31]}} ^ {s};"]
+                self.signals[f"{name}.z"] = 32
+            u.outs.append((s + "x", 32, f"{s} ^ z" if x else f"~{s}", s))
+        some = r.sample(outs, r.randint(2, len(outs))) if len(outs) > 1 and r.random() < 0.6 else []
+        for s in some:                                   # these share a port
+            u.bus.append((s, mine[s], sum(w for _, w, _ in u.bus)))
+        if some:
+            u.outs.append(("b", sum(mine[s] for s in some), "{" + ", ".join(reversed(some)) + "}", f"{name}_b"))
+        direct = [s for s in outs if s not in some]
+        u.outs += [(s, mine[s], None, s) for s in direct]
+        u.decl += [f"  wire {self.wid(w)}{s};" for s, w in mine.items() if s not in direct]
+        if len(u.ins) > 1 and r.random() < 0.5:          # and so do some inputs
+            some, lo = r.sample(u.ins, r.randint(2, len(u.ins))), 0
+            for p, w, _ in some:
+                u.decl.append(f"  wire {self.wid(w)}{p} = ib[{lo + w - 1}:{lo}];" if w > 1 else f"  wire {p} = ib[{lo}];")
+                lo += w
+            u.ins = [x for x in u.ins if x not in some] + [("ib", lo, tuple(s for _, _, s in reversed(some)))]
+        u.body += [x for y in us for x in self.placed(y, names)]
+        for k in [k for k in self.signals if k.split(".")[0] in {x.name for x in us}]:
+            self.signals[f"{name}.{k}"] = self.signals.pop(k)
+        return u
+
+    def nest(self, us, cks, late):
+        "Puts some of the units into modules around them; now and then such a module is there twice."
+        r = self.r
+        for n in range(r.randint(1, 3)):
+            if len(us) < 2:
+                break
+            some = set(r.sample(range(len(us)), r.randint(1, min(4, len(us) - 1))))
+            group, us = [u for i, u in enumerate(us) if i in some], [u for i, u in enumerate(us) if i not in some]
+            mine, through = {s for u in group for s, _ in self.nets(u)}, []
+            for k in range(r.randint(0, 2)):             # what a unit outside reads takes the way through the module
+                x = r.choice(us)
+                s = r.choice([s for s, _ in self.needs(x) if s not in mine and s[0] != "("] or [None])
+                if s:
+                    new = f"n{n}_f{k}"
+                    through.append((s, new))
+                    self.width[new] = self.width[s]
+                    cks += [new] * (s in cks)
+                    x.clocks, x.reset = [new if c == s else c for c in x.clocks], new if x.reset == s else x.reset
+                    x.ins = [(p, w, tuple(new if y == s else y for y in q) if isinstance(q, tuple) else new if q == s else q) for p, w, q in x.ins]
+            read = {s for u in us for s, _ in self.needs(u)} | {s for s in mine if s.endswith("_o")}
+            w = self.around(f"n{n}", group, read, through)
+            us.append(w)
+            if r.random() < 0.35 and any(s.endswith("_o") for s, _ in self.nets(w)):
+                seen = {s for u in us for s, _ in self.nets(u)} | set(self.pclk)
+
+                def other(s):
+                    if r.random() < 0.6 or s[0] == "(" or s in self.resets:
+                        return s
+                    return r.choice([c for c in cks if c in seen] if s in cks else [s] + [q.name for q in late if q.w == self.width[s] and q.name in seen])
+                t = copy.copy(w)                         # (the same module with other inputs)
+                t.name = w.name + "t"
+                t.outs = [(p, x, e, f"{t.name}{s[len(w.name):]}" if s == w.name + "_b" else f"{t.name}_{s}") for p, x, e, s in w.outs]
+                t.bus = [(f"{t.name}_{s}", x, lo) for s, x, lo in w.bus]
+                t.ins = [(p, x, tuple(other(y) for y in s) if isinstance(s, tuple) else other(s)) for p, x, s in w.ins]
+                self.width.update(self.nets(t))
+                self.signals.update({t.name + k[len(w.name):]: x for k, x in list(self.signals.items()) if k.startswith(w.name + ".")})
+                us.append(t)
+        return us
+
+    def paths(self, u, up=""):
+        "The instances that a cut may place for unit u: itself, or those in it."
+        if u.inside and self.r.random() < 0.6:
+            return [y for x in u.inside for y in self.paths(x, f"{up}{u.name}.")]
+        return [up + u.name]
+
     def make(self):
         r, f = self.r, self.f
         n = r.randint(3, 7)
@@ -369,22 +537,30 @@ class Gen:
             if len(keep) == len(us):
                 break
             us = keep
-        self.units = [u.name for u in us]
-        nets, tops, L = [], [], []
-
-        def wid(w):
-            return f"[{w - 1}:0] " if w > 1 else ""
-        for u in us:
+        for u in us if f["rstn"] else ():
+            if u.of == u.name and r.random() < 0.6:
+                self.turn(us, u)
+        every = {u.name: u for u in us}
+        if f["nest"]:
+            self.width = dict([(s.name, s.w) for s in din] + [(c, 1) for c in self.pclk + self.resets] + [x for u in us for x in self.nets(u)])
+            us = self.nest(us, cks, late)
+            todo = list(us)
+            while todo:
+                every[todo[0].name] = todo[0]
+                todo = todo[1:] + todo[0].inside
+        self.units = [p for u in us for p in self.paths(u)]
+        nets, tops, L, wid = [], [], [], self.wid
+        for u in every.values():
             if u.of == u.name:
-                cp = [f"  input  wire ck{k}" for k in range(len(u.clocks))] + ["  input  wire rst"]
+                cp = [f"  input  wire ck{k}" for k in range(len(u.clocks))] + [f"  input  wire rst{'_n' * u.low}"] * bool(u.reset)
                 L += ["", f"module {self.name}_{u.name} (", ",\n".join(cp + [f"  input  wire {wid(w)}{p}" for p, w, _ in u.ins] + [f"  output wire {wid(w)}{p}" for p, w, _, _ in u.outs]), ");"]
-                L += u.decl + u.body + [f"  assign {p} = {e};" for p, _, e, _ in u.outs] + ["endmodule"]
-            nets += [f"  wire {wid(w)}{s};" for _, w, _, s in u.outs]
-            con = [f".ck{k}({c})" for k, c in enumerate(u.clocks)] + [f".rst({u.reset})"] + [f".{p}({s})" for p, _, s in u.ins] + [f".{p}({s})" for p, _, _, s in u.outs]
-            tops.append(f"  {self.name}_{u.of} {u.name} ({', '.join(con)});")
-        sig = [u.name for u in us if u.name[0] in "ul"]
+                L += u.decl + u.body + [f"  assign {p} = {e};" for p, _, e, _ in u.outs if e] + ["endmodule"]
+        for u in us:
+            nets += [f"  wire {wid(w)}{s};" for s, w in self.nets(u)]
+            tops += self.placed(u, {})
+        sig = [s for u in us for s, _ in self.nets(u) if s.endswith("_o")]
         ports = [f"  input  wire {c}" for c in self.pclk] + ["  input  wire rst"] + [f"  input  wire {wid(s.w)}{s.name}" for s in din] + [f"  output wire [31:0] y{k}" for k in range(len(sig))]
-        head = [f"module {self.name} (", ",\n".join(ports), ");"] + nets + tops + [f"  assign y{k} = {u}_o;" for k, u in enumerate(sig)] + ["endmodule"]
+        head = [f"module {self.name} (", ",\n".join(ports), ");"] + nets + tops + [f"  assign y{k} = {s};" for k, s in enumerate(sig)] + ["endmodule"]
         self.text = "\n".join([f"// made by tools/fuzz.py, seed {self.name[2:]}: {' '.join(k for k, v in f.items() if v)}"] + head + L) + "\n"
 
     @staticmethod
@@ -462,7 +638,7 @@ def again(d, modes, cycles):
                 of = {q: i for i, q in enumerate(sorted({q for x in ("units", "glue", "expand") for q in new.get(x, {}).values()}))}
                 spec = dict(new, **{x: {u: of[q] for u, q in new[x].items()} for x in ("units", "glue", "expand") if x in new})
                 json.dump(spec, open(cut, "w"))
-    if spec.get("expand") and "glue" not in spec:        # the registers of the flattened units: each goes somewhere
+    if (spec.get("expand") or any("." in u for u in spec["units"])) and "glue" not in spec:   # registers of flattened units: each goes somewhere
         r, sp = random.Random(j["seed"]), merged(lambda: gsplit.Split(j["design"], "inst:" + cut), "before any register was assigned")
         k, some = max(spec["units"].values()) + 1, r.choice((0.1, 0.5, 1.0))
         spec["glue"] = {c: r.randrange(k) if r.random() < some else q for c, q in sorted(sp.glue_seq.items())}
