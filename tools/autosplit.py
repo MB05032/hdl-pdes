@@ -1783,8 +1783,8 @@ def main():
     ap.add_argument("command", choices=["units", "build", "trace", "search", "compile", "measure", "polish", "check", "run", "scale", "calibrate"])
     ap.add_argument("design", nargs="?")
     ncpu = len(os.sched_getaffinity(0))
-    ap.add_argument("--limit", type=float, default=0.06, help="open instances above this share of the design's cost")
-    ap.add_argument("--units", type=int, default=100, help="at most about this many units: tiny instances share one")
+    ap.add_argument("--limit", type=float, default=0, help="open instances above this share of the design's cost (default: 0.24 / --parts, at most 0.06)")
+    ap.add_argument("--units", type=int, default=0, help="at most about this many units: tiny instances share one (default: 25 for each of --parts, at least 100)")
     ap.add_argument("--refine", action="store_true", help="units: choose them again, by the costs measured in the traces --names")
     ap.add_argument("--open", default="", help="further instances to open (comma-separated)")
     ap.add_argument("--exact-resets", action="store_true", help="units: follow asynchronous resets between partitions like any other signal "
@@ -1820,6 +1820,7 @@ def main():
     ap.add_argument("--raw", action="store_true", help="trace: keep the raw records")
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
+    a.limit, a.units = a.limit or min(0.06, 0.24 / a.parts), a.units or max(100, 25 * a.parts)
     if not a.design and a.command != "calibrate":
         ap.error("which design?")
     globals()["cmd_" + a.command](a)
