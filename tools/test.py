@@ -114,9 +114,13 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
 # value but not for the earlier version of it that brought the change (350), a unit that nothing reads (329), a latch that the reset closes
 # at time 0 (502), a latch on a derived clock whose data comes from registers on the same clock (510), and with exact resets the end of
 # the reset, which postponed the clocks of the dividers that it resets (524), a derived clock whose level cannot be found because an output
-# depends on it and on what it clocks (715)
-RANDOM = ["5 11 13 19 20 31 34 36 40 41:51", "43 48 50 53 58 --with mux", "28 37 39 --with open", "10 21 36 --with div,free",
-          "329 350 502 510 524 --with div,free,open", "715 --with mux,icg,open,free,rst"]
+# depends on it and on what it clocks (715); a latch whose enable comes from another partition later in the time step than its data changes
+# (1097), one that a clock opens and a data input closes in the same moment (1223), the automatic flow when its first choice cannot run (934);
+# data inputs that make clock edges (3003, 3008), or reset a divider (3009); a partition that reads a clock as data and has nothing else to do at
+# its falling edge (6111)
+RANDOM = ["5 11 13 19 20 31 34 36 40 41:51 1097", "43 48 50 53 58 --with mux", "28 37 39 --with open", "10 21 36 --with div,free",
+          "329 350 502 510 524 --with div,free,open", "715 --with mux,icg,open,free,rst", "1223 --with div,free,open,mux,icg", "934 --auto",
+          "3003 3008 3009 --with pin,mux", "6111 --with srst,ckd,rst,div"]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
     (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),
@@ -284,7 +288,7 @@ def cases():
         C.append(("random statements", "", pieces))
     for args in RANDOM if "--random" in sys.argv else ():
         a = args.split()
-        k = a.index("--with") if "--with" in a else len(a)
+        k = next((i for i, x in enumerate(a) if x.startswith("--")), len(a))
         for x in a[:k]:
             lo, _, hi = x.partition(":")
             C += [(f"random {n} {' '.join(a[k:])}", f"fz{n}", lambda n=n, m=a[k:]: fuzz(n, m)) for n in range(int(lo), int(hi or lo) + 1)]

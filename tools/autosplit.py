@@ -1396,6 +1396,11 @@ def cmd_trace(a):
             print(f"  u{p:<3} {total[p]:8,.0f}  {', '.join(sorted(inv[p], key=len)[:3])}")
 
 
+def alike(r, q):
+    "Do two splits put nearly the same work together, and send as many messages in as many evals?"
+    return r["K"] == q["K"] and r["msgs"] == q["msgs"] and r["evals"] == q.get("evals", r["evals"]) and moved(r["part"], q["part"], r["unit"], r["K"]) < 0.04
+
+
 def cmd_search(a):
     P = paths(a.design, a.tag)
     sp = analysed(a.design, P["units"], True)
@@ -1427,20 +1432,17 @@ def cmd_search(a):
     # candidates to build: the best one, then ones that differ from those taken in where the work lies or in the way the
     # partitions depend on each other; none that is expected to be clearly slower than what was measured
     best = min([r["wall"] for r in rows], default=math.inf)
-    pick = []
-
-    def same(r, q):
-        return r["K"] == q["K"] and r["msgs"] == q["msgs"] and r["evals"] == q.get("evals", r["evals"]) and moved(r["part"], q["part"], r["unit"], r["K"]) < 0.04
+    pick, most = [], (1 + a.slack) * best / bias
     done = [dict(r["pred"], part=r["part"], K=r["K"]) for r in rows]
     bad = [q for q in (json.load(open(P["bad"])) if os.path.exists(P["bad"]) else []) if len(q["part"]) == sp.k]
     for r in out:
-        if bias * r["wall"] <= (1 + a.slack) * best and not any(same(r, q) for q in done + bad + pick):
+        if r["wall"] <= most and not any(alike(r, q) for q in done + bad + pick):
             pick.append(r)
             if len(pick) == a.top:
                 break
-    json.dump({"names": a.names, "all": out[:50], "pick": pick}, open(P["cand"], "w"))
+    json.dump({"names": a.names, "all": out[:50], "pick": pick, "most": most}, open(P["cand"], "w"))
     if not pick:
-        print(f"  nothing better expected: the fastest split measured takes {best:,.0f} TSC/cycle")
+        print(f"  nothing better expected: the fastest split measured takes {best:,.0f} TSC/cycle" if rows else "  no split found that can run")
     for r in pick:
         print(f"  {bias * r['wall']:9,.0f} TSC/cycle expected  busy {[round(x) for x in r['busy']]}  part {' '.join(map(str, r['part']))}")
     return len(pick)
@@ -1453,7 +1455,10 @@ def cmd_compile(a):
     built = json.load(open(P["built"])) if os.path.exists(P["built"]) else []
     have = {tuple(b["part"]) for b in built}
     rates = write_rates(a.design, a.names.split(","))
-    for r in json.load(open(P["cand"]))["pick"]:
+    cand = json.load(open(P["cand"]))
+    todo, seen = list(cand["pick"]), cand["pick"] + [dict(b["pred"], part=b["part"], K=b["K"]) for b in built]
+    while todo:
+        r = todo.pop(0)
         if tuple(r["part"]) in have:
             continue
         f = os.path.join(P["dir"], f"a{a.tag}{len(built)}.json")
@@ -1461,8 +1466,11 @@ def cmd_compile(a):
         t0 = time.time()
         q = analysed(a.design, f)
         if q is None:
-            bad = json.load(open(P["bad"])) if os.path.exists(P["bad"]) else []
-            json.dump(bad + [{k: r[k] for k in ("part", "K", "msgs", "evals")}], open(P["bad"], "w"))
+            bad = (json.load(open(P["bad"])) if os.path.exists(P["bad"]) else []) + [{k: r[k] for k in ("part", "K", "msgs", "evals")}]
+            json.dump(bad, open(P["bad"], "w"))
+            # (the best one of the others takes its place)
+            todo += [x for x in cand["all"] if x["wall"] <= cand["most"] and not any(alike(x, y) for y in seen + bad)][:1]
+            seen += todo[-1:]
             continue
         built.append({"spec": f, "exe": q.exe, "k": q.k, "part": r["part"], "map": part_map(sp, r["part"], q), "K": r["K"],
                       "pred": {k: r[k] for k in ("wall", "busy", "evt", "msgs", "evals", "unit")}})
@@ -1494,6 +1502,9 @@ def cmd_measure(a):
             while len(v) < 2 or len(v) < 3 * a.reps and sorted(v)[1] > 1.03 * min(v):
                 v.append(run_split(a.design, b["exe"], b["k"], (lo, hi), a.clock_ratio)["wall"])
             wall = sorted(v)[1]
+            if wall > 1.03 * min(v):
+                print(f"{os.path.basename(b['spec'])}: the two fastest of {len(v)} runs differ by {100 * (wall / min(v) - 1):.0f}%: this machine is not quiet, "
+                      "and the search learns from these times", flush=True)
             while len(rs) < 2 or len(rs) < 5 and rs[1]["wall"] > 1.03 * rs[0]["wall"]:
                 rs.append(run_split(a.design, b["exe"], b["k"], (lo, hi), a.clock_ratio, prof=True))
                 rs.sort(key=lambda r: r["wall"])
@@ -1623,10 +1634,12 @@ def cmd_run(a):
             break
         cmd_compile(a)
         cmd_measure(a)
-        now = min(json.loads(x)["wall"] for x in open(paths(a.design, a.tag)["meas"]))
+        now = min((json.loads(x)["wall"] for x in open(paths(a.design, a.tag)["meas"])), default=math.inf)
         if i > 1 and now > 0.99 * best:
             break
         best = now
+    if best == math.inf:
+        sys.exit(f"{a.design}: none of the splits that the search has found can run")
     cmd_polish(a)
     cmd_check(a)
 

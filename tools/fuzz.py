@@ -34,13 +34,16 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FEATURES = {"neg": 0.35, "lat": 0.35, "mem": 0.35, "div": 0.45, "icg": 0.55, "and": 0.1, "mux": 0.2, "inv": 0.15, "comb": 0.8,
-            "clk2": 0.35, "sync": 0.2, "inside": 0.3, "wide": 0.25, "twin": 0.3, "rst": 0.15, "ckd": 0.05, "flat": 0.4, "open": 0, "free": 0, "srst": 0}
+            "clk2": 0.35, "sync": 0.2, "inside": 0.3, "wide": 0.25, "twin": 0.3, "rst": 0.15, "ckd": 0.05, "flat": 0.4, "open": 0, "free": 0, "srst": 0, "pin": 0,
+            "ram": 0, "org": 0}
 # (how many designs have: registers on falling edges, latches, memories, dividers, clock gates with a latch and without one, clock
 # multiplexers, inverted clocks, combinational outputs, a second primary clock, units on two clocks, dividers inside units, signals of
 # more than 64 bits, several instances of a unit, resets made by registers, clocks read as data, flattened units; only with --with open:
 # units with latches that clocks, registers and inputs from anywhere open, also two of them together; only with --with free: dividers
 # without a reset, so that their clocks have edges while everything else is held and in the moment of the release; only with --with srst:
-# registers with a synchronous reset, and logic that reads the reset)
+# registers with a synchronous reset, and logic that reads the reset; only with --with pin: data inputs that are clocks, control the
+# units that make clocks, or reset registers; only with --with ram: memories with two write ports, one of them for a part of a word, and a
+# clocked read port; only with --with org: clock gates with an OR, whose latch is open while the clock is high)
 
 
 class Sig:
@@ -64,7 +67,7 @@ class Unit:
 
 class Gen:
     """One random design: self.text (Verilog), self.units (instance names), self.signals ({hierarchical name: width})."""
-    KINDS = ("div", "icg", "and", "mux", "inv")
+    KINDS = ("div", "icg", "and", "mux", "inv", "org")
 
     def __init__(self, seed, only=(), without=(), also=()):
         self.r = r = random.Random(seed)
@@ -222,6 +225,13 @@ class Gen:
             u.body += [f"  always @(posedge {r.choice(ckp)}) if ({self.cond(src, 2)}) m[{self.expr(a, src, 1)}] <= {self.expr(w, src, 2)};",
                        f"  assign mr = m[{self.expr(a, src, 1)}];"]
             ws.append(Sig("mr", w))
+        if f["ram"] and r.random() < 0.7:
+            w, a = r.choice((4, 8, 32, 70)), r.choice((2, 4, 6))
+            u.decl += [f"  reg [{w - 1}:0] n [0:{(1 << a) - 1}];", f"  reg [{w - 1}:0] nr;"]
+            u.body += [f"  always @(posedge {r.choice(ckp)}) begin", f"    if ({self.cond(src, 2)}) n[{self.expr(a, src, 1)}] <= {self.expr(w, src, 2)};",
+                       f"    if ({self.cond(src, 2)}) n[{self.expr(a, src, 1)}][{w // 2 - 1}:0] <= {self.expr(w // 2, src, 2)};", "  end",
+                       f"  always @(posedge {r.choice(ckp)}) if ({self.cond(src, 2)}) nr <= n[{self.expr(a, src, 1)}];"]
+            ws.append(Sig("nr", w))
         for c, e, qs in blocks:
             self.clocked(u, c, e, qs, src + ws, "rst")
         rk = [Sig(f"{u.name}_q", r.choice((8, 16, 32))), Sig(f"{u.name}_e", 1)]
@@ -262,10 +272,10 @@ class Gen:
         """A unit that makes clocks from the given ones: (unit, [new clocks])."""
         r, f = self.r, self.f
         u, cache, new = Unit(f"g{i}"), {}, []
-        kinds = [k for k in self.KINDS if f[k]]
+        kinds = [k for k in self.KINDS if f[k]] + ["own"] * bool(self.pins)
         for k in range(r.randint(1, 2)):
             kind, a = r.choice(kinds), r.choice(cks)
-            ck, en = f"ck{len(u.clocks)}", self.fit(self.port(u, r.choice(late), cache), 1)
+            ck, en = f"ck{len(u.clocks)}", self.fit(self.port(u, r.choice(self.pins if self.pins and r.random() < 0.5 else late), cache), 1)
             u.clocks.append(a)
             if kind == "div":
                 n = r.randint(0, 2)
@@ -286,9 +296,15 @@ class Gen:
                 u.body.append(f"  always @* if (!{ck}) h{k} = {en};")
                 o = f"{ck} & h{k}"
             elif kind == "and":
-                o = f"{ck} & {en}"
+                o = f"{ck} {'|' if self.pins and r.random() < 0.5 else '&'} {en}"
             elif kind == "inv":
                 o = f"~{ck}"
+            elif kind == "org":
+                u.decl.append(f"  reg h{k};")
+                u.body.append(f"  always @* if ({ck}) h{k} = {en};")
+                o = f"{ck} | h{k}"
+            elif kind == "own":                          # a data input is a clock
+                o = self.fit(self.port(u, r.choice(self.pins), cache), 1)
             else:
                 b = r.choice(cks)
                 u.clocks.append(b)
@@ -309,8 +325,8 @@ class Gen:
             w = r.choice((8, 16, 32))
             late += [Sig(y + s, v) for y in (x, twins.get(x)) if y for s, v in (("_q", w), ("_e", 1))]
         want = {s.name: s.w for s in late}
-        cks, us, self.resets = list(self.pclk), [], ["rst"]
-        for i in range(r.randint(0, 3) if any(f[k] for k in self.KINDS) else 0):
+        cks, us, self.resets, self.pins = list(self.pclk), [], ["rst"], din if f["pin"] else []
+        for i in range(r.randint(0, 3) if self.pins or any(f[k] for k in self.KINDS) else 0):
             g, new = self.ckunit(i, cks, late)
             us.append(g)
             cks += new
@@ -323,6 +339,8 @@ class Gen:
             u.outs = [("x0", 1, "sr[2]", "h0_x0")]
             us.append(u)
             self.resets.append("h0_x0")
+        if self.pins and r.random() < 0.3:
+            self.resets.append(f"(din[{r.randrange(8)}] & din[{r.randrange(8, 16)}] & din[{r.randrange(16, 24)}])")
         if f["ckd"]:
             late.append(Sig(r.choice(cks), 1))
         pool = list(din) + [Sig("rst", 1)] * bool(f["srst"])

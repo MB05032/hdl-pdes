@@ -35,7 +35,8 @@ Flow (roadmap phases 2-3):
     (Split._free_loops). A value that follows clocks of several levels changes several times in a step; it is
     published after a lower level too if another partition samples it in between
     (Split._early_versions). Data inputs change after all clock events of a step; where
-    that matters they have a level of their own (Split._late_inputs).
+    that matters they have a level of their own (Split._late_inputs). If they make clock edges themselves
+    (a clock that was not declared, the select of a clock mux), they are applied in an eval of their own (Split._pin_clocks).
  6. An asynchronous reset from another partition sets no phase: it is taken to change only
     while the design starts, when what follows it is in reset anyway. If one is asserted
     later, the run says so (what follows it reached other partitions one clock edge late);
@@ -1746,6 +1747,8 @@ class Split:
                 for p, pn in sorted(self.looptie)]
         out += [self._unsupported(f"partition {p}: flip-flops take a value from partition {q} at the clock edge at which it follows the level of "
                                   "that clock (an open latch, say); not supported between partitions", ps) for p, q, ps in self._level_ties()]
+        out += [self._unsupported(f"partition {p}: registers on a clock that data inputs change ({', '.join(x)}) need a value from partition {q} of the "
+                                  "same moment; not supported between partitions", [p, q]) for p, q, x in self._pin_ties()]
         out += [self._unsupported(f"partition {n[0]}: {n[1]} changes at several levels of a time step, with a clock that is not looped back, and partition "
                                   f"{b} needs a value from in between", [n[0], b]) for n, rs in self.nover for b in sorted(rs)]
         for p in range(self.k):
@@ -2321,6 +2324,7 @@ class Split:
                 if (a, pn) not in self.support:
                     self.support[(a, pn)] = self._support(a, insts[a], pn)
         self.latein, self._runs, self._cnmemo = {}, {}, ({}, {})             # see _late_inputs, _source, _canon
+        self._pin_clocks()
         self._channels()
 
     def _channels(self):
@@ -2362,7 +2366,8 @@ class Split:
                         lv.append(sitem[3] - 1)
                     elif k in ("ckpi", "ckreset"):
                         # (a reset edge reaches derived clocks only at t = 0)
-                        items.append((sitem[-1] - 1, 0))
+                        nm = sitem[1] if k == "ckpi" else self.reset[0]
+                        items.append(((self.latein.get(nm, 0) if nm in self.pinall else 0) + sitem[-1] - 1, 0))
                     elif k == "clockdata":
                         items.append((-1, 0))
                         lv.append(-1)
@@ -2621,7 +2626,15 @@ class Split:
                     continue
                 if (self.clocks[0] in falls or other - {self.clocks[0]}) and any(q[0] == "reset" for q in self.pin[b]):
                     found[reset] = 1
-                for q in {q for P in self._sampled(b, {r[1]}) for q in runs[P]}:
+                sampled = {q for P in self._sampled(b, {r[1]}) for q in runs[P]}
+                # (nor may the edges of the clocks that data inputs make come before those of this one, see _pin_clocks)
+                for nm in self.pinall and self.pinck.get(b, set()) | {x for q in sampled if q[0] == "bnd" for n in self._behind(q[4], True)
+                                                                      for it in sup[n] if it[0] in ("ckpi", "ckreset")
+                                                                      for x in [it[1] if it[0] == "ckpi" else reset] if x in self.pinall}:
+                    own = self.clocks[self.dom.get(nm, 0)]
+                    if own in falls or other - {own}:
+                        found[nm] = 1
+                for q in sampled:
                     for nm in {q[4]} if q[0] == "pi" else {it[1] for n in self._behind(q[4]) for it in sup[n] if it[0] in ("pi", "rstdata")} \
                             if q[0] == "bnd" else ():
                         own = self.clocks[self.dom.get(nm, 0)]
@@ -2640,6 +2653,7 @@ class Split:
                     found.update(dict.fromkeys(ns if ns & set(found) else (), 1))
         if found and reset:                              # (it changes together with the data inputs)
             found[reset] = 1
+        found.update(dict.fromkeys(self.pinall if found else (), 1))
         if set(found) == {reset} and os.environ.get("HDLPDES_OPT"):      # (no late events there: wrong for a divider without a reset)
             found = {}
         self.latein = {nm: top + 1 for nm in sorted(found)}
@@ -2648,6 +2662,131 @@ class Split:
             self.notes.append(f"{len(names)} data input(s) can change at the same moment as a derived clock that samples them: they "
                               f"are applied after all clock events of a time step ({', '.join(names)[:200]})")
         return bool(found)
+
+    def _pin_clocks(self):
+        """Data inputs (and the reset) can make clock edges: an input that is a clock and was not declared as one, the select of a
+        clock multiplexer, the enable of a gate without a latch. They change right after their own clock has fallen, and the
+        test bench evaluates its model in between (see verilator_ref.py). So a partition with registers on such a clock evaluates
+        the falling clock, applies its inputs, and settles before it takes anything that other partitions send
+        at this moment (self.pinck: {partition: these inputs}; self.pinall: those of all partitions). What the registers take must have
+        been there before (see _pin_ties). Enables of clock gates do no harm: the gate is 0 when its clock has fallen."""
+        self._fixmemo, self.pinck, self.pinat = {}, {}, {}
+        for p, mn in self.mods.items():
+            for c in self.clocks:
+                pins = {P: x for P in self._ckbits(mn) for x in [self._frompins(p, P, c)] if x}
+                for P in set(pins) & self._loose(mn, (p, c)) if pins else ():
+                    self.pinat.setdefault(p, {})[P] = c, pins[P]
+                    if self._source(p, P)[0][0] != "bnd":
+                        self.pinck.setdefault(p, set()).update(pins[P])
+        self.pinall = set().union(*self.pinck.values())
+
+    def _pin_ties(self):
+        """Registers on a clock that a data input makes (see _pin_clocks) see what follows the inputs of the design at once, and what
+        the clock that has just fallen has changed. From another partition both would come too late: then the two have to be
+        one, and so have the logic that makes such a clock and its registers: [(partition, the other one, the inputs)]."""
+        ties = {}
+
+        def moves(n, c):
+            "Can boundary port n change with the inputs, or with a clock, at the moment when clock c falls? (Another clock can have any edge then.)"
+            return any(it[0] in ("pi", "rstdata") for y in self._behind(n) for it in self.support[y]) or \
+                any(it[0] == "clockdata" or it[0] == "clk" and (it[1] != c or it[2] != 1) for y in self._behind(n, True) for it in self.support[y])
+        for p, at in self.pinat.items():
+            data = self._ckdata(self.mods[p])
+            for P, (c, names) in at.items():
+                r = self._source(p, P)[0]
+                for n in {r[4]} if r[0] == "bnd" else {q[4] for q in self.pin[p] if q[0] == "bnd" and q[1] in data.get(P, ()) and moves(q[4], c)}:
+                    if n[0] != p:
+                        ties.setdefault((p, n[0]), set()).update(names)
+        return [(p, q, sorted(x)) for (p, q), x in sorted(ties.items())]
+
+    def _frompins(self, p, P, c, seen=()):
+        "The data inputs (and the reset) that can change bit P of partition p's inputs at once, right after their clock c has fallen."
+        r, i = self._source(p, P)
+        if r[0] in ("pi", "reset"):
+            return {r[4]} if self.clocks[self.dom.get(r[4], 0)] == c else set()
+        if r[0] != "bnd" or (p, P) in seen:
+            return set()
+        m = self.mods[r[4][0]]
+        x = self.post["modules"][m]["ports"][r[4][1]]["bits"][i]
+        if not isinstance(x, int) or self._fixed(m, (r[4][0], c), x) is not None:
+            return set()
+        return set().union(*(self._frompins(r[4][0], it[1], c, (*seen, (p, P))) for it in self._netsup(m, self._galias(m, x)[0], 2) if it[0] == "in"))
+
+    def _loose(self, m, env):
+        "The input bits of module m that reach a clock in it at once, and one that is not held by what is known (env, see _fixed)."
+        if ("loose", m, env) not in self._fixmemo:
+            nets, mods = set(), self.post["modules"]
+            for c in mods[m]["cells"].values():
+                t, con = c["type"], c["connections"]
+                if t in self.EDGE or t in self.ASYNC:
+                    nets.add(con["CLK"][0])
+                elif t == "$mem_v2":
+                    nets |= {*con["WR_CLK"], *(x for x, on in zip(con["RD_CLK"], c["parameters"]["RD_CLK_ENABLE"][::-1]) if on == "1")}
+                elif t in mods and self._ckbits(t):
+                    e = {(q, self._fixed(m, env, x)) for q in self._ckbits(t) for x in pbits(con, q)}
+                    nets |= {x for q in self._loose(t, frozenset(y for y in e if y[1] is not None)) for x in pbits(con, q)}
+            self._fixmemo[("loose", m, env)] = {it[1] for x in nets if isinstance(x, int) and self._fixed(m, env, x) is None
+                                                for it in self._netsup(m, self._galias(m, x)[0], 2) if it[0] == "in"}
+        return self._fixmemo[("loose", m, env)]
+
+    def _fixed(self, m, env, x, deep=0):
+        """The value of net bit x of module m if what is known decides it, else None. env: a frozenset of (input bit, value), or (partition, clock)
+        for the module of a partition right after this clock has fallen."""
+        if not isinstance(x, int):
+            return int(x) if x in ("0", "1") else None
+        memo = self._fixmemo.setdefault((m, env), {})
+        if x in memo or deep > 100:
+            return memo.get(x)
+        memo[x] = None                                       # (what it stays in a loop, or behind a register)
+        M, drv, inbit = self._modinfo(m)
+        if x in inbit:
+            b = M["ports"][inbit[x]]["bits"]
+            P = f"{inbit[x]}#{b.index(x)}" if len(b) > 1 else inbit[x]
+            if isinstance(env, frozenset):
+                memo[x] = dict(env).get(P)
+                return memo[x]
+            r, i = self._source(env[0], P)
+            if r[0] == "bnd":
+                a = self.mods[r[4][0]]
+                memo[x] = self._fixed(a, (r[4][0], env[1]), self.post["modules"][a]["ports"][r[4][1]]["bits"][i], deep + 1)
+            else:
+                memo[x] = 0 if (r[0], r[4]) == ("clock", env[1]) else r[4] if r[0] == "const" else None
+            return memo[x]
+        cn, opn = drv.get(x, (None, None))
+        if cn is None:
+            return None
+        c = M["cells"][cn]
+        t, con = c["type"], c["connections"]
+        if t in self.post["modules"]:
+            i = con[opn].index(x)
+            e = {(it[1], self._fixed(m, env, y, deep + 1)) for it in self._instsup(t, con, opn, x, 2) if it[0] == "in" for y in pbits(con, it[1])}
+            memo[x] = self._fixed(t, frozenset(y for y in e if y[1] is not None), self.post["modules"][t]["ports"][opn]["bits"][i], deep + 1)
+            return memo[x]
+        kind = t.strip("$_").lower()
+        if kind not in ("and", "or", "not", "nand", "nor", "xor", "xnor", "pos", "buf", "mux", "logic_and", "logic_or", "logic_not", "reduce_and",
+                        "reduce_or", "reduce_bool"):
+            return None
+        k = self._bitkids(m, cn, opn, x)
+        k = [y for pn in "ABS" for y in con.get(pn, [])] if k is None else k
+        v = [self._fixed(m, env, y, deep + 1) for y in k] + [0] * (kind in ("and", "nand") and len(k) < 2)
+
+        def some(v):
+            return 1 if 1 in v else None if None in v else 0
+        if kind == "mux":
+            r = v[v[2]] if v[2] is not None else v[0] if v[0] == v[1] else None
+        elif kind in ("pos", "buf", "not"):
+            r = v[0] if v else 0
+        elif kind in ("xor", "xnor"):
+            r = None if None in v else sum(v) & 1
+        elif kind in ("and", "nand", "reduce_and"):
+            r = 0 if 0 in v else None if None in v else 1
+        elif kind == "logic_and":
+            w = some(v[:len(con["A"])]), some(v[len(con["A"]):])
+            r = 0 if 0 in w else None if None in w else 1
+        else:
+            r = some(v)
+        memo[x] = r if r is None or kind not in ("not", "nand", "nor", "xnor", "logic_not") else 1 - r
+        return memo[x]
 
     def _early_versions(self, own, ckall):
         """A value that follows clocks of several levels (registers on two of them, or on a clock that is switched
@@ -2806,7 +2945,10 @@ class Split:
           another partition (self.latchpin: {partition: these ports}).
         - A partition with other data of its own (registers on another edge or clock, primary inputs that change after the last
           eval before the edge) settles everything that is pending or was put off before anything of the next time step
-          (self.openlatch: {partition: (whether a data input or the reset closes such a latch, what they are)}).
+          (self.openlatch: {partition: (whether a data input or the reset closes such a latch, what they are)}), and before it
+          applies an enable from another partition in the same time step (self.latchshut: {partition: these ports}).
+        - So does a partition with a latch that a data input can close in the moment in which something else has opened it: it is
+          open for as long as the clocks have changed and the inputs have not.
         If an enable changes in the same moment as the data, at the same level, the monolithic model's latch keeps what it had. So data
         from a channel is not applied before an enable of its level that comes through another one, nor one such enable before the others,
         unless the edge that closes the latch triggers the registers that the data comes from: then the latch is closed already
@@ -2819,7 +2961,7 @@ class Split:
         this partition close it before anything that comes from others (see _stepper). A run says whether the reset changed enables from
         other partitions, or data that follows the inputs of the design at once (self.latchens: {partition: these ports})."""
         self.latchpin, self.openlatch, self.latchpairs, self.latchlate, self.looptie, ties = {}, {}, {}, {}, set(), set()
-        self.latchens = {}
+        self.latchens, self.latchshut = {}, {}
         early = collections.defaultdict(list)
         for v, pn in self.early.items():
             early[(v[0], pn)].append(v)
@@ -2838,7 +2980,7 @@ class Split:
             "Is there a combinational path from a data input, or from the reset, to port n?"
             return any(it[0] in ("pi", "rstdata") for x in self._behind(n) for it in self.support[x])
         for p, mn in self.mods.items():
-            need, opens, pairs, own = set(), set(), set(), {r[4] for r in self.pin[p] if r[0] == "clock"}
+            need, opens, pairs, closers, own = set(), set(), set(), set(), {r[4] for r in self.pin[p] if r[0] == "clock"}
             self.latchens[p] = set()
             mine = {r[4] for r in self.pin[p] if r[0] == "early"}
             ckp, lo = self._ckports(mn), {}              # by how many levels the first eval on a clock from a channel comes after it
@@ -2856,7 +2998,10 @@ class Split:
                 if not E0:
                     continue
                 shut = {(self._root(p, it[1])[0], None if it[2] is None else 1 ^ it[2] ^ self._root(p, it[1])[1]) for it in E0}
-                kinds = {self._source(p, it[1])[0][0] for it in E0}
+                srcs = {self._source(p, it[1])[0] for it in E0}
+                kinds = {r[0] for r in srcs}
+                if kinds & {"pi", "reset"} and len({self.dom.get(r[4], 0) if r[0] in ("pi", "reset") else r[4] for r in srcs}) > 1:
+                    opens.add((True, f"opened and closed by {', '.join(sorted({str(r[4]) if r[0] != 'bnd' else 'p%d.%s' % r[4] for r in srcs}))}"))
                 (what, edge), one = min(shut, key=str), len(shut) == 1 and None not in {e for _, e in shut}
                 at = {(self.clocks.index(what[1]), edge)} if one and what[0] == "clock" else set()   # the clock edge that closes it
                 # its enables from channels: {port: (the lowest and the highest level at which it changes, the edges at which it can close the latch)}
@@ -2915,8 +3060,9 @@ class Split:
                     if not ok and it in D:
                         opens.add((bool(kinds & {"pi", "reset"}), f"closed by {' '.join(map(str, what[1:]))}, data from "
                                    f"{'registers on ' if it[0] == 'clk' else ''}{r[4] if r[0] != 'bnd' else 'p%d.%s' % r[4]}"))
-            need |= {r[4] for r in self.pin[p] if r[0] == "early" and (r[4][0], self.early[r[4]]) in need}
-            self.latchpin[p], self.latchpairs[p] = need, pairs
+                        closers |= set(ens)
+            need, closers = (x | {r[4] for r in self.pin[p] if r[0] == "early" and (r[4][0], self.early[r[4]]) in x} for x in (need, closers))
+            self.latchpin[p], self.latchpairs[p], self.latchshut[p] = need, pairs, closers
             if opens:
                 self.openlatch[p] = (any(x for x, _ in opens), sorted(x for _, x in opens))
 
@@ -3049,7 +3195,7 @@ class Split:
 
     def _cklevels(self, a, pn, _seen=None):
         """Levels at which partition a's clock output pn can change, from its clock path
-        only (gates and buffers followed, asynchronous resets not; see _netsup)."""
+        only (gates and buffers followed, asynchronous resets not, except data inputs with a level of their own; see _netsup)."""
         memo = self.__dict__.setdefault("_cklmemo", {})
         if (a, pn) in memo:
             return memo[(a, pn)]
@@ -3064,6 +3210,10 @@ class Split:
                 if it[0] in ("in", "clk"):
                     dl = it[3] if it[0] == "clk" else 0
                     lv |= {L + dl for L in self._inlevels(a, it[1])}
+            for it in self._netsup(mod, self._galias(mod, x)[0], 1) if self.latein else ():
+                r = self._source(a, it[1])[0] if it[0] == "rst" else (None,)
+                if r[0] == "pi" and r[4] in self.latein:
+                    lv.add(self.latein[r[4]])
         memo[(a, pn)] = lv
         return lv
 
@@ -3213,11 +3363,23 @@ class Split:
                             work.append(y)
         return taint
 
+    def _reads_clock(self, p):
+        "Does something in partition p take a primary clock (or logic behind it) as data: a register, a memory, an output?"
+        mods, taint = self.post["modules"], self._clock_comb(p)
+        M = mods[self.mods[p]]
+
+        def data(t, c):
+            if t in mods:
+                return set().union(*self._ckdata(t).values())
+            return {pn for pn, d in c["port_directions"].items() if d == "input" and pn not in ("CLK", "WR_CLK", "RD_CLK")} if t in SEQ_TYPES else ()
+        return any(x in taint for bits in [q["bits"] for q in M["ports"].values() if q["direction"] == "output"]
+                   + [c["connections"].get(pn, []) for c in M["cells"].values() for pn in data(c["type"], c)] for x in bits)
+
     def _skip_fall(self, p, md):
         '''Can partition p skip its falling-edge eval when nothing else changed? Verilator
         runs all input-combinational logic on every eval() (the ico region triggers on
         its first iteration), so a falling-edge eval costs that even when it changes
-        nothing. It changes nothing if no logic is falling-edge sensitive, no output
+        nothing. It changes nothing if no logic is falling-edge sensitive or reads a clock as data, no output
         changes at a falling edge, and every edge trigger of the model is a clock port or
         a partition net that does not depend combinationally on a clock (an async reset
         from registers, say): then only the clocks' previous values must be updated.
@@ -3227,7 +3389,7 @@ class Split:
         # derived clocks from other partitions, latches (they open at a falling edge) and
         # phases other than level 0 need every eval
         if self.ckin[p] or self.latchin[p] or self._haslatch(self.mods[p]) or \
-                any(p in (ch["src"], ch["dst"]) and ch["phase"][0] != 0 for ch in self.chans):
+                any(p in (ch["src"], ch["dst"]) and ch["phase"][0] != 0 for ch in self.chans) or self._reads_clock(p):
             return None
         mn = self.cls[p]
         ck = {self.pname[(p, r[1])] for r in self.pin[p] if r[0] == "clock"}
@@ -4099,6 +4261,8 @@ class Split:
             if p in self.openlatch:
                 L.append(f"  p{p}: settled before every clock edge, for latches that can be open when their data changes "
                          f"({'; '.join(self.openlatch[p][1][:2])})")
+            if p in self.pinck:
+                L.append(f"  p{p}: {', '.join(sorted(self.pinck[p]))} can make clock edges: applied in an eval of their own, right after the clocks have fallen")
         if self.comb_through:
             L.append(f"  COMBINATIONAL CYCLE BETWEEN PARTITIONS: {len(self.comb_through)} "
                      f"(e.g. {self.comb_through[0][2][1]}); not runnable conservatively")
@@ -5376,16 +5540,22 @@ class Split:
         owes = " || owesOut()" if ask else ""
         settle = "while (pend || owes(0))" if ask else "if (pend)"
         settle += " { EV(2); pend = false; }"
-        opens = p in self.openlatch
+        opens, pins = p in self.openlatch, p in self.pinck
         closing = []
-        if opens and self.openlatch[p][0]:                   # data inputs close latches: first the clocks' events
+        if pins or opens and self.openlatch[p][0]:           # data inputs close latches, or make clock edges: first the clocks' events
             falls = sum(2 << (2 * c) for c in {self.dom[r[4]] for r in pis} | ({0} if rst else set()))
             closing = [f'      if (ev & {falls:#x}ull) {{ {settle} }}']
-        lastin = closing + lastin if lastin else lastin
+        lastin = closing + lastin + ([f"      {settle}"] if pins else []) if lastin else lastin
+        closers = {i for i, (_, ch) in enumerate(ins) if any((ch["src"], pn) in self.latchshut[p] for pn in ch["ports"])}
+        at = 1                                               # the state of the phase (one more before each with an enable that closes a latch)
         for li, P in enumerate(levels):
             x = extra[P]
             need = sched[P]
-            L.append(f'      if (ph == {li + 1}) {{')
+            if closers & set(need):
+                L += [f'      if (ph == {at}) {{', f'        if ({active(P)}) {{ {settle} }}', f'        ph = {at + 1};', '      }']
+                at += 1
+            L.append(f'      if (ph == {at}) {{')
+            at += 1
             if li == latest:
                 L += lastin
             L.append(f'        if ({active(P)}) {{')
@@ -5399,7 +5569,7 @@ class Split:
                 L.append(f'          if ({chg([ci])}) publish{j}(t);')
             L.append('        }')
             if li + 1 < len(levels):
-                L += [f'        ph = {li + 2}; prog = true; continue;', '      }']
+                L += [f'        ph = {at}; prog = true; continue;', '      }']
             else:
                 L += (lastin if latest == len(levels) else []) + ['        ph = 0; tick(); prog = true; continue;', '      }']
         cond = chg([ci for ci, _ in outs] + sorted(set(ckin) | set(latchin)) + [ci for ci, ch in ins if ch["phase"] < Z],
@@ -5456,9 +5626,9 @@ class Split:
         if lastin:
             # (the run starts with the reset and all data inputs changing together: what the reset sets off finds the inputs there)
             inp += ["      if (t == 0) {"] + (release("d") if laterst else []) + data(True, "d") + ["      }"]
-        inp = closing + inp
+        inp = closing + inp + ([f"      if (d) {{ pend = true; d = false; {settle} }}"] if pins else [])
         skip = getattr(self, "skipfall", {}).get(p)
-        if p in self.negedge or opens:
+        if p in self.negedge or opens or pins:
             L += ['      if (e) { if (up) EV(0); else EV(3); pend = false; }'] + inp
         else:
             # primary inputs change after the clock edges of their time (flops firing at
