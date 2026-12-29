@@ -683,6 +683,8 @@ def one(seed, a):
         p, out = None, "no end"
     lines = out.splitlines() or [""]
     last = lines[-1]
+    if p and not p.returncode:                    # (notes of the build, on stderr, come after the result here)
+        last = next((x for x in reversed(p.stdout.splitlines()) if x.startswith("EQUAL ")), last)
     what = last if p and not p.returncode and last.startswith("EQUAL ") else last[:250] if last.startswith("refused: ") else ""
     if a.auto and p and not p.returncode and any("monolithic" in x and "MATCH" in x and "MISMATCH" not in x for x in lines) and any("all equal" in x for x in lines):
         what = "EQUAL " + (re.findall(r"unit-level split of (\d+) partitions", out) or ["?"])[-1]
