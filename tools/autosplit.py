@@ -1825,6 +1825,9 @@ def main():
     a.limit, a.units = a.limit or min(0.06, 0.24 / a.parts), a.units or max(100, 25 * a.parts)
     if not a.design and a.command != "calibrate":
         ap.error("which design?")
+    if a.parts > ncpu and (a.command in ("measure", "polish") or a.command == "run" and a.rounds > 0):
+        print(f"warning: {a.parts} partitions have to share {ncpu} CPUs here, so their times say nothing about {a.parts} cores, and the search learns from "
+              "them. What more cores would bring: run --rounds 0, then scale", file=sys.stderr)
     globals()["cmd_" + a.command](a)
 
 
