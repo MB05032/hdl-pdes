@@ -94,10 +94,15 @@ def whole(lib):
     return f"-Wl,--whole-archive,{lib},--no-whole-archive"
 
 
-def definition(design):
+def described(design):
     """The design's description file, or None."""
+    return next((f for f in (os.path.join(x, design + ".json") for x in (os.environ.get("HDLPDES_DEFS"), DEFS) if x) if os.path.exists(f)), None)
+
+
+def definition(design):
+    """What the design's description file says, or None."""
     if design not in _DEF:
-        f = next((f for f in (os.path.join(x, design + ".json") for x in (os.environ.get("HDLPDES_DEFS"), DEFS) if x) if os.path.exists(f)), "")
+        f = described(design)
         _DEF[design] = d = json.load(open(f)) if f else None
         if d:
             META[design] = {"clocks": d["clocks"], "reset": tuple(d["reset"]) if d.get("reset") else None}
@@ -126,6 +131,11 @@ def sources(design):
         txn = [f"{RTL}/d2d_txn.v"] if design.endswith(("_txn", "_lk")) else []
         return [f"{RTL}/{design}.v", f"{RTL}/mdsoc_lib.v"] + txn + [f"{RTL}/picorv32_rand.v", PICO]
     return SOURCES.get(design, [f"{RTL}/{design}.v"])
+
+
+def inputs(design):
+    """The files that decide what is built of a design: its sources and its description."""
+    return sources(design) + [f for f in [described(design)] if f]
 
 
 def netlist(design):
@@ -305,7 +315,7 @@ def build(design, threads, noinline=False):
     d = os.path.join(BUILD, f"{design}_t{threads}{'_ni' if noinline else ''}{vtag()}")
     exe = os.path.join(d, f"V{design}")
     srcs = sources(design)
-    deps = srcs + [os.path.abspath(__file__)] + ([netlist(design)] if has_netlist(design) else [])
+    deps = inputs(design) + [os.path.abspath(__file__)] + ([netlist(design)] if has_netlist(design) else [])
     if os.path.exists(exe) and all(os.path.getmtime(exe) > os.path.getmtime(s) for s in deps):
         return exe
     os.makedirs(d, exist_ok=True)

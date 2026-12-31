@@ -5801,7 +5801,7 @@ class Split:
             Elaborated.last.mods = None          # (the compilers need the memory)
         exe = os.path.join(self.dir, "Vsplit")
         rf = getattr(self, "ratefile", None) if NBAGATE else None
-        deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.sources(self.design) + GATESRC + [rf] * bool(rf)
+        deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.inputs(self.design) + GATESRC + [rf] * bool(rf)
         if fresh(exe, deps) and os.path.exists(exe):
             self.gated = self._gated()
             return exe
