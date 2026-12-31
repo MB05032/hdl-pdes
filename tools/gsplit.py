@@ -5172,6 +5172,8 @@ class Split:
         extra = self._phases(p)
         plain = [(j, ci, ch) for j, (ci, ch) in enumerate(outs) if ch["phase"] <= Z]
         levels = sorted(extra)
+        sched = {P: need for P, _, need in self._schedule(p)}
+        closers = {i for i, (_, ch) in enumerate(ins) if any((ch["src"], pn) in self.latchshut[p] for pn in ch["ports"])}
         # inputs a falling-edge eval need not wait for: they change only at rising edges,
         # reach no latch, clock nothing here, and no output that changes at a falling edge
         # depends on them combinationally. Verilator settles input changes before the
@@ -5233,6 +5235,10 @@ class Split:
             gt = self.cls[p] in getattr(self, "gated", ())
             nw = self._ngwords(self.cls[p]) if gt else 0
             fall = getattr(self, "skipfall", {}).get(p)
+            # (a phase is recorded by its number among the levels: the states of ph can have others in between, see closers below)
+            lvl = [0] + [n for n, P in enumerate(levels, 1) for _ in range(2 if closers & set(sched[P]) else 1)]
+            if len(lvl) > len(levels) + 1:
+                L.append(f'  static constexpr uint32_t lvl[] = {{{", ".join(map(str, lvl))}}};')
             L += ['  std::vector<uint32_t> tb; std::vector<uint32_t> chg;',
                   '  void trFall() {' + "".join(f" top.rootp->__Vtrigprevexpr___TOP__{v} = top.{c};" for v, c in fall or ()) + ' }'] + \
                 (['  // the log of a window: the model before it, the input ports and the kind (1: a skipped falling edge, else 2 * __VgAsk) of each eval',
@@ -5263,7 +5269,7 @@ class Split:
                   '    const int64_t trw_ = trw; const int w_ = trw < 0 ? -1 : trw % 4; const bool on = w_ == 0; if (!on) trw = -1;'] + \
                 ([f'    uint64_t bm[{max(1, nw)}] = {{}}; top.rootp->__VgTr = bm; top.rootp->__VgTime = on ? 2 : w_ == 1; top.rootp->__VgRt = w_ == 2; top.rootp->__VgIn = 0;'] if gt else []) + \
                 ['    const uint64_t a_ = __rdtsc(); top.eval(); const uint64_t d_ = __rdtsc() - a_;' + (' if (w_ == 2) trCycles(trw_);' if gt else ''),
-                 '    if (on) { tb.push_back(t); tb.push_back(k | ph << 8); tb.push_back(d_); ' +
+                 '    if (on) { tb.push_back(t); tb.push_back(k | ' + ("lvl[ph]" if len(lvl) > len(levels) + 1 else "ph") + ' << 8); tb.push_back(d_); ' +
                  f'tb.push_back({"top.rootp->__VgIn" if gt else "0"}); tb.push_back(chg.size());',
                  f'      tb.push_back({2 * nw if gt else 0}); tb.insert(tb.end(), chg.begin(), chg.end());'] + \
                 ([f'      tb.insert(tb.end(), (uint32_t*)bm, (uint32_t*)(bm + {nw}));'] if gt else []) + \
@@ -5567,7 +5573,6 @@ class Split:
         lastin = data(True, "pend") + (release("pend") if laterst else [])
         # the first phase after all clocks' events
         latest = next((li for li, P in enumerate(levels) if P[0] >= min(self.latein.values(), default=1 << 30)), len(levels))
-        sched = dict((P, need) for P, kind, need in self._schedule(p))
         ask = self.ask if self.cls[p] in getattr(self, "gated", ()) else {}
         owes = " || owesOut()" if ask else ""
         settle = "while (pend || owes(0))" if ask else "if (pend)"
@@ -5578,7 +5583,6 @@ class Split:
             falls = sum(2 << (2 * c) for c in {self.dom[r[4]] for r in pis} | ({0} if rst else set()))
             closing = [f'      if (ev & {falls:#x}ull) {{ {settle} }}']
         lastin = closing + lastin + ([f"      {settle}"] if pins else []) if lastin else lastin
-        closers = {i for i, (_, ch) in enumerate(ins) if any((ch["src"], pn) in self.latchshut[p] for pn in ch["ports"])}
         at = 1                                               # the state of the phase (one more before each with an enable that closes a latch)
         for li, P in enumerate(levels):
             x = extra[P]
