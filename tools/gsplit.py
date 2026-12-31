@@ -269,9 +269,21 @@ def hierarchy(design):
     script = ("".join(f"read_verilog -sv{dfl} {f}\n" for f in srcs) +
               f"hierarchy -top {design}\nproc\nopt_clean\nmemory_collect\nwrite_json {hj}.tmp\n")
     if not (fresh(hj, srcs) and os.path.exists(ys) and open(ys).read() == script):
-        open(ys, "w").write(script)
-        sh(["yosys", "-q", "-s", ys])
-        os.replace(hj + ".tmp", hj)
+        # (under names of its own, and in this order: neither an interrupted run nor a second one beside this may leave the result of
+        # one script with the text of another)
+        t = f"{hj}.{os.getpid()}"
+        try:
+            open(t + ".ys", "w").write(script.replace(hj + ".tmp", t))
+            sh(["yosys", "-q", "-s", t + ".ys"])
+            open(t + ".ys", "w").write(script)
+            if os.path.exists(ys):
+                os.remove(ys)
+            os.replace(t, hj)
+            os.replace(t + ".ys", ys)
+        finally:
+            for x in (t, t + ".ys"):
+                if os.path.exists(x):
+                    os.remove(x)
     return hj
 
 
