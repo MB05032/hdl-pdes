@@ -1629,6 +1629,8 @@ def cmd_run(a):
     if open(f).read() != old:
         cmd_build(a)
         cmd_trace(a)
+    if a.rounds < 1:                             # (all that `scale` needs, with units for as many cores as --parts says)
+        return
     best = math.inf
     for i in range(a.rounds):                    # (every round corrects the replay; after the third one only as long as that pays)
         if not cmd_search(a):
@@ -1808,7 +1810,7 @@ def main():
     ap.add_argument("--fresh", action="store_true", help="search: ignore earlier measurements")
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--again", action="store_true", help="measure: also what was measured before")
-    ap.add_argument("--rounds", type=int, default=6, help="run: rounds of search, build and measurement at most (three, and more while each is worth 1%%)")
+    ap.add_argument("--rounds", type=int, default=6, help="run: rounds of search, build and measurement at most (three, and more while each is worth 1%%); 0: stop after the trace, for scale")
     ap.add_argument("--cycles", type=int, default=0, help="check: cycles to compare (default: to the end of the window)")
     ap.add_argument("--shapes", default="1x8,2x4", help="scale: computers to try, machines x cores of each")
     ap.add_argument("--link", default="10", help="scale: one-way delays between two machines, in microseconds")
