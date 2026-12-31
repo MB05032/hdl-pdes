@@ -467,7 +467,7 @@ def ancestors(tree, P):
 # ------------------------------------------------------------------------------ analysed splits
 KEEP = ("design", "mode", "trace", "k", "cls", "mods", "chans", "pin", "clocks", "dom", "reset", "width", "unit_part", "unit_of",
         "glue_seq", "glue_name", "expand_all", "duplicated", "dir", "skipfall", "gated", "comb_through", "notes", "nclasses", "exe", "G",
-        "cells", "nets", "pname", "early", "exact_resets", "laxreset")
+        "cells", "nets", "pname", "early", "exact_resets", "laxreset", "built_in")
 
 
 class Light:
@@ -535,7 +535,7 @@ def analysed(design, spec, trace=False):
     if gsplit.fresh(pk, deps):
         try:
             sp = pickle.load(open(pk, "rb"))
-            if sp is None or os.path.exists(sp.exe) and (not trace or vars(sp.G).get("version") == Graph.version):
+            if sp is None or os.path.exists(sp.exe) and gsplit.fresh(pk, sp.built_in) and (not trace or vars(sp.G).get("version") == Graph.version):
                 return sp
         except (AttributeError, pickle.UnpicklingError, EOFError):
             pass                                 # written by another version of this file
@@ -1171,11 +1171,13 @@ def reference(design, name, cycles, ratios):
     """Digest of the primary outputs of monolithic Verilator in a workload (run once and kept)."""
     exe = vr.build(design, 1)
     f = os.path.join(out_dir(design), f"ref_{name}_{cycles}{'_' + re.sub(r'[^0-9]+', '_', ratios) if ratios else ''}{vr.vtag()}.json")
-    if not gsplit.fresh(f, [exe]):
+    # (of a workload with this program: files that the design names may have other contents by now)
+    h = hashlib.sha1(b"".join(hashlib.sha1(open(x, "rb").read()).digest() for x in vr.reads(design)[1])).hexdigest()
+    if not gsplit.fresh(f, [exe]) or json.load(open(f))[2:] != [h]:
         vr.run(exe, cycles, 1, f + ".po", vr.ratio_args(design, ratios))
-        json.dump(digest(f + ".po"), open(f, "w"))
+        json.dump([*digest(f + ".po"), h], open(f, "w"))
         os.remove(f + ".po")
-    return json.load(open(f))
+    return json.load(open(f))[:2]
 
 
 def exact(design, b, name, cycles, ratios):
@@ -1192,13 +1194,15 @@ def exact(design, b, name, cycles, ratios):
     if got != ref or s1 != s2:
         bad = next((i for i, (x, y) in enumerate(zip(ref[1], got[1])) if x != y), None)
         late = "another partition asserted a reset" in r.stderr
+        old = [x for x in b.get("built_in", ()) if not gsplit.fresh(b["exe"], [x])]
         raise (LateReset if late or b.get("laxreset") else SystemExit)(
             f"{design} {os.path.basename(b['spec'])}: NOT EXACT in workload {name}: "
             + (f"outputs differ within cycles {1000 * bad} to {1000 * (bad + 1)}" if bad is not None else
                f"{got[0]} cycles instead of {ref[0]}" if got != ref else "partition(s) "
                f"{', '.join(str(p) for p, (x, y) in enumerate(zip(s1, s2)) if x != y)} publish other values when the outputs are not recorded")
             + (", after resets in mid-run (exact_resets, see tools/gsplit.py)" if late else "")
-            + (", after the reset at time 0 changed values for latches in other partitions" if "the reset at time 0" in r.stderr else "") + f" (outputs kept in {po})")
+            + (", after the reset at time 0 changed values for latches in other partitions" if "the reset at time 0" in r.stderr else "")
+            + f": what {', '.join(old)} held before is built into it" * bool(old) + f" (outputs kept in {po})")
     os.remove(po)
 
 
@@ -1375,7 +1379,7 @@ def cmd_trace(a):
         A = assemble(sp, tg, win, a.clock_ratio)
         pickle.dump(A, open(trace_file(a.design, name), "wb"), protocol=5)
         try:
-            exact(a.design, {"spec": P["units"], "exe": sp.exe, "k": a.threads, "laxreset": sp.laxreset}, name, hi, a.clock_ratio)   # (every unit a partition: the hardest case)
+            exact(a.design, {"spec": P["units"], "exe": sp.exe, "k": a.threads, "laxreset": sp.laxreset, "built_in": sp.built_in}, name, hi, a.clock_ratio)   # (every unit a partition: the hardest case)
         except LateReset as e:
             if sp.exact_resets:
                 raise
@@ -1473,7 +1477,7 @@ def cmd_compile(a):
             todo += [x for x in cand["all"] if x["wall"] <= cand["most"] and not any(alike(x, y) for y in seen + bad)][:1]
             seen += todo[-1:]
             continue
-        built.append({"spec": f, "exe": q.exe, "k": q.k, "part": r["part"], "map": part_map(sp, r["part"], q), "K": r["K"],
+        built.append({"spec": f, "exe": q.exe, "k": q.k, "part": r["part"], "map": part_map(sp, r["part"], q), "K": r["K"], "built_in": q.built_in,
                       "pred": {k: r[k] for k in ("wall", "busy", "evt", "msgs", "evals", "unit")}})
         json.dump(built, open(P["built"], "w"))
         print(f"{os.path.basename(f)}: {time.time() - t0:.0f} s", flush=True)
@@ -1586,7 +1590,7 @@ def cmd_polish(a):
             continue
         built = [b for b in json.load(open(P["built"])) if b["spec"] != f]
         old = next(b for b in built if b["spec"] == r["spec"])
-        built.append(dict(old, spec=f, exe=q.exe, k=q.k, map=part_map(sp, r["part"], q), variant=old.get("variant", "") + mark))
+        built.append(dict(old, spec=f, exe=q.exe, k=q.k, built_in=q.built_in, map=part_map(sp, r["part"], q), variant=old.get("variant", "") + mark))
         json.dump(built, open(P["built"], "w"))
         with open(P["meas"], "w") as out:        # (both are measured now)
             out.writelines(json.dumps(x) + "\n" for x in rows if x is not r)
@@ -1631,6 +1635,7 @@ def cmd_run(a):
         cmd_trace(a)
     if a.rounds < 1:                             # (all that `scale` needs, with units for as many cores as --parts says)
         return
+
     best = math.inf
     for i in range(a.rounds):                    # (every round corrects the replay; after the third one only as long as that pays)
         if not cmd_search(a):
@@ -1795,7 +1800,8 @@ def main():
     ap.add_argument("--windows", type=int, default=64, help="sampled windows (as many again for each other measurement)")
     ap.add_argument("--len", type=int, default=64, help="cycles per window")
     ap.add_argument("--names", default="w", help="the workloads, comma-separated: each has its trace and measurements; what counts is the mean")
-    ap.add_argument("--prepare", default="", help="command that selects a workload, {} for its name")
+    ap.add_argument("--prepare", default="", help="command that selects a workload, {} for its name (what the memories read at the start of a run: "
+                    "in the top module, and in others that a split takes apart, their contents are built in)")
     ap.add_argument("--clock-ratio", default="")
     ap.add_argument("--threads", type=int, default=ncpu)
     ap.add_argument("--parts", type=int, default=4, help="partitions (cores)")

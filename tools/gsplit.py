@@ -258,8 +258,9 @@ def partan_partition(design, algo, k):
     return os.path.join(out, safe + ".part")
 
 
-def hierarchy(design):
-    """Yosys elaboration of the design hierarchy (proc'd, not flattened), cached per design: the path of the JSON."""
+def hierarchy(design, contents=()):
+    """Yosys elaboration of the design hierarchy (proc'd, not flattened), cached per design: the path of the JSON. contents: files with
+    contents of memories in it that matter (see Split._contents)."""
     d = os.path.join(BUILD, design)
     hj = os.path.join(d, "hier.json")
     srcs = vr.sources(design)
@@ -268,7 +269,8 @@ def hierarchy(design):
     dfl = "".join(f" -D{x}" for x in vr.defines(design))
     script = ("".join(f"read_verilog -sv{dfl} {f}\n" for f in srcs) +
               f"hierarchy -top {design}\nproc\nopt_clean\nmemory_collect\nwrite_json {hj}.tmp\n")
-    if not (fresh(hj, srcs) and os.path.exists(ys) and open(ys).read() == script):
+    if not (fresh(hj, [*srcs, *contents]) and os.path.exists(ys) and open(ys).read() == script):
+        Elaborated.last = None                   # (the memory)
         # (under names of its own, and in this order: neither an interrupted run nor a second one beside this may leave the result of
         # one script with the text of another)
         t = f"{hj}.{os.getpid()}"
@@ -911,7 +913,7 @@ class Split:
         self.seed = seed or os.environ.get("HDLPDES_SEED_FROM")
         self.trace = trace                       # record every eval (tools/autosplit.py)
         self.exact_resets = EXACT_RESETS
-        self.ungated = []
+        self.ungated, self.built_in = [], []
         self.dup_max = dup_max
         self.notes = []
         if spec.endswith(".json") and ":" not in spec:
@@ -1215,7 +1217,7 @@ class Split:
         return yj, (), None
 
     def _elaborate(self):
-        hj = hierarchy(self.design)
+        hj = hierarchy(self.design, self.built_in)
         key = (hj, os.path.getmtime(hj))
         if not Elaborated.last or Elaborated.last.key != key:
             Elaborated.last = None               # (the memory first)
@@ -1320,7 +1322,25 @@ class Split:
         if forced:
             self.notes.append(f"module(s) {', '.join(sorted(forced)[:4])} are both expanded and units: "
                               "flattened everywhere")
+        self._contents(H, {design} | glue)
+        H = None                                 # (the memory)
+        H = self._elaborate().mods
         return self._place(H, units, {}, None, glue_hint=expand, dup=dup)
+
+    def _contents(self, H, types):
+        """Of the modules that a split takes apart (types), it has the netlist, and in that what their memories had read from files when the
+        design was elaborated. These files are self.built_in: if one of them changes, the design has to be elaborated again. A unit reads
+        its files when a run starts."""
+        files, reads = set(), vr.reads(self.design)[0]
+        for m, x in {(H[t].get("attributes", {}).get("hdlname", t), t) for t in types}:
+            for arg in reads.get(m, ()):
+                f = arg.strip('"') if arg[0] == '"' else H[x].get("parameter_default_values", {}).get(arg)
+                if f is None:
+                    self.notes.append(f"a memory in {m} has the contents of a file built in, {arg}: which one is not known here, so after a "
+                                      f"change of it, remove {os.path.join(BUILD, self.design, 'hier.json')}")
+                elif os.path.isfile(os.path.join(ROOT, f)):
+                    files.add(os.path.join(ROOT, f))
+        self.built_in = sorted(files)
 
     def _tag_rtl(self, part):
         """RTL mode: snap the partition to module instances. The coarsest instances whose
@@ -5801,7 +5821,7 @@ class Split:
             Elaborated.last.mods = None          # (the compilers need the memory)
         exe = os.path.join(self.dir, "Vsplit")
         rf = getattr(self, "ratefile", None) if NBAGATE else None
-        deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.inputs(self.design) + GATESRC + [rf] * bool(rf)
+        deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.inputs(self.design) + self.built_in + GATESRC + [rf] * bool(rf)
         if fresh(exe, deps) and os.path.exists(exe):
             self.gated = self._gated()
             return exe
@@ -5887,7 +5907,7 @@ class Split:
 class Built(Split):
     """What the runs of a built split need of it, without its netlist. Analysing a chip takes one core for minutes and some gigabytes, and
     all the other cores that the run was given wait for it. So this is kept (see kept, main), until something changes that the split depends on."""
-    KEEP = ("design", "mode", "dir", "k", "cls", "mods", "clocks", "chans", "nclasses", "unit_part", "laxreset", "gated", "comb_through",
+    KEEP = ("design", "mode", "dir", "k", "cls", "mods", "clocks", "chans", "nclasses", "unit_part", "laxreset", "gated", "comb_through", "built_in",
             "cells", "nets", "pname", "early")   # (the last four: signal_names)
 
     def __init__(self, sp):
@@ -5920,7 +5940,8 @@ def kept(a):
         h.update(open(x, "rb").read())
     try:
         key, sp = pickle.load(open(f, "rb"))
-        if key == h.hexdigest() and os.stat(sp.exe).st_mtime_ns == sp.time and not VERBOSE:     # (HDLPDES_VERBOSE: to see what the analysis says)
+        # (HDLPDES_VERBOSE: to see what the analysis says)
+        if key == h.hexdigest() and os.stat(sp.exe).st_mtime_ns == sp.time and fresh(f, sp.built_in) and not VERBOSE:
             return f, key, sp
     except (OSError, EOFError, AttributeError, ValueError, pickle.UnpicklingError):
         pass

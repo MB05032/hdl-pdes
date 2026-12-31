@@ -29,6 +29,8 @@ import random
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -222,6 +224,42 @@ def between():
     return compared("gsplit", "picorv32_mc4", out) + [(ok, f"gsplit picorv32_mc4: the registers between the cores are{'' if ok else ' NOT'} with the core that writes them")]
 
 
+def memories():
+    """Another program in a memory. If the memory is in a module that the split takes apart (the top one, or one with a unit in it), its
+    contents are built in, and the split has to be made again. In a module of its own it reads the file when a run starts."""
+    out = []
+    ports = "input clk, input rst_n, input [7:0] p, output reg [15:0] w"
+    with tempfile.TemporaryDirectory() as td:
+        for name, own in (("rom_top", False), ("rom_mid", False), ("rom_own", True)):
+            hexf, v, spec = (os.path.join(td, name + x) for x in (".hex", ".v", "_2.json"))
+            rom = "  reg [15:0] rom [0:255];\n  initial $readmemh(%s, rom);\n  always @(posedge clk) w <= rom[p]%s;\n"
+            top, unit = {"rom_top": ("  reg [15:0] w;\n" + rom % (f'"{hexf}"', ""), "u0"),
+                         "rom_mid": (f'  wire [15:0] w;\n  mid #(.FILE("{hexf}")) m(clk, rst_n, p, w);\n', "m.x"),
+                         "rom_own": ("  wire [15:0] w;\n  leaf m(clk, rst_n, p, w);\n", "u0")}[name]
+            with open(v, "w") as h:
+                h.write(f"module {name}(input clk, input rst_n, input [7:0] x, output [15:0] a, output [15:0] b);\n  reg [7:0] p;\n{top}"
+                        "  always @(posedge clk or negedge rst_n) if (!rst_n) p <= 0; else p <= p + 1 + x[0];\n"
+                        "  acc u0(clk, rst_n, w, a);\n  acc u1(clk, rst_n, a ^ w, b);\nendmodule\n"
+                        "module acc(input clk, input rst_n, input [15:0] d, output reg [15:0] q);\n"
+                        "  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else q <= {q[14:0], q[15]} + d;\nendmodule\n"
+                        f"module leaf({ports});\n" + rom % (f'"{hexf}"', "") + "endmodule\n"
+                        f'module mid #(parameter FILE = "") ({ports});\n  wire [15:0] y;\n  acc x(clk, rst_n, w, y);\n' + rom.replace("initial", 'initial if (FILE != "")') % ("FILE", " ^ y") + "endmodule\n")
+            json.dump({"sources": [v], "clocks": ["clk"], "reset": ["rst_n", 0]}, open(os.path.join(td, name + ".json"), "w"))
+            json.dump({"units": {unit: 0, "u1": 1}}, open(spec, "w"))
+            made = []
+            for program in 1, 2:
+                time.sleep(1.1)                  # (files are compared by time)
+                r = random.Random(program)
+                with open(hexf, "w") as h:
+                    h.write("".join(f"{r.randrange(65536):04x}\n" for _ in range(256)))
+                got = tool("gsplit.py", "xcheck", name, "inst:" + spec, "2000", "--threads", "2", env={"HDLPDES_DEFS": td})
+                out += compared("gsplit", name, got, f" (program {program})")
+                there = re.search(r"\[(\w+), 2 part\]", got.stdout)
+                made.append(there and os.path.getmtime(os.path.join(ROOT, "build", "gsplit", name, there[1], "Vsplit")))
+            out.append((all(made) and (made[0] == made[1]) == own, f"gsplit {name}: split {'kept' if made[0] == made[1] else 'made again'} for another program"))
+    return out
+
+
 def fuzz(seed, more):
     out = tool("fuzz.py", str(seed), "--jobs", "1", *more)
     line = next((x for x in out.stdout.splitlines() if x.startswith(("EQUAL", "refused", "FAIL"))), f"FAIL {seed}: no result: {out.stderr[-300:]}")
@@ -283,7 +321,7 @@ def cases():
         for (d, part, n, th, r, *more), g in itertools.product(GSPLIT, ("1", "5") if "--gated" in sys.argv else ("",)):
             C.append((f"gsplit {d} {part}" + f" gate {g}" * bool(g), d, lambda a=(d, part, n, th, r, more[0] if more else {}, g): gsplit(*a)))
         C += [("gsplit softrst reported", "softrst", reported), ("gsplit negclk unneeded", "negclk", unneeded),
-              ("gsplit picorv32_mc4 between", "picorv32_mc4", between)]
+              ("gsplit picorv32_mc4 between", "picorv32_mc4", between), ("gsplit memories", "rom", memories)]
     if "--random" in sys.argv:
         C.append(("random statements", "", pieces))
     for args in RANDOM if "--random" in sys.argv else ():

@@ -80,7 +80,8 @@ def sources(d, key="verilogSourceFiles", conf=None):
 
 
 def put(path, text):
-    """Write a file unless it has this content already (another program needs no rebuild: it is read at run time)."""
+    """Write a file unless it has this content already. (Another program needs no rebuild, because it is read at the start of a run. The
+    memories of bp4 and Vortex are part of the top module: there the program is built into a split, and the tools elaborate again.)"""
     if not os.path.exists(path) or open(path).read() != text:
         open(path, "w").write(text)
 

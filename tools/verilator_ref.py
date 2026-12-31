@@ -87,6 +87,7 @@ OPT = ([x for x in CFLAGS.split() if x.startswith("-O")] or ["-O2"])[-1]
 MODEL_CFLAGS = [a for x in CFLAGS.split() if not x.startswith("-O") for a in ("-CFLAGS", x)]
 MAKE_OPT = [f"OPT_FAST={OPT}", f"OPT_GLOBAL={OPT}", "OPT_SLOW=-O0"]
 _DEF = {}
+_READ = {}
 
 
 def whole(lib):
@@ -136,6 +137,20 @@ def sources(design):
 def inputs(design):
     """The files that decide what is built of a design: its sources and its description."""
     return sources(design) + [f for f in [described(design)] if f]
+
+
+def reads(design):
+    """What the modules of a design read into memories: ({module: [first arguments of its $readmemh and $readmemb]}, [the files that string
+    constants of the design name])"""
+    if design not in _READ:
+        R, S = {}, set()
+        for f in sources(design):
+            t = open(f, errors="replace").read()
+            S.update(x for x in re.findall(r'"([^"\n]+)"', t) if "." in x or "/" in x)
+            for m, x in re.findall(r"^[ \t]*(?:\(\*.*?\*\)\s*)?module\s+(\w+)(.*?)^[ \t]*endmodule\b", t, re.M | re.S) if "$readmem" in t else ():
+                R.setdefault(m, []).extend(re.findall(r"\$readmem[hb]\s*\(\s*([^,]+?)\s*,", x))
+        _READ[design] = R, sorted(x for x in {os.path.join(ROOT, x) for x in S if len(x) < 250} if os.path.isfile(x))
+    return _READ[design]
 
 
 def netlist(design):
