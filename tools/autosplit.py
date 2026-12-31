@@ -1636,17 +1636,20 @@ def cmd_run(a):
     if a.rounds < 1:                             # (all that `scale` needs, with units for as many cores as --parts says)
         return
 
+    def fastest():
+        f = paths(a.design, a.tag)["meas"]
+        return min((json.loads(x)["wall"] for x in open(f)), default=math.inf) if os.path.exists(f) else math.inf
     best = math.inf
     for i in range(a.rounds):                    # (every round corrects the replay; after the third one only as long as that pays)
         if not cmd_search(a):
             break
         cmd_compile(a)
         cmd_measure(a)
-        now = min((json.loads(x)["wall"] for x in open(paths(a.design, a.tag)["meas"])), default=math.inf)
+        now = fastest()
         if i > 1 and now > 0.99 * best:
             break
         best = now
-    if best == math.inf:
+    if fastest() == math.inf:                    # (what an earlier run has measured counts as well)
         sys.exit(f"{a.design}: none of the splits that the search has found can run")
     cmd_polish(a)
     cmd_check(a)
