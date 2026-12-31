@@ -143,13 +143,16 @@ def reads(design):
     """What the modules of a design read into memories: ({module: [first arguments of its $readmemh and $readmemb]}, [the files that string
     constants of the design name])"""
     if design not in _READ:
-        R, S = {}, set()
+        R, S, m = {}, set(), None
         for f in sources(design):
             t = open(f, errors="replace").read()
             S.update(x for x in re.findall(r'"([^"\n]+)"', t) if "." in x or "/" in x)
-            for m, x in re.findall(r"^[ \t]*(?:\(\*.*?\*\)\s*)?module\s+(\w+)(.*?)^[ \t]*endmodule\b", t, re.M | re.S) if "$readmem" in t else ():
+            if "$readmem" in t:
+                t = re.sub(r'("(?:\\.|[^"\\\n])*")|//[^\n]*|/\*.*?\*/', lambda x: x[1] or " ", t, flags=re.S)   # (no comments)
+            for x in re.split(r"\bendmodule\b", t) if "$readmem" in t else ():
+                m = (re.search(r"\bmodule\s+(\w+)", x) or [0, m])[1]
                 R.setdefault(m, []).extend(re.findall(r"\$readmem[hb]\s*\(\s*([^,]+?)\s*,", x))
-        _READ[design] = R, sorted(x for x in {os.path.join(ROOT, x) for x in S if len(x) < 250} if os.path.isfile(x))
+        _READ[design] = {m: x for m, x in R.items() if x}, sorted(x for x in {os.path.join(ROOT, x) for x in S if len(x) < 250} if os.path.isfile(x))
     return _READ[design]
 
 
