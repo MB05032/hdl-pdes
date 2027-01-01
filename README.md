@@ -42,16 +42,19 @@ options for every design:
 | `systolic16` | 1.64M | 2.97M | **1.82×** |
 | `mesh16` | 1.67M | 3.43M | **2.06×** |
 
-¹ Steady state after boot, everything about one design in turns on a quiet machine (`tools/speed.py`: each
-simulator runs until its two fastest runs agree within 1%, and their mean counts): Rocket cycles 300k to 1.5M
-(eight cores: 500k), Earl Grey 150k to 400k, C910 50k to 217k, C906, OpenPiton and BlackParrot 50k to
-200–250k, E906 50k to 360k, EH1 and Vortex 50k to 610–650k, the synthetic designs 10k to 400k–2M. Every split
-was compared with Verilator over the whole window, on the output pins in every cycle and on the registers at
-the end. One bit differs, in JTAG logic of Earl Grey that nothing clocks ([why](docs/PARTITIONING.md#limits)).
+¹ Simulated cycles per second in steady state after boot, everything about one design in turns on a quiet
+machine (`tools/speed.py`: each simulator runs until its two fastest runs agree within 1%, and their mean
+counts): Rocket cycles 300k to 1.5M (eight cores: 500k), Earl Grey 150k to 400k, C910 50k to 217k, C906,
+OpenPiton and BlackParrot 50k to 200–250k, E906 50k to 360k, EH1 and Vortex 50k to 610–650k, the synthetic
+designs 10k to 400k–2M. Every split was compared with Verilator over the whole window, on the output pins in
+every cycle and on the registers at the end. One bit differs, in JTAG logic of Earl Grey that nothing clocks
+([why](docs/PARTITIONING.md#limits)).
+
 ² Added after the method was fixed, and no option was chosen for them. They still shaped the tools: each
 showed a gap, which was closed for all designs, and three of them were among the seven on which the constants
-of the function grouping were timed (see [docs/PARTITIONING.md](docs/PARTITIONING.md)). ³ Blind: tried only
-after the tools were finished, once, and nothing was changed for them.
+of the function grouping were timed (see [docs/PARTITIONING.md](docs/PARTITIONING.md)).
+
+³ Blind: tried only after the tools were finished, once, and nothing was changed for them.
 
 Older numbers in this file are too favourable to the splits, by 1% for Earl Grey, 3% for Rocket and up to
 25% for small designs: until December 23 our test bench for monolithic Verilator evaluated the model four
