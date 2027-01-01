@@ -2,8 +2,9 @@
 
 Status: proposal of 2026-11-20, updated since. [Progress](#progress) is the running record, oldest entries
 first. [Phases](#phases) gives the state of each step, and [Review of 2026-12-22](#review-of-2026-12-22) the
-open findings and the next experiments. [RELATED_WORK.md](RELATED_WORK.md) compares the project with
-published simulators.
+open findings and the next experiments. [PARTITIONING.md](PARTITIONING.md) describes the automatic partitioner
+of December 2026 with its results, [OPTIMISM.md](OPTIMISM.md) what optimistic execution is worth between
+machines, and [RELATED_WORK.md](RELATED_WORK.md) compares the project with published simulators.
 
 ## Where the prototype leaves us
 
@@ -1216,15 +1217,33 @@ results compared at the transaction level.
       server that works through 64 GB per cycle needs about 0.1 s for it, and the link adds 0.07–0.2
       ms. So saving alone costs more than waiting. From about 1 ms of work (0.6 GB) per server and
       cycle on, prediction is 0.95–1.07× as fast as waiting.
+  - *Automatic partitioning* (2026-12-21 to 2027-01-01, `tools/autosplit.py`,
+    [PARTITIONING.md](PARTITIONING.md)). The tool needs a design, a workload and a number of cores. It cuts
+    the design into about 100 units, runs them once with a partition each, and records what every unit
+    evaluates and sends. It then searches assignments of units to partitions by replaying the runtime on that
+    record. The best candidates are built, compared with Verilator and timed, and their times correct the
+    costs for the next search.
+    - The same options for every design give 1.5 to 12.8 times the speed of the best Verilator on fifteen
+      designs, 2.7 times in the geometric mean. Where there is a hand-made split, the automatic one runs 0.97
+      to 1.85 times as fast (Earl Grey by the mean of its programs).
+    - Designs that no option was chosen for: the XuanTie C910 (3.21×), the C906 (3.13×), OpenPiton (1.93×),
+      VeeR EH1 (1.51×) and the Vortex GPU (2.21×), and, tried only after the tools were finished, the XuanTie
+      E906 (1.53×) and BlackParrot (6.71×).
+    - Most of the speed came from what the traces showed about the generated code: functions cut by activity
+      (`tools/regroup.py`), a gate that decides per function at run time, evals that run only what the
+      neighbours wait for, and boundary ports with only the bits that somebody reads (`tools/cut.py`).
+    - A search tries splits that nobody would make by hand. That showed several ways to get wrong results,
+      each now with a small design in the regression. None had touched a published number.
+    - The test bench of the baseline evaluated monolithic Verilator four times per cycle, where one or two
+      evaluations are enough. That makes Verilator 1% faster on Earl Grey, 3% on Rocket with four cores and 2%
+      to 25% on small designs. Older results are as much too favourable to the splits.
   - *Next.*
-    - Gate per function or switch at run time by measured idleness, so that one setting
-      serves both busy and sleeping workloads.
+    - Designs too large for a flat analysis, such as dies with tens of GB of state: cut them level by level,
+      with equal blocks traced and compiled once ([PARTITIONING.md](PARTITIONING.md#what-could-come-next)).
     - Why master's clksoc_c8 and mdsoc_4x2 models are slower than 5.032's.
     - Optimistic run-ahead: tried on 2026-12-21 and slower on one machine (previous
       entry). The model had promised 1.8–2.1× over one gated partition for optimistic
       execution (at 1–3 µs per rollback) against 1.6–1.7× for conservative.
-    - Cheaper bookkeeping for small or coarse partitions: compare only the words a
-      function can write, or switch per function rather than per partition.
     - The same rewrite applies to monolithic Verilator: the prototype's gated monolith
       on one core ran about as fast as the gated split on one core. That is a candidate
       for upstream (phase 5).
@@ -1254,6 +1273,16 @@ point).
 - `search.py` looped without work until its time budget ended once every neighbour had been tried. It now
   stops.
 
+Fixed since, with the automatic partitioner:
+
+- The test bench of the monolithic baseline called `eval()` four times per cycle. It now makes one call per
+  clock edge, and a second one at a falling edge only if something in the model could sample in between.
+- `gsplit.py xcheck --state` (`tools/statecheck.py`) compares registers and memories bit by bit, with every
+  split.
+- `costs.py` and `activity.py` use the Verilator that `HDLPDES_VERILATOR` names, as the partitions do.
+- The regression ran with the changes of this review, with both Verilators. Two builds of one spec with
+  different values of `PYTHONHASHSEED` give identical partitions.
+
 ### Open findings
 
 *Runtime* (`gsplit.py`). No design measured so far is known to trigger any of these.
@@ -1273,21 +1302,6 @@ point).
 
 *Measurement.*
 
-- The test bench of the monolithic baseline (`verilator_ref.py`) calls `eval()` twice per half period, once
-  after the clocks and once after the inputs, so four times per cycle. Inputs are assigned at falling edges
-  only, so at a rising edge the second call has nothing to do. At a falling edge one call is enough unless
-  something samples on it. The split runtime skips or merges such calls.
-  - On Earl Grey the effect is at most 6%: that is the share of all calls but the rising-edge one
-    (Verilator 5.032, one thread).
-  - On designs with cheap cycles it is not known. A call without work took about 300 TSC cycles in a Rocket
-    partition. Two such calls would be about 2% of a cycle on clksoc_c8 and 4% on mdsoc_4x2, but up to a
-    quarter on systolic16, whose cycle takes only 2.3k. That could be all of its lead.
-  - Fix: one call per half period where nothing samples on the falling edge, otherwise a second one only if
-    an input was assigned. It rebuilds every monolithic model, so it belongs with the next re-baseline.
-- `gsplit.py xcheck` compares output pins only. The comparison of all registers behind x4cp was made by a
-  script in `build/experiments/`, which is not in the repository.
-- `costs.py` and `activity.py` always call the Verilator on the path (5.032 here), while the partitions are
-  compiled with `HDLPDES_VERILATOR`.
 - `procmap.py --alpha` defaults to 1 TSC cycle per byte. Gigabit Ethernet takes 8 ns per byte, about 25.
 
 *Interpreted kernels* (`src/`).
@@ -1305,23 +1319,16 @@ started from the top of the repository. `costdata.py` assumes a TSC of 3.1 GHz.
 
 ### Experiments
 
-To finish this review (short runs):
-
-1. The regression list (`tools/test.py --split`, also `--gated`) with the changes above. Then build one spec
-   twice with different values of `PYTHONHASHSEED` and compare the partitions.
-2. The corrected test bench, with new numbers for the synthetic designs, systolic16 first.
-3. `xcheck --state`: compare all registers by hierarchical name, as the script for x4cp did.
-
-Then, by expected value:
+The first three, short runs to finish this review, are done (*Fixed since*). Then, by expected value:
 
 4. **The missing baselines.** One Rocket configuration and one test driver without DPI calls through
    Verilator, GSIM, RepCut, P²SIM and this project. GSIM, RepCut and P²SIM read FIRRTL, so the design has to
-   be generated as FIRRTL and lowered to Verilog with CIRCT's `firtool` for the other two. P²SIM's paper
-   puts all three ahead of Verilator on Rocket, where this project is behind it (0.84×).
-5. **The gate and the runtime apart.** In one session: Verilator, the gated monolith on one core, and x4cp
-   gated and ungated on 1 to 4 threads. Today's estimate for `base` is 2.1× from the gate and 1.13× from
-   better scaling, pieced together from two sessions and two splits. The result decides what to offer
-   upstream.
+   be generated as FIRRTL and lowered to Verilog with CIRCT's `firtool` for the other two. P²SIM's paper puts
+   all three ahead of Verilator on Rocket. The hand-made split of this project was behind it (0.84×). The
+   automatic ones are ahead of it (1.78× with four cores, 1.47× with eight).
+5. **The gate and the runtime apart.** Measured for every design in one session: Verilator, one gated
+   partition on one core, and the split on four ([PARTITIONING.md](PARTITIONING.md)). Open: the ungated split
+   in the same session.
 6. **Two real computers.** On the emulated link the hybrid lost only 3% between no added delay and 50 µs, so
    it can start on plain TCP. First measure the one-way latency of TCP and of software RoCE between the two
    machines, because the conservative runtime does depend on it. `_dist_main` needs a rendezvous (it opens
@@ -1333,10 +1340,9 @@ Then, by expected value:
 8. **Compilers and counters.** clang and compiler PGO for both sides, and `perf` counters for the front end,
    the L1 instruction cache and the last-level cache. The literature calls Verilator's models front-end
    bound, and both cutting and gating relieve the front end.
-9. **Throughput.** On `base`, four copies of the gated cry3n on one core each reach 47.2k cycles/s together,
-   four one-thread Verilators 22.0–22.6k (2026-12-21, cycles 150k–300k), and one x4cp on four cores 40.8k.
-   For regressions the gate alone is therefore the better use of the machine. Open: the other workloads, and
-   a machine where more cores share a cache.
+9. **Throughput.** Measured on five designs: four copies of one gated partition, one per core, against the
+   split ([PARTITIONING.md](PARTITIONING.md#one-long-run-or-many-short-ones)). Open: a machine where more
+   cores share a cache.
 10. **Lookahead found by the tool.** A chain of registers next to a cut, without logic in between, gives
     lookahead that a spec has to declare today. Lotus's compiler finds and creates such pipelines itself.
 11. **An inexact mode, marked as such.** FireAxe adds one cycle of latency at latency-insensitive interfaces
@@ -1353,8 +1359,9 @@ OpenTitan Earl Grey (several clock domains), multi-core Rocket / OpenPiton
 configurations, CVA6, and a synthetic two-die SoC with a die-to-die link. A 16–64-core
 machine, and later two machines on a LAN.
 *Status:* done for Earl Grey, Rocket (4 and 8 tiles), the multi-die SoCs (pin-level
-and transaction-level links) and clksoc. Not done: CVA6, OpenPiton, and the larger
-machine or LAN (only a 4-core machine is available).
+and transaction-level links), clksoc, OpenPiton with four CVA6 cores, BlackParrot with four
+tiles, XuanTie C906, C910 and E906, VeeR EH1 and the Vortex GPU. Not done: the larger machine or
+LAN (only a 4-core machine is available).
 
 **1. Partition analysis without a simulator.** Yosys word-level graph with hierarchy
 and clock domains preserved, annotated with cut type, profiled activity and estimated
@@ -1370,18 +1377,23 @@ fast to iterate and is where partitioning research happens.
 - `cdcmap`: same-step samplers;
 - `activity`: port activity from one monolithic run;
 - `autopart`: rules, model, search and per-unit refit;
-- `gsplit predict`: replay of the runtime's own schedule.
+- `gsplit predict`: replay of the runtime's own schedule;
+- `autosplit`: replaces all of these for new designs. Its replay takes the costs from a run
+  in which every unit is a partition.
 
-Open: costs good enough to rank candidates within ~10% without measuring (the
-replay's structure is exact; its cost inputs are ±40%), and loop-latency-aware
-refinement.
+Before anything is measured, its splits take typically 15% more or less time than it expects, after the first
+round 9%. So it can rank candidates within about 10% only with one round of measurements. It also takes the
+place of a loop-latency-aware refinement: a loop through several partitions costs in the replay what it costs
+in the runtime. Open: declared lookahead in the replay, and a comparison of its delays between machines with
+real ones.
 
 **2. Split and compile.** Yosys `submod` (or hierarchy-based extraction) to emit one
 Verilog module per partition with boundary ports; verilate each. The oracle carries
 over: outputs compared cycle by cycle against monolithic Verilator and the
 interpreted kernels.
 *Status:* done (`tools/gsplit.py`: any partition, units compiled from source, exact
-against monolithic Verilator on the whole regression list, Rocket and Earl Grey).
+against monolithic Verilator on the whole regression list and all fifteen designs).
+`tools/cut.py` now cuts the flat netlist, in place of `submod`.
 
 **3. Single-machine runtime.** LP = compiled partition; virtual time per clock domain
 in picoseconds; messages = changed boundary ports. Conservative first (a RepCut-like
@@ -1389,17 +1401,20 @@ baseline), then optimistic with periodic checkpoints and coast-forward, lazy
 cancellation and absorption. Compare with Verilator 1 thread and N threads.
 *Status:* done.
 - *Conservative:* phases, need sets, loopbacks. Against the best Verilator of any
-  version: Earl Grey 1.89–2.69× on active workloads and 5.25× on `idle` (x4cp, gated),
-  but 0.96–0.98× without gating (cry3e0; `idle` 1.09×). Rocket 0.84×. The synthetic
-  designs 1.29–4.47×.
+  version, the automatic splits: Earl Grey 6.08–9.02× on active workloads and 12.82× on
+  `idle`, Rocket 1.78× (four cores) and 1.47× (eight), the synthetic designs 1.82–5.09×.
+  The hand-made ones, with the gate as it was on 2026-12-21: Earl Grey 1.89–2.69× and
+  5.25× (x4cp), but 0.96–0.98× and 1.09× without gating (cry3e0), Rocket 0.84×, the
+  synthetic designs 1.29–4.47×.
 - *Optimistic* (`HDLPDES_OPT`): checkpoints, rollback and re-execution,
   value prediction for periodic channels, causal release. It is exact. It is a net
   gain only on wait-bound partitions, which none of the measured designs has once
   need sets are in place. A second prototype on gated splits also loses on one machine
   (Progress, *Optimism on gated splits*).
 - *Change-gated functions* (`HDLPDES_NBAGATE`, 2026-12-17) cut Earl Grey's partition
-  costs by 1.9–8× and bring most of the gain there: gated cry3n on one core is already
-  2.11× Verilator on one thread.
+  costs by 1.9–8× and bring most of the gain there: gated cry3n on one core was already
+  2.11× Verilator on one thread. With functions cut by activity (`tools/regroup.py`), one
+  gated partition on one core is 6.8–9.1× Verilator on one thread, and 38.5× on `idle`.
 
 **4. Distributed.** TCP or MPI transport, frames batched to the lookahead and
 compressed, transaction-level boundaries, topology-aware mapping. Synchronization:
@@ -1420,7 +1435,7 @@ cover (the first plan had it the other way round).
 **5. Inside Verilator.** Only if phases 3–4 show a win: an alternative multithreading
 mode emitting partitioned models plus this runtime, aimed at upstream.
 *Status:* not started. It would need a Verilator fork and upstream review, which is
-outside what can be done here. The win it is gated on exists on Earl Grey and the
-synthetic designs, not on Rocket. Most of it on Earl Grey is change-gated evaluation
-(`tools/nbagate.py`, a post-pass today). That also applies to monolithic models and
-needs no partitions, so it is the first thing to offer upstream.
+outside what can be done here. The win it is gated on exists on all fifteen
+designs. Most of it on Earl Grey is change-gated evaluation (`tools/nbagate.py` and
+`tools/regroup.py`, post-passes today). That also applies to monolithic models and needs
+no partitions, so it is the first thing to offer upstream.

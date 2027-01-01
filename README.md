@@ -15,42 +15,52 @@ Every run is checked cycle by cycle against monolithic Verilator, and the result
 from runs that matched.
 
 The goal is a measured win over the **best** Verilator configuration on a recognizable design.
-"Best" is the fastest Verilator configuration we measured. On the two real SoCs that covers 5.032 at
-1, 2 and 4 threads, 5.054 (the latest release) at 4 threads, and master (5.055-devel, 3dd6e3d) at 1, 4
-and 2 or 3 threads, with master's `threads_group` hints where they help. The synthetic designs were run
-with 5.032 and master, without hints. Current Verilator is 2–3.6× faster than 5.032 on the two real
-SoCs. That erased every earlier SoC win, which had been measured against 5.032 (see the history tables
-under [Detailed results](#detailed-results)). Recompiling the partitions with Verilator master and
-repartitioning Earl Grey for change gating won it back. Rocket remains a loss:
+"Best" is the fastest configuration we measured: 5.032 (Debian), 5.054 (the latest release, on the two
+large SoCs) and master (5.055-devel, 3dd6e3d), with 1, 2 and 4 threads, on the SoCs also with master's
+`threads_group` hints. All splits in this table were found by `tools/autosplit.py`, with the same
+options for every design:
 
-| design | hdlpdes split (4 cores) | best Verilator | split vs best Verilator |
+| design | best Verilator¹ | automatic split¹ | speedup |
 |---|---|---|---|
-| OpenTitan Earl Grey, 4 active workloads (`ot_eg`)¹ | 31.1k–44.8k cycles/s | 16.4k–17.0k (master, 4 threads) | **1.89–2.69×** |
-| Earl Grey, `idle` workload (WFI, timer wakeups)¹ | 91.5k cycles/s | 17.4k (master, 4 threads) | **5.25×** |
-| Rocket Chip, 4 tiles (`rocket_s4`)² | 142.8k cycles/s | 169.1k (master, 4 threads) | 0.84× |
-| `clksoc_c8`: 4 dies on gated, divided, DFS and muxed clocks³ | 176k cycles/s | 98.7k (5.032, 2 threads) | **1.79×** |
-| `mdsoc_4x2`: 4 dies × 2 picorv32, equal clocks³ | 1.10M cycles/s | 245k (5.032, 2 threads) | **4.47×** |
-| `systolic16`: 16×16 MAC array, row bands³ | 1.75M cycles/s | 1.35M (master, 2 threads) | **1.29×** |
+| OpenTitan Earl Grey, `base` | 16.9k | 125k | **7.40×** |
+| OpenTitan Earl Grey, `cpu` | 16.9k | 153k | **9.02×** |
+| OpenTitan Earl Grey, `crypto` | 16.9k | 103k | **6.08×** |
+| OpenTitan Earl Grey, `periph` | 16.9k | 118k | **7.00×** |
+| OpenTitan Earl Grey, `idle` | 17.5k | 224k | **12.82×** |
+| Rocket Chip, 4 cores | 172k | 307k | **1.78×** |
+| Rocket Chip, 8 cores | 107k | 157k | **1.47×** |
+| XuanTie C910, 2 cores² | 5.3k | 16.9k | **3.21×** |
+| XuanTie C906² | 55.9k | 175k | **3.13×** |
+| OpenPiton, 4 tiles² | 25.2k | 48.5k | **1.93×** |
+| VeeR EH1² | 168k | 252k | **1.51×** |
+| Vortex GPU² | 153k | 339k | **2.21×** |
+| XuanTie E906³ | 123k | 188k | **1.53×** |
+| BlackParrot, 4 tiles³ | 21.5k | 144k | **6.71×** |
+| `clksoc_c8`, 4 dies, 32 cores | 100k | 268k | **2.68×** |
+| `mdsoc_4x2`, 4 dies, 8 cores | 285k | 1.45M | **5.09×** |
+| `picorv32_mc4`, 4 cores | 688k | 2.69M | **3.91×** |
+| `systolic16` | 1.64M | 2.97M | **1.82×** |
+| `mesh16` | 1.67M | 3.43M | **2.06×** |
 
-¹ `designs/specs/ot_eg_x4cp.json` with change-gated functions: four single-threaded partitions
-compiled with Verilator master. The main CPU core has a partition of its own, and its lockstep shadow
-runs with the crypto blocks. On the active workloads the CPU and bus partitions run ungated
-(`HDLPDES_NBAGATE=1,1,0,0`); on `idle` all four are gated (`HDLPDES_NBAGATE=1`). This is a run-time
-choice in the same binary. Rates are steady state after boot, cycles 150k–400k. The three-partition
-split before it, `ot_eg_cry3n.json`, runs 1.38–1.52× (`idle` 5.56×) over cycles 150k–1M. Without
-gating the same flow ties Verilator (0.96–0.98×, `idle` 1.09×).
-² Split compiled with 5.032 (with master: 137.5k, 0.81×). With four tiles and the L2 on four cores,
-one partition always carries two of them. Gating does not help.
-³ The split and Verilator 5.032 ran in one session, Verilator master in another session the same day.
-The fastest split was the one compiled with 5.032 in all three cases: master is slower than 5.032 on
-clksoc_c8 and mdsoc_4x2 (1 thread: 71k against 90k, 171k against 214k) and much faster on
-systolic16 (1.27M against 448k). The lead on systolic16 is uncertain: the baseline's test bench makes
-two calls per cycle that the split does not need, and they could cost as much as the lead
-([review of 2026-12-22](docs/ROADMAP.md#review-of-2026-12-22)).
+¹ Steady state after boot, everything about one design in turns on a quiet machine (`tools/speed.py`: each
+simulator runs until its two fastest runs agree within 1%, and their mean counts): Rocket cycles 300k to 1.5M
+(eight cores: 500k), Earl Grey 150k to 400k, C910 50k to 217k, C906, OpenPiton and BlackParrot 50k to
+200–250k, E906 50k to 360k, EH1 and Vortex 50k to 610–650k, the synthetic designs 10k to 400k–2M. Every split
+was compared with Verilator over the whole window, on the output pins in every cycle and on the registers at
+the end. One bit differs, in JTAG logic of Earl Grey that nothing clocks ([why](docs/PARTITIONING.md#limits)).
+² Added after the method was fixed, and no option was chosen for them. They still shaped the tools: each
+showed a gap, which was closed for all designs, and three of them were among the seven on which the constants
+of the function grouping were timed (see [docs/PARTITIONING.md](docs/PARTITIONING.md)). ³ Blind: tried only
+after the tools were finished, once, and nothing was changed for them.
+
+Older numbers in this file are too favourable to the splits, by 1% for Earl Grey, 3% for Rocket and up to
+25% for small designs: until December 23 our test bench for monolithic Verilator evaluated the model four
+times per clock cycle, and one or two are enough. The table above and
+[Automatic partitioning](#automatic-partitioning) use the corrected one.
 
 All measurements ran on a 4-core Intel i5-3450 (Ivy Bridge, no SMT, 1 MiB L2 total, 6 MiB L3) with
-16 GB of RAM, under an exclusive CPU lease. Ratios are medians of 3–5 runs, with Verilator measured
-in the same session, because Verilator's own rate drifts by about 4% between sessions.
+16 GB of RAM, under an exclusive CPU lease. Verilator is measured in the same session as the splits,
+because its own rate drifts by about 4% between sessions.
 
 ## Contents
 
@@ -66,38 +76,42 @@ in the same session, because Verilator's own rate drifts by about 4% between ses
 
 ## What the numbers mean
 
-- **Earl Grey** wins through change gating plus a partition shaped for it. Only about 0.2% of
-  Earl Grey's state changes in a cycle. Skipping the logic functions whose inputs did not change
-  makes the crypto partitions cheap: on `base`, 14k and 50k TSC per cycle gated against 166k and
-  196k ungated. `cry3n` therefore moves the quiet blocks out of the CPU partition and into them:
-  flash control, the I/O peripherals, the PLIC, the debug module and the always-on timers. `x4cp`
-  then splits what is left: the main CPU core alone in one partition, its lockstep shadow with the
-  crypto blocks, and the crossbars, the memories and the clock, reset and power managers in the
-  fourth. That cut runs through the CPU's bus interface, with combinational paths both ways. The
-  analysis used to reject cuts like it, because it let every bit of a word-wide cell depend on
-  every input bit and saw loops that are not there. Partitioning alone, without gating, only ties
-  current Verilator (0.96–0.98×), whose own threads scale 2.8× from 1 to 4 on this design.
-- **Most of that lead is skipped work, not parallelism.** On one core, the gated `cry3n` already runs
-  `base` at 12.7k cycles/s, 2.11× Verilator on one thread (6.0k). For many independent runs, one gated
-  copy per core is therefore the better choice: four copies reach 47.2k cycles/s together, four
-  one-thread Verilators 22.0–22.6k. The split pays when one long run has to finish sooner (40.8k).
-- **Rocket** was the clearest win against 5.032 (1.61×) and is now a loss (0.84×). Verilator master
-  runs it 2.1× faster than 5.032 did, and none of the splits tried so far balances four tiles and
-  the L2 on 4 cores (see the footnote above). Gating finds little to skip there: Verilator gathers
-  Rocket's logic in a few large functions, and only 1–9% of their runs change nothing. GSIM skips much
-  smaller groups of logic and reports a gain on Rocket too, so a finer gate may help.
-- **The synthetic multi-die designs** show the upper end. When dies are decoupled, the split scales
-  almost linearly: `mdsoc_4x2` runs 1.16× Verilator on one thread (one die's code is shared by all
-  dies) and 5.11× on four.
+- **Two effects multiply.** The gate skips logic whose inputs did not change, and the partitions run in
+  parallel. The same logic with the same gate in a single partition, on one core, shows the first alone: 1.0
+  to 9.1 times the speed of Verilator with one thread (38.5 times while Earl Grey sleeps), 2.1 times in the
+  geometric mean. Four partitions on four cores then run another 1.8 to 5.7 times as fast. Verilator's own
+  threads give 1.0 to 4.0 times from one to four threads.
+- **One long run or many short ones.** A regression can give every core a test of its own, in one gated
+  partition. Four such copies simulate 1.5 times as many cycles per second together as the split on Earl Grey
+  and the C910. On Rocket with eight cores, BlackParrot and `mdsoc_4x2` they reach only 0.83 to 0.92 of it,
+  because there each partition gains from having a core's caches to itself. The split is 1.6 to 5.5 times as
+  fast as four copies of Verilator with one thread together.
+- **A split belongs to its program.** With programs that were not traced, every split stayed exact, but lost
+  up to a third of its lead over Verilator (six programs on five designs; on OpenPiton the lead grew).
+  `--names` traces several programs at once. One split for two programs was 4% to 6% slower than the special
+  ones (two designs).
+- **Earl Grey** wins mostly by the first effect. Only about 0.2% of its state changes in a cycle.
+  The automatic split runs 6.1 to 9.0 times as fast as the best Verilator while the chip
+  works, and 12.8 times while it sleeps.
+- **Rocket** was a loss with hand-made splits (0.84×), because its cores change state every cycle and four
+  tiles and an L2 do not divide by four. The automatic splits run 1.78 times (four cores) and 1.47 times
+  (eight) as fast as the best Verilator, because the gate now skips groups of statements that rest in the same
+  cycles, and no longer only whole functions.
+- **The synthetic multi-die designs** show the upper end. When dies are decoupled, the split scales almost
+  linearly.
+- **The hand-made splits** took from hours (`systolic16`) to weeks (Earl Grey) of work by somebody who knew
+  the design. The tool equals them where a design falls apart into equal pieces (0.97 to 1.01 times the
+  speed), and beats them on `clksoc_c8` (1.45 times), Rocket (1.85 times) and Earl Grey (1.18 times in the
+  mean of its programs: 1.14 to 1.54 times while the chip works, 0.75 times while it sleeps).
 - **Where the approach does not win:**
-  - dense lockstep dataflow cut badly (systolic16 with METIS: 0.7×);
+  - a chip that sleeps: on Earl Grey's `idle`, nearly all that still runs is in one partition, so there is
+    nothing to divide. One partition on one core runs 1.15 times as fast as the split on four, which has its
+    messages to handle on top;
+  - dense lockstep dataflow cut badly (an early split of `systolic16`: 0.7×);
   - partitions compiled from re-synthesized netlists instead of source RTL (0.04–0.24×);
   - multi-process TCP runs on one machine without lookahead (more than 100× slower than threads);
   - optimism inside one machine (neutral at best, 9–28% slower on Earl Grey; for its worth between
-    machines see [docs/OPTIMISM.md](docs/OPTIMISM.md));
-  - change gating on small or coarse partitions (Rocket, clksoc, mdsoc: 1.1–2.5× slower per
-    partition), which the profile therefore leaves ungated;
-  - Rocket against current Verilator (0.84×), and Earl Grey without change gating (0.96–0.98×).
+    machines see [docs/OPTIMISM.md](docs/OPTIMISM.md)).
 
   All the work so far ran on a 4-core machine, so scaling beyond 4 cores is untested.
 - **"Best Verilator"** is the best over versions, thread counts and scheduling hints. Both sides were
@@ -116,7 +130,8 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
 
 - **Automatic partitioning** (`tools/autosplit.py`). Everything it needs to know about the design, it
   measures:
-  1. *Units.* The instance tree is cut from the top down until no unit costs more than 6% of the design.
+  1. *Units.* The instance tree is cut from the top down until no unit costs more than 6% of the design (for
+     four cores, and less for more than four).
      Where instances are too small (hundreds of siblings) or too large (one flat module), the logic is
      read as a graph: what holds state, weighted by the logic it samples, with an edge for every bit that
      one reads of another. Recursive bisection (METIS) of that graph gives units that exchange little and
@@ -130,7 +145,9 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
      is compiled for it.
   4. *Check.* The best candidates are built, compared with monolithic Verilator over the whole measured
      window, and timed. The time that each partition spends in evals corrects the costs of its units, and the
-     search runs again. The trace run of step 2 is compared the same way: with every unit a partition, it is the
+     search runs again. At the end, two variants of the best split are tried: with instances made whole again
+     whose units all lie in one partition, and without the change gate in partitions that are always busy.
+     The trace run of step 2 is compared the same way: with every unit a partition, it is the
      hardest split of the design there is.
 - **Partitions are module instances** (`inst:` specs; `tools/ipart.py` and `tools/autopart.py` are the
   earlier partitioners). The coarsest instances that lie in one partition are compiled from the original
@@ -180,8 +197,8 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   stay exact. On Earl Grey's OTBN partition this cut 494k to 333k TSC per cycle; on Rocket it added
   5.6%. Verilator 5.050 and later detect input changes per input themselves, so the pass is off
   for them.
-- **Change-gated functions** (`tools/nbagate.py`, `HDLPDES_NBAGATE`, off by default, always on in automatic
-  splits). Verilator
+- **Change-gated functions** (`tools/nbagate.py`, `HDLPDES_NBAGATE`, off by default, on in automatic splits
+  except in partitions that are faster without it, `"ungated"` in the spec). Verilator
   runs every logic function whose trigger fired, whether or not anything it reads has changed. On
   Earl Grey about 0.2% of the state words change in a cycle. The rewrite runs a function only if a
   value it reads changed since its last run, or another function overwrote a value it writes:
@@ -220,11 +237,13 @@ partition spec ──► gsplit analysis ──► one Verilog module ──► 
   `xcheck --state` (`tools/statecheck.py`) also compares the registers and memories at the end of the run, bit by
   bit, and says how much of the design's state that covers. `autosplit.py` does that for the split it returns. A split whose boundary
   signals form a combinational loop within one phase cannot run conservatively, and the build refuses it.
-- **Random designs** (`tools/fuzz.py`). Real designs use few of the things that can go wrong at a cut. The tool makes small
-  designs with derived, gated and multiplexed clocks, latches, memories and resets, cuts them at random, invents when its signals
-  change, and compares outputs, exchanged values and registers with monolithic Verilator in every mode of the gate, whose every eval is
-  checked as well (`HDLPDES_GATECHECK`). `--with open` adds units of latches that anything can open, `--with free` dividers that
-  no reset stops, `--with srst` registers with a synchronous reset. With `--auto`, `autosplit.py` makes the cut.
+- **Random designs** (`tools/fuzz.py`). Real designs use few of the things that can go wrong at a cut. The
+  tool makes small designs with derived, gated and multiplexed clocks, latches, memories and resets, cuts them
+  at random, invents when its signals change, and compares outputs, exchanged values and registers with
+  monolithic Verilator in every mode of the gate, whose every eval is checked as well (`HDLPDES_GATECHECK`).
+  `--with open` adds units of latches that anything can open, `--with free` dividers that no reset stops,
+  `--with srst` registers with a synchronous reset, `--with nest` modules in modules (the tool's help names
+  all of them). With `--auto`, `autosplit.py` makes the cut.
 
 ## Cross-partition messaging
 
@@ -237,8 +256,9 @@ This section describes an ungated Earl Grey split, `ot_eg_cry3e0`, as a concrete
 - A cut is rejected only when dependencies form a cycle within one phase.
 
 **Transport.**
-- Within a process, each channel is a lock-free single-producer, single-consumer ring of 1024
-  slots, with the producer and consumer counters on separate cache lines.
+- Within a process, each channel is a lock-free single-producer, single-consumer ring of 64 slots (more
+  if the receiver's clock is so slow that it looks only now and then), with the producer and consumer
+  counters on separate cache lines.
 - A slot is `{c, h, changed, words[nw]}`:
   - `c` is the time the values took effect;
   - `h` is the **horizon**, the sender's promise that nothing changes before it;
@@ -285,6 +305,37 @@ runs through the 2-thread partition p2 (CPU, crossbars, peripherals).
 - deferred inputs.
 
 ## Detailed results
+
+### Automatic partitioning
+
+`tools/autosplit.py` got a design, a workload and the number of cores, and the same options for all of them.
+[docs/PARTITIONING.md](docs/PARTITIONING.md) has the measured rates of every design, also those of the
+hand-made splits, of METIS on the same units, and of the same logic undivided on one core. It describes how
+the tool works, how well it predicts a split's speed, what it brought to light, and what did not help.
+
+What it finds, without being told: Earl Grey's CPU core and its lockstep shadow in partitions of their own, as
+in the hand-made split; one or two Rocket tiles and one OpenPiton tile per partition; and in `systolic16`, one
+flat module, bands of rows, narrower where a band has two neighbours.
+
+**Held-out designs.** The C910, the C906, OpenPiton, VeeR EH1 and the Vortex GPU were added after the method
+was fixed: no option was chosen for them. They did show gaps, which were closed for all designs: a clock gate
+that is not a module of its own (OpenPiton), combinational loops behind the inputs, which Verilator settles by
+repeating logic (OpenPiton and the C910), an output that a constant drives as well, a clock multiplexer in the
+module of its divider, values that are sent several times in a time step, and a table whose selection logic
+every piece of it copied (C910), more memory than the machine has (OpenPiton), messages at falling edges that
+change nothing (EH1), and a gate that made one function of all busy logic and a netlist that made thousands of
+one-bit wires of a few wide shifts (Vortex).
+
+**Blind test.** With the tools finished, the XuanTie E906 and BlackParrot (four tiles) went through them, once
+each. On four cores they run 1.5 times and 6.7 times as fast as the best Verilator.
+
+**What it costs.** A flow took 2 to 43 minutes for the synthetic designs, Rocket and the single cores, 1.7 to
+3.6 hours for BlackParrot, OpenPiton and Earl Grey, and 6.1 hours for the C910, most of it in the compilers.
+The largest process needed 8.3 GB (OpenPiton).
+
+The rest of this section is the record of the hand-made splits, with the gate as it was then: whole functions
+of Verilator's, skipped or not. The automatic splits are in the table at the top, and the hand-made ones,
+built again with the tools of today, in [docs/PARTITIONING.md](docs/PARTITIONING.md#results).
 
 ### OpenTitan Earl Grey
 
@@ -425,7 +476,7 @@ among good candidates still takes a build and a measurement. See
 ### Rocket Chip
 
 These are pre-generated multicore Rocket Chip SoCs (LiteX configurations) with a synthesizable harness
-(`tools/gen_rocket.py`). They are partitioned at module instances; the best `rocket_s4` partition is
+(`tools/gen_rocket.py`). They are partitioned at module instances; the best hand-made split of `rocket_s4` is
 `designs/specs/rocket_s4_008.json`.
 
 **Against current Verilator.** Steady state, cycles 300k–1.5M, 3 runs each, in exclusive leases on
@@ -440,11 +491,12 @@ two consecutive days (the 5.032 and plain-master rows are from the first):
 | split s4_008, compiled with 5.032, 4 threads | 142.8k | 0.84× |
 | split s4_008, compiled with master, 4 threads | 137.5k | 0.81× |
 
-Profiled with master, the two partitions that hold two tiles, or a tile and the L2, take 3.7–3.8G
-TSC per 200k cycles each, the other two 1.2G and 2.3G. With four tiles and the L2 on four cores one
-partition always holds two of them. From these costs, 4-way splits that keep each tile and the L2
-whole should end near 0.85×; splits that cut a tile open have not been measured with master. Gating
-makes the master-compiled split 1.6× slower: 1–9% of the function runs change nothing.
+Profiled with master, the two partitions that hold two tiles, or a tile and the L2, take 3.7–3.8G TSC per 200k
+cycles each, the other two 1.2G and 2.3G. With four tiles and the L2 on four cores one partition always holds
+two of them. From these costs, 4-way splits that keep each tile and the L2 whole should end near 0.85×; splits
+that cut a tile open have not been measured with master. Gating whole functions makes the master-compiled
+split 1.6× slower: 1–9% of the function runs change nothing. (With functions cut by activity it is the other
+way round, see the table at the top.)
 
 **History: against Verilator 5.032.** All runs used 4 threads and every one was exact:
 
@@ -463,7 +515,7 @@ Two findings matter for partitioning in general:
 
 A measured local search found no gains beyond the ±4–5% measurement noise.
 
-Change-gated functions do not pay on Rocket. Each partition runs 2–4 large generated functions per
+Gating whole functions does not pay on Rocket. Each partition runs 2–4 large generated functions per
 cycle that nearly always change something. Saving and comparing their outputs (up to 10 KB per run)
 costs more than skipping saves, so the profile keeps all four partitions ungated. Gated everywhere,
 150k cycles on 4 threads take 1.62 s against 1.03 s.
@@ -516,7 +568,7 @@ make && make designs && make test       # interpreted kernels and their correctn
 python3 tools/gsplit.py info   mdsoc_2x2 partan:hier:4          # partitions, channels, phases
 python3 tools/gsplit.py xcheck mdsoc_2x2 partan:hier:4 2000 --threads 1,4
 python3 tools/gsplit.py bench  systolic16 'partan:band:row\[(\d+)\]:4' --threads 1,2,4
-python3 tools/speed.py systolic16 200000 mono:1 mono:4 build/gsplit/systolic16/*/     # simulators that are already built, in turns
+python3 tools/speed.py systolic16 200000 mono:1 mono:4 build/gsplit/systolic16/*/Vsplit   # simulators that are already built, in turns
 python3 tools/test.py --split                                   # regression list (--gated, --auto, --random: see there)
 python3 tools/test.py --split --gated --only 'clksoc|clkgate'   # some of its cases
 python3 tools/fuzz.py 1:20                                      # random designs, cut at random
@@ -538,7 +590,18 @@ python3 tools/autosplit.py run ot_eg --parts 4 --window 150000:400000 --names ba
     --prepare "python3 tools/ot_workload.py use {}"
 ```
 
-`--window` is the part of the run that counts: choose it after reset and boot.
+`--window` is the part of the run that counts: choose it after reset and boot. A split suits the programs that
+were traced, and can lose up to a third of its lead with others
+([docs/PARTITIONING.md](docs/PARTITIONING.md#another-program)), so name all that matter with `--names`.
+
+The recorded run also tells what other computers would bring, without running anything there. `--parts`
+decides how small the units are, so record again for many more cores:
+
+```sh
+python3 tools/autosplit.py scale mdsoc_4x2 --shapes 1x8,2x4 --link 10 --sizes 1,16     # machines x cores, µs between them, times the work
+python3 tools/autosplit.py run clksoc_c8 --parts 16 --rounds 0 --window 10000:410000   # units for 16 cores and their record, nothing else
+python3 tools/autosplit.py scale clksoc_c8 --shapes 4x4 --link 100 --sizes 20000 --dies die0,die1,die2,die3   # a die per server
+```
 
 **Your own design** needs a top module that can be synthesized (memories with their program inside, no
 test bench) and a file `designs/defs/TOP.json`, named after that module:
@@ -550,8 +613,19 @@ test bench) and a file `designs/defs/TOP.json`, named after that module:
 The first source holds the top module; `reset` names the reset input and its active value. All other inputs
 get random values every cycle, and the outputs are what the exactness check compares, so give the top module
 outputs that show whether it works (a signature of the retired instructions, the console).
-`tools/gen_rtlmeter.py` makes such top modules for five published designs. Then:
+`tools/gen_rtlmeter.py` makes such top modules for seven published designs. Then:
 `python3 tools/autosplit.py run mychip --window A:B`.
+
+**The splits of the results table** come with the change rates that the gate groups functions by, so nothing
+has to be searched or traced again. The large designs have to be fetched first (below, or
+`tools/gen_rtlmeter.py`):
+
+```sh
+export HDLPDES_VERILATOR=~/opt/verilator-master/bin/verilator HDLPDES_NBAGATE=1
+python3 tools/gsplit.py xcheck systolic16 inst:designs/specs/auto/systolic16.json 2010000 --threads 4 --state
+python3 tools/speed.py systolic16 10000:2010000 --build mono:1 mono:2 mono:4      # before the machine is yours alone
+python3 tools/speed.py systolic16 10000:2010000 mono:1 mono:2 mono:4 build/gsplit/systolic16/systolic16_inst_v5055_gated
+```
 
 **Rocket Chip:**
 
@@ -578,7 +652,7 @@ python3 tools/cdcmap.py ot_eg --spec designs/specs/ot_eg_cry3e0.json   # same-st
 HDLPDES_NBAGATE=1 python3 tools/gsplit.py xcheck  ot_eg inst:designs/specs/ot_eg_cry3e0.json 150000 --threads 3
 HDLPDES_NBAGATE=1 python3 tools/gsplit.py profile ot_eg inst:designs/specs/ot_eg_cry3e0.json 20000 --threads 3
 HDLPDES_NBAGATE=auto python3 tools/gsplit.py bench ot_eg inst:designs/specs/ot_eg_cry3e0.json --threads 3
-# the current best: x4cp, gated, compiled with another Verilator (built in ot_eg_x4cp_inst_v5055_gated)
+# the best hand-made split: x4cp, gated, compiled with another Verilator (built in ot_eg_x4cp_inst_v5055_gated)
 export HDLPDES_VERILATOR=~/opt/verilator-master/bin/verilator
 HDLPDES_NBAGATE=1 python3 tools/gsplit.py xcheck ot_eg inst:designs/specs/ot_eg_x4cp.json 400000 --threads 4
 HDLPDES_NBAGATE=1,1,0,0 build/gsplit/ot_eg/ot_eg_x4cp_inst_v5055_gated/Vsplit 1000000 1 - 4 1   # gate p0, p1
@@ -604,6 +678,13 @@ Most options are environment variables, read when the split is generated or when
 | `HDLPDES_FNSTAT=file` | gated builds: every partition writes `file.<p>`, the runs and the time of each function |
 | `HDLPDES_EVALS=1`, `2` | monolithic Verilator: evaluate a falling clock edge and the data inputs that change with it together or one after the other. Default: together, if the model is triggered by rising edges of input clocks only |
 | `HDLPDES_PROF=1` | per-partition eval cost, evals per cycle, idle time, per-channel message and change counts |
+| `HDLPDES_WARM=N` | time and profile only what comes after the first N cycles (steady state) |
+| `HDLPDES_SUM=1` | print a checksum of everything that each partition publishes, to compare two runs without recording outputs |
+| `HDLPDES_MAP=a,b,…` | which thread steps which partition (default: round-robin) |
+| `HDLPDES_RING=N` | slots per channel (default 64; 1024 with declared lookahead or optimism) |
+| `HDLPDES_STALL=N` | after N seconds in which no partition gets on (default 60), the run says who waits for whom and ends with exit code 4 |
+| `HDLPDES_JOBS=N` | build time: partitions compiled side by side |
+| `HDLPDES_VERBOSE=1` | build time: progress of the analysis on stderr |
 | `HDLPDES_PROCS=a,b,…` | map partitions to processes connected over TCP |
 | `HDLPDES_CPUS=N` | other programs run beside this one, only N CPUs are left for it: `gsplit.py` compiles with N processes. A run with more threads than that (or than the CPUs it is bound to) lets waiting threads give up their CPU instead of spinning |
 | `HDLPDES_OPT=1` (`_OPT_D`, `_OPT_MAXSTATE`) | optimistic execution with checkpoint and rollback |
@@ -675,17 +756,19 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how PDES concepts map onto HDL simulati
 | `clkmux`, `latein`, `softrst` | `designs/rtl` | for the regression: a value sampled between two of its changes in one time step, data inputs that change after a sampling clock edge, a reset in mid-run |
 | `negclk`, `latches`, `idle` | `designs/rtl` | for the regression: a clock that one module inverts and another one uses, latches that are open when their data changes, partitions that hardly ever look at their inputs |
 | `corner` | `designs/rtl` | for the regression: registers with a start value and no reset, a derived clock that is high from the start, a three-state bus with drivers in two blocks, an output that is an input, an undriven one, memories with contents and with 301 write ports |
-| `c910` | XuanTie C910 from RTLMeter (fetched) + `tools/gen_rtlmeter.py` | two out-of-order RV64GC cores, L2, PLIC, AXI, memory; one core runs CoreMark. Held out: no option or heuristic was chosen for it |
+| `c910` | XuanTie C910 from RTLMeter (fetched) + `tools/gen_rtlmeter.py` | two out-of-order RV64GC cores, L2, PLIC, AXI, memory; one core runs CoreMark. Held out: added after the method was fixed, no option was chosen for it |
 | `c906` | XuanTie C906, likewise | one in-order RV64GCV core with caches, PLIC, AXI, memory, running CoreMark. Held out as well |
 | `piton4` | OpenPiton with Ariane (CVA6) cores, likewise | mesh of 2×2 tiles: an RV64GC core, private caches, a slice of the shared L2 and three routers in each; memory and I/O in a second clock domain behind asynchronous FIFOs; all four cores run Dhrystone. Held out as well |
-| `eh1`, `eh1_asic` | VeeR EH1, likewise | dual-issue in-order RV32IMC core with instruction cache, closely coupled memories, interrupt controller and AXI ports, running CoreMark; registers with enables, or with a clock gate per register group. First run after the partitioner was finished |
-| `vortex1`, `vortex4` | Vortex, likewise | GPU for RISC-V programs: one or four cores with 4 warps of 4 threads, floating-point lanes, local memory and caches, multiplying two matrices. First run after the partitioner was finished |
+| `eh1`, `eh1_asic` | VeeR EH1, likewise | dual-issue in-order RV32IMC core with instruction cache, closely coupled memories, interrupt controller and AXI ports, running CoreMark; registers with enables, or with a clock gate per register group. Held out as well |
+| `vortex1`, `vortex4` | Vortex, likewise | GPU for RISC-V programs: one or four cores with 4 warps of 4 threads, floating-point lanes, local memory and caches, multiplying two matrices. Held out as well |
+| `e906` | XuanTie E906, likewise | small in-order RV32 core with floating-point unit, caches, interrupt controller, AHB interconnect and peripherals, running CoreMark. Blind: the tools were finished before it was first tried |
+| `bp4` | BlackParrot, likewise | 2×2 tiles: an in-order RV64GC core, coherent caches and a slice of the L2 cache in each, on mesh networks. One core runs Dhrystone, the others wait. Blind as well |
 | `mac4`, `fir16`, `crc_bank` | `designs/rtl` | arithmetic lanes, FIR tap chain, 32 independent CRC engines |
 | `s9234` … `s38584` | ISCAS'89 | classic parallel logic-simulation benchmarks (interpreted kernels only) |
 
-Third-party sources and licenses are listed in
-[designs/third_party/README.md](designs/third_party/README.md). OpenTitan, Rocket, the C910, the
-C906, OpenPiton, VeeR EH1 and Vortex are fetched by script and are not stored in this repository.
+Third-party sources and licenses are listed in [designs/third_party/README.md](designs/third_party/README.md).
+OpenTitan, Rocket, the C910, the C906, the E906, OpenPiton, VeeR EH1, Vortex and BlackParrot are fetched by
+script and are not stored in this repository.
 
 ## Repository layout
 
@@ -705,10 +788,12 @@ tools/            ipart.py, autopart.py, cdcmap.py, activity.py, costs.py, costm
                   search.py, procmap.py (partitioning and cost models); gen_ot.py, ot_workload.py,
                   gen_rocket.py, gen_rtlmeter.py, gen_mdsoc.py, gen_clksoc.py (designs); verilator_ref.py (monolithic
                   reference); split_run.py (hand-built die split); bench.py, report.py, test.py, xcheck_*.py
-designs/specs/    partition specs (instance → partition), including the best Earl Grey and Rocket splits
+designs/specs/    partition specs (instance → partition): the hand-made ones, and in auto/ those of
+                  tools/autosplit.py with their change rates
 designs/rtl/      benchmark RTL; designs/ot/sw/ Earl Grey ROM workloads
-docs/             ROADMAP.md (plan, the full record of results, open findings), RELATED_WORK.md, DESIGN.md,
-                  NETLIST_FORMAT.md
+docs/             PARTITIONING.md (the automatic partitioner: results, how it works, what it brought to light),
+                  ROADMAP.md (plan, the full record of results, open findings), OPTIMISM.md, RELATED_WORK.md,
+                  DESIGN.md, NETLIST_FORMAT.md
 build/, results/  generated (not tracked)
 experiments/      prototypes outside the tool: time_warp (prediction between machines, docs/OPTIMISM.md),
                   many_machines (a model of it for 4 to 64 servers, fed with traffic between real cores),
