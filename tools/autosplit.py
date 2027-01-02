@@ -982,7 +982,7 @@ def assemble(sp, tg, windows, ratios):
                 if c:
                     changed[z] = changed.get(z, 0) | int.from_bytes(bits_[i].tobytes(), "little")
     A = {k: np.array(v, np.float32 if k in ("rW", "rS") else np.int32) for k, v in A.items()}
-    A.update(work=np.array(work, complex).reshape(-1, 4), cost=cost / cyc, rO=np.array(rO), step=np.cumsum(st), ev=np.array(ev),
+    A.update(work=np.array(work, complex).reshape(-1, 4), cost=cost / cyc, rO=np.array(rO), step=np.cumsum(st), ev=np.array(ev, np.uint64),
              win=np.array(win), wcyc=np.array(wcyc), rates=rates, changed=(n, changed), est=est_)
     return A
 
@@ -1009,12 +1009,14 @@ def write_engine(sp, A, path, corr=None, fix=None):
             v = np.asarray(v, dtype=ty)
             f.write(np.int64(len(v)).tobytes())
             f.write(v.tobytes())
-        for v in (piO, piI, G.nofall, G.vis, G.src, G.base, G.words, G.mask, rdO, rd, depO, dep, G.order,
-                  [c[0] for c in G.ck], [c[1] for c in G.ck], [c[2] for c in G.ck], ckO, ckN, A["rU"], A["rK"], A["rPh"]):
+        for v in (G.vis, G.mask, [c[2] for c in G.ck], A["ev"]):      # (events: two bits for each clock)
+            wr(v, "<u8")
+        for v in (piO, piI, G.nofall, G.src, G.base, G.words, rdO, rd, depO, dep, G.order,
+                  [c[0] for c in G.ck], [c[1] for c in G.ck], ckO, ckN, A["rU"], A["rK"], A["rPh"]):
             wr(v)
         for v in (work[:, 0], work[:, 1], work[:, 2], work[:, 3], far / np.maximum(work[:, 0], 1e-3), A["rW"], A["rS"]):
             wr(v, "<f4")
-        for v in (A["rO"], A["rP"], A["rD"], A["step"], A["ev"], A["win"], A["wcyc"], [*(fix or [-1] * N), *(PLAYED - j for j in range(sp.k - N))],
+        for v in (A["rO"], A["rP"], A["rD"], A["step"], A["win"], A["wcyc"], [*(fix or [-1] * N), *(PLAYED - j for j in range(sp.k - N))],
                   [x for x, _ in G.latch], [u for _, u in G.latch], rdC):
             wr(v)
         wr([pis[pn] for pn in sorted(pis)])

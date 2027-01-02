@@ -13,7 +13,7 @@
 #include <unistd.h>
 struct Wire {
   // what the two have to agree on: the split into dies (a hash), the run (its cycles, the seed, the half periods of the clocks), the size
-  struct Run { char key[40]; uint64_t cycles, seed, nr, st, nw; int64_t ratio[16]; };
+  struct Run { char key[40]; uint64_t cycles, seed, nr, st, nw; int64_t ratio[32]; };
   struct Head { uint64_t ready; Run run; alignas(64) std::atomic<uint64_t> prod; alignas(64) std::atomic<uint64_t> cons; alignas(64) uint64_t slots[]; };
   static constexpr uint64_t NOBODY = UINT64_MAX;                         // (in cons: nobody reads this ring)
   Head* h = nullptr; uint64_t nr = 0, st = 0; int nw = 0; std::string name;

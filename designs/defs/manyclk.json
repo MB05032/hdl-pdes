@@ -1,0 +1,1 @@
+{"sources": ["designs/rtl/manyclk.v"], "clocks": ["clk0", "clk1", "clk2", "clk3", "clk4", "clk5", "clk6", "clk7", "clk8", "clk9", "clk10", "clk11", "clk12", "clk13", "clk14", "clk15", "clk16", "clk17", "clk18", "clk19", "clk20", "clk21", "clk22", "clk23", "clk24", "clk25", "clk26", "clk27", "clk28", "clk29", "clk30", "clk31"], "reset": ["rst", 1]}

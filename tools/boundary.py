@@ -228,7 +228,7 @@ static void playOpen(const std::string& d, const std::vector<std::array<int, 2>>
 // The sender makes it. (Another computer: tools/relay.cpp keeps the rings of two directories the same)
 static std::vector<Wire> wires;
 static Wire::Run thisRun(int nw) { Wire::Run x{}; snprintf(x.key, sizeof x.key, "%s", RECKEY); x.cycles = cycles; x.seed = seed; x.nw = nw; x.nr = std::max<uint64_t>(NR, 16);
-  double most = 0, rate = 0; for (int c = 0; c < K; c++) { most = std::max(most, 2.0 * r[c]); rate += 1.0 / r[c]; if (c < 16) x.ratio[c] = r[c]; }
+  double most = 0, rate = 0; for (int c = 0; c < K; c++) { most = std::max(most, 2.0 * r[c]); rate += 1.0 / r[c]; if (c < 32) x.ratio[c] = r[c]; }
   while (x.nr < 2 * most * rate + 8 && x.nr < 65536) x.nr *= 2;          // (what comes between two edges of the slowest clock, twice)
   return x; }
 // The values before the first clock edge depend on each other across the dies, as they do across partitions (startValues). So the first START messages of

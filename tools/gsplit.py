@@ -929,6 +929,9 @@ class Split:
         self.records, self.play, self.played = False, None, {}     # see boundary.py
         self.dup_max = dup_max
         self.notes = []
+        n = len((vr.definition(design) or {"clocks": ()})["clocks"])
+        if n > 32:
+            sys.exit(f"{design} has {n} clock inputs, and the runtime can only handle 32 (two bits for the edges of each, in a word)")
         if spec.endswith(".json") and ":" not in spec:
             spec = "inst:" + spec                # (partitions of flat netlists are .part files)
         if spec.startswith(("inst:", "ipart:")):

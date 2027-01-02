@@ -111,6 +111,7 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
     ("softrst", "500:6500", "", "2"),            # (finds out by itself that resets have to be followed exactly)
     ("negclk", "500:6500", "", "2"),
     ("latches", "500:6500", "", "2"),            # (merges a register with the latch it closes in the moment its data changes)
+    ("manyclk", "500:6500", ",".join(f"clk{i}={1 + i % 4}" for i in range(32)), "2"),     # (32 clocks, as many as there can be)
 ]
 # random designs (tools/fuzz.py). Most of these have found something: clocks without a level of their own (5, 11, 13, 36, 40), a unit that
 # clocks itself with its own divider (19, 34), statements lost in regrouping (20), a latch that opens at the edge that takes its value (31);

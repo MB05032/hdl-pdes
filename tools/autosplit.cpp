@@ -39,17 +39,20 @@
 
 using std::vector;
 typedef uint8_t u8;
+typedef uint64_t events;                         // clock edges: bit 2c clock c rises, 2c + 1 it falls
 
 static const int Z = 64;                         // phase (0, 0); phase (l, d) = 64 * (l + 1) + d
 
 struct Trace {
   int nU, nP, nR, S, nW, nCk;
   vector<int> piO, piI;                          // per unit: the primary inputs it reads
-  vector<int> nofall, vis, lazy;                 // per unit: evaluates at every falling edge; events at which it is visited; logic behind
-                                                 // ports and registers runs once, when it is needed (see Model.lazy in tools/nbagate.py)
-  vector<int> src, base, words, mask;            // per port: unit, register phase or -1, 64-bit words, events at which it is published
+  vector<events> vis, mask, ckMask, ev;          // events at which a unit is visited, a port is published, a clock of another partition
+                                                 // (see below) has edges; events of each time step
+  vector<int> nofall, lazy;                      // per unit: evaluates at every falling edge; logic behind ports and registers runs once,
+                                                 // when it is needed (see Model.lazy in tools/nbagate.py)
+  vector<int> src, base, words;                  // per port: unit, register phase or -1, 64-bit words
   vector<int> rdO, rd, depO, dep, order;         // per port: reader units, combinational dependencies (ports); topological order
-  vector<int> ckU, ckPh, ckMask, ckO, ckNeed;    // evals clocked by another partition (or a loopback): unit, phase, events, ports needed
+  vector<int> ckU, ckPh, ckO, ckNeed;            // evals clocked by another partition (or a loopback): unit, phase, ports needed
   vector<int> ckCO, ckC;                         // ... and the ports that clock them
   vector<int> rU, rK, rPh;                       // per record: unit, kind (0 start of a step, 1 comb phase, 2 clocked phase, 3 falling edge), unit-level phase
   vector<float> rC, rCp, rCc, rCi;               // work; what of it the unit's previous / all earlier evals of the step already did;
@@ -58,7 +61,7 @@ struct Trace {
   vector<float> rX;                              // per record: how much longer the work takes with cold caches (0: not at all)
   vector<float> rW, rS;                          // per changed port: its share of the logic behind the inputs that changed; the part of
                                                  // that logic that follows only inputs
-  vector<int> step, ev;                          // record range per time step; events of each step
+  vector<int> step;                              // record range per time step
   vector<int> win, wcyc;                         // step range per window; clock cycles per window
   vector<int> fix;                               // per unit: its partition if that is fixed, -1 if not, -2 - m if it belongs on machine m,
                                                  // in the file also PLAYED - d: it is the d-th one that is played
@@ -73,16 +76,17 @@ static const int PLAYED = -1000;
 
 template <class V> static bool rdv(FILE* f, V& v) {
   int64_t n; if (fread(&n, 8, 1, f) != 1) return false;
-  v.resize(n); return !n || fread(v.data(), 4, n, f) == (size_t)n; }
+  v.resize(n); return !n || fread(v.data(), sizeof v[0], n, f) == (size_t)n; }
 
 static bool load(const char* path, Trace& T) {
   FILE* f = fopen(path, "rb");
   if (!f) return false;
   bool ok = true;
-  for (auto* v : {&T.piO, &T.piI, &T.nofall, &T.vis, &T.src, &T.base, &T.words, &T.mask, &T.rdO, &T.rd, &T.depO, &T.dep, &T.order, &T.ckU, &T.ckPh,
-                  &T.ckMask, &T.ckO, &T.ckNeed, &T.rU, &T.rK, &T.rPh}) ok = ok && rdv(f, *v);
+  for (auto* v : {&T.vis, &T.mask, &T.ckMask, &T.ev}) ok = ok && rdv(f, *v);
+  for (auto* v : {&T.piO, &T.piI, &T.nofall, &T.src, &T.base, &T.words, &T.rdO, &T.rd, &T.depO, &T.dep, &T.order, &T.ckU, &T.ckPh, &T.ckO, &T.ckNeed,
+                  &T.rU, &T.rK, &T.rPh}) ok = ok && rdv(f, *v);
   for (auto* v : {&T.rC, &T.rCp, &T.rCc, &T.rCi, &T.rX, &T.rW, &T.rS}) ok = ok && rdv(f, *v);
-  for (auto* v : {&T.rO, &T.rP, &T.rD, &T.step, &T.ev, &T.win, &T.wcyc, &T.fix, &T.lcP, &T.lcU, &T.rdC}) ok = ok && rdv(f, *v);
+  for (auto* v : {&T.rO, &T.rP, &T.rD, &T.step, &T.win, &T.wcyc, &T.fix, &T.lcP, &T.lcU, &T.rdC}) ok = ok && rdv(f, *v);
   ok = ok && rdv(f, T.pi) && rdv(f, T.lazy);
   if (!rdv(f, T.ckCO) || !rdv(f, T.ckC)) { T.ckCO.assign(T.ckU.size() + 1, 0); T.ckC.clear(); }     // (a file of an older version)
   if (!rdv(f, T.ltU) || !rdv(f, T.ltX) || !rdv(f, T.ltE)) T.ltU.clear();
@@ -132,8 +136,9 @@ struct Result {
 struct Engine {
   const Trace& T; Param A;
   struct Wait { int q, k, f; };                  // eval k of partition q; f: this value also changes at falling edges
-  struct Ev { int ph, P, k, mask; };
-  vector<int> ph, cross, seen, ridx, rstep, lastR, firstI, vis, nofall, nin;
+  struct Ev { int ph, P, k; events mask; };
+  vector<int> ph, cross, seen, ridx, rstep, lastR, firstI, nofall, nin;
+  vector<events> vis;
   vector<uint64_t> piP; vector<double> pi;       // per primary input: the partitions that read it; per partition: the cost of its own
   vector<vector<int>> phases, applyIdx;          // per partition: extra phases, sorted; per port: eval that applies it (0: the next step's first)
   vector<vector<vector<Wait>>> wait;             // [P][k]: what eval k waits for
@@ -144,7 +149,7 @@ struct Engine {
   vector<float> Cw, Cx; vector<u8> has, rclk;     // rclk: the record's work follows a clock edge in the fused partition
   Engine(const Trace& t, const Param& a) : T(t), A(a), ph(t.nP), cross(t.nP), seen(t.nP, 0), ridx(t.nR), rstep(t.nR), lastR(t.nU, -1), firstI(t.nU), eck(t.nP), est(t.nP, 0), rclk(t.nR) {}
 
-  static const int FALL = 0xaaaaaaaa;            // (events: bit 2c clock c rises, 2c + 1 it falls)
+  static constexpr events FALL = 0xaaaaaaaaaaaaaaaaull;
   static int kOf(const vector<int>& v, int p) { return 1 + int(std::lower_bound(v.begin(), v.end(), p) - v.begin()); }
 
   void structure(const vector<int>& part) {
@@ -170,7 +175,7 @@ struct Engine {
     for (size_t i = 0; i < T.lcP.size(); i++) { const int x = T.lcP[i], P = part[T.lcU[i]];
       if (part[T.src[x]] != P && ph[x] + 1 > Z) phases[P].push_back(std::max(ph[x], Z) + 1); }
     applyIdx.resize(K); wait.resize(K); pub.resize(K); rcv.resize(K);
-    vector<vector<int>> act(K);
+    vector<vector<events>> act(K);
     maxn = 1;
     for (int P = 0; P < K; P++) {
       auto& v = phases[P];
@@ -234,7 +239,7 @@ struct Engine {
      }
     }
     // the first eval of a step: every message of earlier steps; publish costs per (sender eval, receiver)
-    vector<std::map<std::array<int, 3>, std::array<int, 2>>> ch(K);     // (phase, receiver, clocks something): one channel each (words, events)
+    vector<std::map<std::array<int, 3>, std::array<int, 2>>> ch(K);     // (phase, receiver, clocks something): one channel each (words, changes at falling edges)
     for (int x = 0; x < T.nP; x++) if (cross[x]) {
       const int P = part[T.src[x]];
       uint64_t done = 0, clk = 0;
@@ -243,12 +248,12 @@ struct Engine {
         const int Q = part[T.rd[i]];
         if (Q == P || (done >> Q & 1) || (P >= A.own() && Q >= A.own())) continue;
         done |= 1ull << Q; nin[Q]++;
-        auto& c = ch[P][{ph[x], Q, int(clk >> Q & 1)}]; c[0] += T.words[x]; c[1] |= T.mask[x];
+        auto& c = ch[P][{ph[x], Q, int(clk >> Q & 1)}]; c[0] += T.words[x]; c[1] |= (T.mask[x] & FALL) != 0;
       }
     }
     nmsg = 0;
     for (int P = 0; P < K; P++) for (auto& [key, c] : ch[P]) {
-      const int k = key[0] <= Z ? 0 : kOf(phases[P], key[0]), f = (c[1] & FALL) != 0;
+      const int k = key[0] <= Z ? 0 : kOf(phases[P], key[0]), f = c[1];
       wait[key[1]][0].push_back({P, k, f}); nmsg++;
       for (int e = 0; e <= f; e++) pub[P][k][e] += A.msg + A.word * c[0] + (A.mach(P) != A.mach(key[1]) ? A.post : 0.0);
     }
@@ -367,8 +372,8 @@ struct Engine {
     for (int w = off; w < T.nW; w += stride) {
       std::fill(tp.begin(), tp.end(), 0.0); std::fill(done.begin(), done.end(), std::array<double, 2>{});
       for (int s = T.win[w]; s < T.win[w + 1]; s++, si++) {
-        const int ev = T.ev[s]; const size_t b = si * row;
-        const bool rising = ev & 0x55555555;
+        const events ev = T.ev[s]; const size_t b = si * row;
+        const bool rising = ev & ~FALL;
         for (int P = 0; P < N; P++) {
           double t = tp[P];
           if (vis[P] & ev) for (const Wait& q : wait[P][0]) t = std::max(t, there(q, P));
