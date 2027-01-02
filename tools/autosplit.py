@@ -539,6 +539,7 @@ class Together(Exception):
 
 class LateReset(SystemExit):
     """A split is not exact, and does not follow the resets from other partitions as other signals (see gsplit.py, 6.)."""
+    CODE = 3                                     # (exit code of the program)
 
 
 def analyse(design, spec, trace):
@@ -1510,6 +1511,9 @@ def cmd_trace(a):
         except LateReset as e:
             if sp.exact_resets:
                 raise
+            if DIE and DIE["lax"]:               # (and so did what the other dies did)
+                raise LateReset(f"{e}\n{title(a)}: the resets of other dies matter here, and the recording was made by a split that does not follow "
+                                "them (dies --exact-resets does)")
             print(f"{e}\n{a.design}: resets are signals like any other from here on", flush=True)
             write_if_changed(P["units"], json.dumps(dict(json.load(open(P["units"])), exact_resets=True), indent=1))
             cmd_build(a)
@@ -1754,10 +1758,11 @@ def agrees(a, spec):
             print("some registers differ: is one of them more than an uninitialized one?")
 
 
-def cmd_dies(a):
+def cmd_dies(a, again=False):
     """The design with one partition for each die, and a recording of what the dies send each other in every workload. --dies: a die is an
     instance, or several (A+B). What belongs to none goes where it leaves the fewest bits to send. With --apart there is no program that has all
-    dies: each has one of its own, and they run connected. With --recut these are the programs of an earlier cut."""
+    dies: each has one of its own, and they run connected. With --recut these are the programs of an earlier cut. again: this is another split into
+    dies than before, as resets are signals in it, and programs of an earlier cut do not fit."""
     if DIE:                                      # (only the program of one die: see there)
         undivided(a, json.load(open(os.path.join(out_dir(a.design), "kinds.json"))), DIE["no"])
         return
@@ -1770,6 +1775,12 @@ def cmd_dies(a):
     if lost:
         sys.exit(f"{a.design}: no instance {', '.join(lost)}")
     f, (lo, hi) = os.path.join(out_dir(a.design), "dies.json"), map(int, a.window.split(":"))
+
+    def followed(why):
+        assert "exact_resets" not in spec, why
+        print(f"{why}\n{a.design}: resets are signals like any other from here on", flush=True)
+        write_if_changed(f, json.dumps(dict(spec, exact_resets=True), indent=1))
+        return cmd_dies(a, True)
     spec = {"units": {x: i for i, xs in enumerate(dies) for x in xs}, "record": True}
     if a.exact_resets or os.path.exists(f) and json.load(open(f)).get("exact_resets"):
         spec["exact_resets"] = True
@@ -1779,6 +1790,8 @@ def cmd_dies(a):
     if sp is None:
         sys.exit(f"{a.design}: these dies cannot be simulated apart")
     gsplit.Elaborated.last = None                # (the simulators need the memory)
+    if a.apart and not a.recut and sp.laxreset:  # (see gsplit.py, 6.)
+        return followed(f"{a.design}: a die has asynchronous resets from another one, and nobody will compare these programs with monolithic Verilator")
     back = {p: q for q, p in sp.unit_of.items()}
     if len(back) < len(dies):
         sys.exit(f"{a.design}: nobody reads what {' and '.join('+'.join(x) for q, x in enumerate(dies) if q not in sp.unit_of)} put(s) out")
@@ -1790,8 +1803,9 @@ def cmd_dies(a):
     for q, xs in enumerate(dies):                # (names of files)
         x = re.sub(r"[^A-Za-z0-9]+", "_", xs[0]).strip("_") + ("_" + hashlib.sha1("+".join(xs).encode()).hexdigest()[:4] if len(xs) > 1 else "")
         who[q] = x if x not in who.values() else f"{x}_{q}"
-    each = every_die(a)[2] if a.recut else []
-    x = {"names": [who[q] for q in range(len(dies))], "spec": spec_of(sp, tree, [back[p] for p in range(sp.k)], "tools/autosplit.py dies"), "dir": sp.dir, "kinds": [], "busy": {}}
+    each = every_die(a)[2] if a.recut and not again else []
+    x = {"names": [who[q] for q in range(len(dies))], "spec": spec_of(sp, tree, [back[p] for p in range(sp.k)], "tools/autosplit.py dies"), "dir": sp.dir, "lax": sp.laxreset,
+         "kinds": [], "busy": {}}
     kinds = os.path.join(out_dir(a.design), "kinds.json")
     json.dump(x, open(kinds, "w"), indent=1)
     names, busy = a.names.split(","), np.zeros(sp.k)
@@ -1819,9 +1833,7 @@ def cmd_dies(a):
                 shutil.rmtree(d, ignore_errors=True)
                 if sp.exact_resets:
                     raise
-                print(f"{e}\n{a.design}: resets are signals like any other from here on", flush=True)
-                write_if_changed(f, json.dumps(dict(spec, exact_resets=True), indent=1))
-                return cmd_dies(a)
+                return followed(e)
         if a.apart:
             out = together_(a, each, hi, {"HDLPDES_PROF": "1", "HDLPDES_WARM": str(lo)}, "-")
             now = [sum(busy_(profile(y, live(b))[0], json.loads(y[-1])["cycles"])) for b, (y, _) in zip(each, out)]
@@ -1884,21 +1896,22 @@ def recorded_apart(a, x, built, name, d):
 def there(a, command, todo):
     """A step of this program for single dies on other computers, with the options of this run: todo is [(host, name of the die)]. The hosts work at
     the same time (one after the other if --prepare selects one of several workloads, as they have the same files)."""
-    i, one, bad = a.argv.index(a.command), threading.Lock(), []
+    i, one, bad, late = a.argv.index(a.command), threading.Lock(), [], []
 
     def work(h):
         for name in [n for x, n in todo if x == h]:
             with one if a.prepare and "," in a.names else contextlib.nullcontext():
-                if connect.command(h, ["python3", os.path.abspath(__file__), *a.argv[:i], command, *a.argv[i + 1:], "--die", name, "--hosts", ""],
-                                   lambda x: print(f"{name}@{h}: {x}", end="", flush=True)):
-                    bad.append(f"{name} on {h}")
+                code = connect.command(h, ["python3", os.path.abspath(__file__), *a.argv[:i], command, *a.argv[i + 1:], "--die", name, "--hosts", ""],
+                                       lambda x: print(f"{name}@{h}: {x}", end="", flush=True))
+                if code:
+                    (late if code == LateReset.CODE else bad).append(f"{name} on {h}")
     ts = [threading.Thread(target=work, args=(h,)) for h in dict.fromkeys(h for h, _ in todo)]
     for t in ts:
         t.start()
     for t in ts:
         t.join()
-    if bad:
-        sys.exit(f"{a.design}: {command} failed for {', '.join(bad)}")
+    if bad or late:
+        raise (SystemExit if bad else LateReset)(f"{a.design}: {command} failed for {', '.join(bad + late)}")
 
 
 def use_die(a, name):
@@ -1914,7 +1927,7 @@ def use_die(a, name):
         if name not in x["names"]:
             sys.exit(f"{a.design}: which die? {', '.join(x['names'])}")
         no = x["names"].index(name)
-        DIE = {"name": name, "no": no, "others": [q for q in range(len(x["names"])) if q != no], "spec": x["spec"], "dir": x["dir"]}
+        DIE = {"name": name, "no": no, "others": [q for q in range(len(x["names"])) if q != no], "spec": x["spec"], "dir": x["dir"], "lax": x["lax"]}
 
 
 def renamed(sp, p, r):
@@ -2122,6 +2135,8 @@ def linked(a, x, built):
     "Stops if the program of a die needs something from another die that the program of that one does not have."
     io = [json.load(open(os.path.join(b.dir, "links.json"))) for b in built]
     of = {v["die"]: x["names"][q] for q, v in enumerate(io)}
+    if miss := set(range(io[0]["pos"])) - {i for v in io for n, k in v["po"] for i in range(n, n + k)}:
+        sys.exit(f"{a.design}: no program puts out {len(miss)} bit(s) of the primary outputs (the first one is no. {min(miss)})")
     for v in io:
         for ci, names in v["lost"].items():
             if ci not in v["gives"]:             # (see boundary.link)
@@ -2166,15 +2181,24 @@ def cmd_run(a):
     computer of its busiest die, all at the same time."""
     if not a.dies or DIE:
         return run(a)
-    cmd_dies(a)
-    x = json.load(open(os.path.join(out_dir(a.design), "kinds.json")))
-    first = [kind[0] for kind in x["kinds"]]
-    if a.hosts:
-        there(a, "run", [(a.hosts[q], x["names"][q]) for q in first])
-    for q in first if not a.hosts else ():
-        use_die(a, x["names"][q])
-        run(a)
-        a.refine = False
+    for again in (False, True):
+        cmd_dies(a, again)
+        x = json.load(open(os.path.join(out_dir(a.design), "kinds.json")))
+        first = [kind[0] for kind in x["kinds"]]
+        try:
+            if a.hosts:
+                there(a, "run", [(a.hosts[q], x["names"][q]) for q in first])
+            for q in first if not a.hosts else ():
+                use_die(a, x["names"][q])
+                a.refine = False
+                run(a)
+            break
+        except LateReset as e:
+            use_die(a, None)
+            if not x["lax"] or again:
+                raise
+            print(f"{e}\n{a.design}: once more, with resets as signals like any other", flush=True)
+            a.exact_resets = True
     cmd_connect(a)
 
 
@@ -2411,7 +2435,11 @@ def main():
               "them. What more cores would bring: run --rounds 0, then scale", file=sys.stderr)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))                      # (so that programs of dies and their rings go as well, see connect.py)
     use_die(a, a.die)
-    globals()["cmd_" + a.command](a)
+    try:
+        globals()["cmd_" + a.command](a)
+    except LateReset as e:
+        print(e, file=sys.stderr)
+        sys.exit(LateReset.CODE)
 
 
 if __name__ == "__main__":

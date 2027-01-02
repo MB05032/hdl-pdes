@@ -17,6 +17,7 @@ A recorded signal is known by what stays the same however the other dies are cut
 drives it, or the cells there that read it. Cells have their names in the flattened design."""
 import collections
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -83,9 +84,10 @@ def crossing(sp, arrive=None):
 
 
 def write(sp):
-    """Of a split that records: what its channels carry, for those that play it."""
-    f = os.path.join(sp.dir, "crossing.json")
-    text = json.dumps({"parts": {str(q): p for q, p in sp.unit_of.items()}, "units": sorted(sp.units), "channels": crossing(sp)}, separators=(",", ":"))
+    """Of a split that records: what its channels carry, and who has which primary outputs, for those that play it."""
+    f, po = os.path.join(sp.dir, "crossing.json"), [[p, len(list(g))] for p, g in itertools.groupby(-1 if x[0] == "const" else x[1] for x in sp.po)]
+    text = json.dumps({"parts": {str(q): p for q, p in sp.unit_of.items()}, "units": sorted(sp.units), "dup": sorted(sp.duplicated), "po": po,
+                       "channels": crossing(sp)}, separators=(",", ":"))
     if not os.path.exists(f) or open(f).read() != text:
         open(f, "w").write(text)
 
@@ -99,7 +101,8 @@ class Recording:
         x = json.loads(text)
         self.dir, self.key, self.chans = os.path.abspath(d), key(text), x["channels"]
         self.parts = {int(q): p for q, p in x["parts"].items()}              # partition of its spec -> of the recordings
-        self.units = set(x["units"])
+        self.units, self.dup = set(x["units"]), set(x["dup"])                # (dup: clock makers, of which every die that uses them has a copy)
+        self.po = [p for p, n in x["po"] for _ in range(n)]                  # partition that puts out each bit of the primary outputs (-1: a constant)
         # (partition, cell, port, bit) that drives a signal -> {level of the time step: (channel, bit of its message)}
         self.sent = collections.defaultdict(dict)
         for ci, ch in sorted(enumerate(self.chans), key=lambda x: bool(x[1]) and x[1]["dst"] != me):
@@ -390,7 +393,8 @@ def link(sp, rec, X, arrive):
     """C++: the next time after t at which a recorded channel can change, for those that the dies send each other. And for those who let the programs
     of several dies run together (sp.links): {"die": the partition of the recorded split that is simulated here, "key", "needs" and "gives":
     {channel: [[first bit, bits]]} that the program gets from the others, and that it has for them, "fixed": [[channel, first bit, bits, value, name]]
-    of what it has for them because it is constant (0 if nothing drives it, as in Verilator), "lost": {channel: names} of what they would miss}.
+    of what it has for them because it is constant (0 if nothing drives it, as in Verilator), "lost": {channel: names} of what they would miss,
+    "po": [[first bit, bits]] of the primary outputs that it puts out, "pos": bits of all primary outputs}.
     sp.taken: {channel of this split to a partition that is played: pieces as from Recording.pieces, for everything that the recorded one got}."""
     me, lost = simulated(sp, rec), collections.defaultdict(list)
     io, mods = {"needs": {}, "gives": {}}, sp.post["modules"]
@@ -439,7 +443,8 @@ def link(sp, rec, X, arrive):
             else:
                 out.append([i, 1])
         return out
-    sp.links = {"die": me, "key": rec.key, **{k: {ci: runs(v) for ci, v in sorted(x.items())} for k, x in io.items()}, "fixed": fixed, "lost": lost}
+    sp.links = {"die": me, "key": rec.key, **{k: {ci: runs(v) for ci, v in sorted(x.items())} for k, x in io.items()}, "fixed": fixed, "lost": lost,
+                "po": runs(i for i, x in enumerate(sp.po) if x[0] == "const" or x[1] not in sp.played), "pos": len(sp.po)}
     L = ["static int64_t nxtw(int w, int64_t t) { int64_t n = INT64_MAX;", "  switch (w) {"]
     for ci in sorted({*io["needs"], *io["gives"]}):
         ev = ["nextRst(t)" if c is None else f"nextEdge(t, {sp.clocks.index(c)}, {e})" for c, e in rec.chans[ci]["at"]]

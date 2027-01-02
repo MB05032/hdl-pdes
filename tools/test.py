@@ -125,10 +125,11 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
 # (1097), one that a clock opens and a data input closes in the same moment (1223), the automatic flow when its first choice cannot run (934)
 # or when a unit settles before one of its phases (1097);
 # data inputs that make clock edges (3003, 3008), or reset a divider (3009); a partition that reads a clock as data and has nothing else to do at
-# its falling edge (6111)
+# its falling edge (6111). Cut die by die: a clock maker copied into a die that did not have it in the recording (207), outputs that another die
+# put out in the recording (217), a recording without exact resets for a die that needs them (219)
 RANDOM = ["5 11 13 19 20 31 34 36 40 41:51 1097", "43 48 50 53 58 --with mux", "28 37 39 --with open", "10 21 36 --with div,free",
           "329 350 502 510 524 --with div,free,open", "715 --with mux,icg,open,free,rst", "1223 --with div,free,open,mux,icg", "934 1097 --auto",
-          "3003 3008 3009 --with pin,mux", "6111 --with srst,ckd,rst,div", "1:12 --dies"]
+          "3003 3008 3009 --with pin,mux", "6111 --with srst,ckd,rst,div", "1:12 --dies", "207 217 219 --dies --with init,nest"]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
     (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),
@@ -378,9 +379,8 @@ def relayed(d, cycles):
     """The programs of two dies as on two computers. If one of them fails, everything ends."""
     splits, rec = die_runs(d)
     import connect
-    res, left = [], lambda: len([x for x in os.listdir("/dev/shm") if x.startswith("hdlpdes.")])  # noqa: E731
+    res, left = [], lambda: [x for x in os.listdir("/dev/shm") if x.startswith("hdlpdes.") and not os.path.exists(f"/proc/{x.split('.')[1]}")]  # noqa: E731
     with far() as hosts:
-        n = left()
         dies = [{"cmd": [os.path.join(x, "Vsplit"), str(cycles), "1", "+", "2"], "threads": 2, **{k: list(v) for k, v in json.load(open(os.path.join(x, "links.json"))).items()
                                                                                                 if k in ("gives", "needs")}} for x in splits.values()]
         for what, env, want in (("the same as in the recording", {}, None), ("one of them stops, and so do all", {"HDLPDES_PLAY": "/dev/null"}, 2)):
@@ -389,7 +389,7 @@ def relayed(d, cycles):
                 got = None
             except connect.Failed as e:
                 got = e.code
-            res.append((got == want and left() == n, f"dies   {d}: two programs with TCP between them, {cycles} cycles: {what}" + f" (ended with {got})" * (got != want)))
+            res.append((got == want and not left(), f"dies   {d}: two programs with TCP between them, {cycles} cycles: {what}" + f" (ended with {got})" * (got != want)))
     return res
 
 
@@ -460,6 +460,8 @@ def side_by_side(C, jobs):
 def main():
     def option(name, default):
         return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+    if not {x for x in sys.argv[1:] if x.startswith("-")} <= {"--split", "--gated", "--random", "--auto", "--only", "--jobs", "--quick", "--sweep"}:
+        sys.exit(__doc__)
     quick, only, fails = "--quick" in sys.argv, option("--only", ""), 0
     if not only:
         stamp, key = os.path.join(ROOT, "build", "sweep.txt"), sweep_key(quick)

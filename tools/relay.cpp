@@ -5,7 +5,7 @@
 //   g++ -std=c++20 -O2 -pthread tools/relay.cpp -o relay
 //   relay DIR SEND GET PORT          waits for the other end          (SEND, GET: channels, e.g. 0,3,7)
 //   relay DIR SEND GET PORT HOST     connects to it
-// The two ends know each other by the name of the run, HDLPDES_RUN: whoever else comes to the port has to go
+// The two ends know each other by the name of the run, HDLPDES_RUN: whoever else comes to the port has to go, and does not learn it
 // Another way to send messages (RDMA, MPI, a driver of your own) belongs here; the simulators do not change.
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -37,17 +37,18 @@ int main(int argc, char** argv) {
   for (size_t k = 0; k < send.size(); k++) send[k].ch = s_[k];
   for (size_t k = 0; k < get.size(); k++) get[k].ch = g_[k];
   char me[32] = "", you[32]; if (const char* e = getenv("HDLPDES_RUN")) snprintf(me, sizeof me, "%s", e);
-  const auto known = [&] { timeval t{5, 0}; setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
-    if (write(sock, me, sizeof me) != sizeof me || !readn(you, sizeof you) || memcmp(me, you, sizeof me)) return false;
+  const auto known = [&](bool first) { timeval t{5, 0}; setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
+    const auto say = [&] { return write(sock, me, sizeof me) == sizeof me; };
+    if ((first && !say()) || !readn(you, sizeof you) || memcmp(me, you, sizeof me) || (!first && !say())) return false;
     t.tv_sec = 0; setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t); return true; };
   if (argc > 5) { addrinfo hint{}, *a = nullptr; hint.ai_socktype = SOCK_STREAM; if (getaddrinfo(argv[5], argv[4], &hint, &a) || !a) { fprintf(stderr, "%s: unknown\n", argv[5]); return 3; }
     const addrinfo* b = a;
-    for (int i = 0;; i++) { sock = socket(b->ai_family, SOCK_STREAM, 0); if (!connect(sock, b->ai_addr, b->ai_addrlen) && known()) break;
+    for (int i = 0;; i++) { sock = socket(b->ai_family, SOCK_STREAM, 0); if (!connect(sock, b->ai_addr, b->ai_addrlen) && known(true)) break;
       close(sock); if (i > 6000) die(argv[5]); usleep(10000); b = b->ai_next ? b->ai_next : a; } }
   else { const int ls = socket(AF_INET, SOCK_STREAM, 0); sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = htons(atoi(argv[4]));
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, 4)) die(argv[4]);
     for (;;) { if ((sock = accept(ls, nullptr, nullptr)) < 0) die(argv[4]);
-      if (known()) break;
+      if (known(false)) break;
       close(sock); }
     close(ls); }
   setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);

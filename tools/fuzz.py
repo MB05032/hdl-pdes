@@ -710,13 +710,23 @@ def dies(d, j, modes, cycles, whole, merged):
             sys.exit("refused: the reset at time 0 closes a latch")
         sys.exit(f"refused: {e}" if "nobody reads" in str(e) else str(e))
     x, built = json.load(open(os.path.join(autosplit.out_dir(j["design"]), "kinds.json"))), []
-    one, a.apart = os.path.join(d, "recorded"), True     # (and by a program for each die)
+
+    def followed(why):
+        "All of it again, with resets that are signals like any other (see autosplit.cmd_run)."
+        print(f"{why}\nall dies once more, with exact_resets", flush=True)
+        json.dump(dict(json.load(open(cut)), exact_resets=True), open(cut, "w"))
+        return dies(d, j, modes, cycles, whole, merged)
+    if x["lax"] and r.random() < 0.5:
+        return followed("resets from other dies")        # (so does --apart)
+    one = os.path.join(d, "recorded")
     shutil.rmtree(one, ignore_errors=True)
     shutil.copytree(os.path.join(x["dir"], "rec_w"), one)
-    autosplit.cmd_dies(a)
-    if bad := boundary.differ(x["dir"], one, os.path.join(x["dir"], "rec_w")):
-        sys.exit(f"programs for single dies record something else: {', '.join(bad)}")
-    a.apart = False
+    if not x["lax"]:                                     # (and by a program for each die)
+        a.apart = True
+        autosplit.cmd_dies(a)
+        if bad := boundary.differ(x["dir"], one, os.path.join(x["dir"], "rec_w")):
+            sys.exit(f"programs for single dies record something else: {', '.join(bad)}")
+        a.apart = False
     for q, name in enumerate(x["names"]):
         autosplit.use_die(a, name)
         autosplit.prepare(a, "w")
@@ -746,6 +756,8 @@ def dies(d, j, modes, cycles, whole, merged):
             except SystemExit as e:              # (as in the automatic flow: resets are signals like any other then)
                 if not sp.laxreset:
                     raise
+                if x["lax"]:
+                    return followed(e)
                 print(f"{e}\nonce more, with exact_resets", flush=True)
                 json.dump(dict(json.load(open(f)), exact_resets=True), open(f, "w"))
         built.append(sp)

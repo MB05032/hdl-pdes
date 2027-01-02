@@ -144,7 +144,8 @@ class Bdd:
 
 
 def fresh(target, deps):
-    return os.path.exists(target) and all(os.path.getmtime(target) >= os.path.getmtime(d) for d in deps)
+    "Whether the file target was written after all of deps. (Files that are written within a few ms of each other can have the same time: then it is not known.)"
+    return os.path.exists(target) and all(os.path.getmtime(target) > os.path.getmtime(d) for d in deps)
 
 
 VERBOSE = bool(os.environ.get("HDLPDES_VERBOSE"))
@@ -561,8 +562,8 @@ def replicate(F, top, assign, fixed, dup=(), inner=(), played=()):
     glue logic. Unit instances in `dup` and the latches of clock gates are treated the same
     way (copied whole, with their state, into every partition that reads them: every copy
     sees the same inputs, so all hold the same state). The cells `inner` come from a die that
-    is taken apart: for the partitions `played` they stay where they are, and send what they
-    put out, as the die did in the recording. Returns the number of replicas."""
+    is taken apart: the partitions `played` get no copy of them, but what they put out, as the
+    die did in the recording. Returns the number of replicas."""
     sys.setrecursionlimit(1000000)
     mods = F["modules"]
     T = mods[top]
@@ -1623,17 +1624,25 @@ class Split:
                 if votes and cn not in placed:
                     assign[cn] = votes.most_common(1)[0][0]
         seq = {cn: assign[cn] for cn, c in top["cells"].items() if cn not in units and c["type"] in SEQ_TYPES}
-        # logic that a primary output follows goes with most of the state that it reads (replicate() leaves it in place). The partitions
-        # of a die that is taken apart count as one first, as they did in the recording
+        # logic that a primary output follows goes with most of the state that it reads (replicate() leaves it in place). If a die is taken
+        # apart it stays with the die that it was in in the recording: that one has all that it reads
         rec = boundary.Recording(self.play["from"]) if played else None
-        die = min(set(rec.parts) - set(played.values()), default=-1) if played else None
-        pos = {x for q in top["ports"].values() if q["direction"] == "output" for x in q["bits"] if isinstance(x, int)}
+        pos = {x: None for q in top["ports"].values() if q["direction"] == "output" for x in q["bits"] if isinstance(x, int)}
+        if played:
+            back, here = {p: q for q, p in rec.parts.items()}, {x: q for q, x in played.items()}       # (here: dies -> the partitions that play them)
+            pos.update((x, back.get(p)) for x, p in zip((x for pn, _ in vr.ports(design)[1] for x in top["ports"][pn]["bits"]), rec.po) if x in pos)
         # (and so does logic of this die that something outside of it reads: what the die puts out)
         mine = {cn for cn in top["cells"] if rec.inside(f"{cell_path(cn)}.")} if played else set()
         inner = {cn for cn in mine if cn not in units}
-        pos |= {x for cn in inner if cn not in seq for x in obits[cn] if any(r not in mine for r in rd_of.get(x, ()))}
+        for x in [x for cn in inner if cn not in seq for x in obits[cn] if any(r not in mine for r in rd_of.get(x, ()))]:
+            pos.setdefault(x, None)
+        some = min((q for q in assign.values() if q not in played), default=None)
         for cn in top["cells"]:
-            if cn in units or cn in seq or pos.isdisjoint(obits[cn]):
+            if cn in units or cn in seq or pos.keys().isdisjoint(obits[cn]):
+                continue
+            die = collections.Counter(q for q in map(pos.get, obits[cn]) if q is not None).most_common(1)
+            if die and die[0][0] in here:
+                assign[cn] = here[die[0][0]]
                 continue
             votes, seen, todo = collections.Counter(), {cn}, [cn]
             while todo:
@@ -1647,17 +1656,13 @@ class Split:
                     elif d not in seen:
                         seen.add(d)
                         todo.append(d)
-            if cn in inner:
-                votes = {q: n for q, n in votes.items() if q not in played}
-            elif votes and played:
-                of = collections.Counter()
-                for q, n in votes.items():
-                    of[played.get(q, die)] += n
-                w = min(of, key=lambda q: (-of[q], q))
-                votes = {q: n for q, n in votes.items() if played.get(q, die) == w}
+            if die or cn in inner:
+                votes = {q: n for q, n in votes.items() if q not in played} or {some if assign[cn] in played else assign[cn]: 1}
             if votes:
                 assign[cn] = min(votes, key=lambda q: (-votes[q], q))
         if self.replicate:
+            # (a clock maker of this die that is copied into its partitions: the others get what it puts out, unless they had a copy of it in the recording)
+            inner |= {cn for cn in dup if cn in units and assign[cn] not in played and cn not in rec.dup} if played else set()
             nrep = replicate(F, design, assign, set(units), set(dup), inner, played)
             if nrep:
                 self.notes.append(f"replicated {nrep} combinational glue cell(s) / duplicated unit(s) "
