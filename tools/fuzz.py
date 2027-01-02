@@ -712,7 +712,7 @@ def dies(d, j, modes, cycles, whole, merged):
     except SystemExit as e:
         if "the reset at time 0" in str(e):
             sys.exit("refused: the reset at time 0 closes a latch")
-        sys.exit(f"refused: {e}" if "nobody reads" in str(e) else str(e))
+        sys.exit(f"refused: {e}" if "nobody reads" in str(e) or "cannot be simulated apart" in str(e) else str(e))
     x, built = json.load(open(os.path.join(autosplit.out_dir(j["design"]), "kinds.json"))), []
 
     def followed(why):

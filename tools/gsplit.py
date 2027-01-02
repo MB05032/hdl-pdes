@@ -919,11 +919,14 @@ def of_ports(f):
 
 class Loop:
     """A looped-back clock of a partition (see Split._loops): its level, the cells and units that it clocks, its input port, the
-    input ports they take values from, and the clock ports of the registers that give latches their data which its registers close."""
+    input ports they take values from, and the clock ports of the registers that give latches their data which its registers close.
+    made: the sequential cells and units that make the clock, and the input ports that it follows at once; resets: those that do so
+    only through an asynchronous reset."""
 
     def __init__(self, level, cells, port, reads, shut):
         self.level, self.cells, self.port, self.reads, self.shut = level, cells, port, reads, shut
         self.src, self.loops = set(), set()              # sequential cells and units, and looped-back clocks, whose values they take
+        self.made, self.resets = (set(), set()), (set(), set())
 
 
 class Elaborated:
@@ -2131,7 +2134,7 @@ class Split:
                         dpins = [pn for pn in dpins if pn not in ck]
                     else:
                         skipp = {"CLK", "WR_CLK", "RD_CLK", "EN" if t in ("$dlatch", "$adlatch") else ""} | \
-                            set(self.ASYNC.get(t, []))
+                            (set() if self.exact_resets else set(self.ASYNC.get(t, [])))
                         dpins = [pn for pn, d in c.get("port_directions", {}).items()
                                  if d == "input" and pn not in skipp]
                     reads |= {pname(it[1]) for pn in dpins for y in con.get(pn, []) if isinstance(y, int)
@@ -2142,6 +2145,7 @@ class Split:
                         shut |= {pname(it[1]) for it in D if it[0] == "clk"}
                         reads |= {pname(it[1]) for it in D if it[0] == "in"}
                 L[key] = Loop(ph[0], set(clocked), lpi, reads, shut)
+                L[key].made, L[key].resets = self._makers(mn, M["ports"]["$lpo" + lpi[4:]]["bits"])
             # logic on derived clocks from other partitions also updates in a later eval, at its clock's phase
             ckp = self._ckports(mn)
             for P, q in M["ports"].items():
@@ -2217,7 +2221,9 @@ class Split:
         too late for that. Such a clock is not looped back (result: whether there are more of these now), so that Verilator
         runs its logic in the eval in which it changes, as often as it takes, like the monolithic model does. That
         is exact if neither this logic nor what exchanges values with it takes values from other partitions that may have changed
-        before in the same time step; otherwise the partitions which these come from have to be one with this one."""
+        before in the same time step; otherwise the partitions which these come from have to be one with this one. The clocks of
+        the registers that make such a clock are not looped back either: it would change with them, in a later eval than the
+        others of these clocks."""
         cyclic = {n for c in self.cycles if all(x[0] == c[0][0] and x[1].startswith("$lpo") for x in c) for n in c}
         nodes = cyclic | {(a, pn) for a, pn, b in self.mixedck if a == b and pn.startswith("$lpo")} | self.looptie
         for p in self.mods if self.loopkey and not self.cycles else ():
@@ -2233,20 +2239,25 @@ class Split:
             work = [d for d in level if d in L]
             while work:
                 d = work.pop()
-                x, bad, why = L[d], set(), "takes values that another partition can change in the same time step before"
+                x, bad, why = L[d], set(), "what it clocks takes values that another partition can change in the same time step before"
                 bad |= {n[0] for P in self._early_reads(p, x, level[d]) for n in self._insrc(p, P)}
+                other = {n[0] for X in ((x.made, x.resets) if self.exact_resets else (x.made,)) for P in X[1] for n in self._insrc(p, P)} - {p}
+                if other:
+                    bad, why = bad | other, "it follows values of another partition"
                 for k, y in L.items():
-                    if k not in level and (k in x.loops or d in y.loops or self._tied(x, level[d], y)):
+                    made = [y.cells & X[0] or y.port in X[1] for X in (x.made, x.resets)]
+                    if k not in level and (made[0] or made[1] and ("|ckin:" not in k or self.exact_resets) or
+                                           k in x.loops or d in y.loops or self._tied(x, level[d], y)):
                         if "|ckin:" in k:
                             bad |= {n[0] for n in self._insrc(p, y.port)}
-                            why = "exchanges values with logic on a derived clock from another partition"
+                            why = "what it clocks exchanges values with logic on a derived clock from another partition, or such logic makes it"
                         else:
                             level[k] = y.level
                             work.append(k)
                 if bad:
                     raise self._unsupported(f"partition {p}: a clock that changes at several levels of a time step (a clock multiplexer or gate whose control "
                                             "changes with the clock, or what is derived from its output) or that closes a latch in the moment in which its data "
-                                            f"changes; and what it clocks {why}", sorted({p} | bad))
+                                            f"changes; and {why}", sorted({p} | bad))
         self.noloop |= set(level)
         self.cyclic |= {a for a, _ in cyclic}
         return True
@@ -2350,40 +2361,42 @@ class Split:
         res = [({pname(it[1]) for it in E if it[0] == "clk" and it[3] > 0}, D) for E, D in self._latches(m).items()]
         return [(cks, D) for cks, D in res if cks]
 
+    def _makers(self, mn, nets):
+        """What nets of module mn follow through combinational logic and latches: (the registers, memories and units that they come
+        from, the input ports of mn), and the same for what reaches them only through an asynchronous pin of such a register."""
+        drv = self._modinfo(mn)[1]
+        res, seen, stack = ((set(), set()), (set(), set())), set(), [(x, False) for x in nets if isinstance(x, int)]
+        while stack:
+            x, r = stack.pop()
+            if (x, r) in seen or (x, False) in seen:
+                continue
+            seen.add((x, r))
+            items, kids = self._edges(mn, x, False, 1)
+            for it in items:
+                if it[0] in ("in", "rst"):
+                    res[r or it[0] == "rst"][1].add(pname(it[1]))
+                else:
+                    res[r][0].add(drv[x][0])
+            stack += [(y, r or q) for y, q in kids]
+        return res
+
     def _seqsrc(self, mn, cells):
         """Sequential cells and unit instances of module mn whose outputs reach the data
-        inputs of `cells` (flops, memories, unit instances) through combinational logic."""
-        M, drv, inbit = self._modinfo(mn)
-        out, seen, stk = set(), set(), []
+        inputs of `cells` (flops, memories, unit instances) through combinational logic, or reset registers that do."""
+        M, nets = self._modinfo(mn)[0], []
         for cn in cells:
             c = M["cells"][cn]
             t, con = c["type"], c["connections"]
             if t in self.post["modules"]:
                 ck = self._ckports(t)
-                stk += [x for pn, v in self.post["modules"][t]["ports"].items()
-                        if v["direction"] == "input" and pn not in ck for x in con.get(pn, [])]
+                nets += [x for pn, v in self.post["modules"][t]["ports"].items()
+                         if v["direction"] == "input" and pn not in ck for x in con.get(pn, [])]
             else:
-                sk = {"CLK", "WR_CLK", "RD_CLK"} | set(self.ASYNC.get(t, []))
-                stk += [x for pn, d in c.get("port_directions", {}).items() if d == "input" and pn not in sk
-                        for x in con.get(pn, [])]
-        while stk:
-            x = stk.pop()
-            if not isinstance(x, int) or x in seen or x not in drv:
-                continue
-            seen.add(x)
-            cn, opn = drv[x]
-            c = M["cells"][cn]
-            t, con = c["type"], c["connections"]
-            if t in self.post["modules"]:
-                sup = self._instsup(t, con, opn, x, 1)
-                if any(it[0] == "clk" for it in sup):
-                    out.add(cn)
-                stk += [y for it in sup if it[0] == "in" for y in pbits(con, it[1])]
-            elif t in SEQ_TYPES and t not in ("$dlatch", "$adlatch"):
-                out.add(cn)
-            else:
-                stk += [y for pn, d in c.get("port_directions", {}).items() if d == "input" for y in con[pn]]
-        return out
+                sk = {"CLK", "WR_CLK", "RD_CLK"}
+                nets += [x for pn, d in c.get("port_directions", {}).items() if d == "input" and pn not in sk
+                         for x in con.get(pn, [])]
+        (a, _), (b, _) = self._makers(mn, nets)
+        return a | b
 
     def _is_clockish(self, m, port, reset=True):
         "Input port `port` of partition module m carries a primary clock or the reset."
