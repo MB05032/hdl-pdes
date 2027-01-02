@@ -773,6 +773,11 @@ Third-party sources and licenses are listed in [designs/third_party/README.md](d
 OpenTitan, Rocket, the C910, the C906, the E906, OpenPiton, VeeR EH1, Vortex and BlackParrot are fetched by
 script and are not stored in this repository.
 
+## License
+
+The code and documentation of this project are under the [MIT License](LICENSE). Third-party designs, whether stored in
+`designs/third_party/` or fetched by script, keep their own licenses.
+
 ## Repository layout
 
 ```
