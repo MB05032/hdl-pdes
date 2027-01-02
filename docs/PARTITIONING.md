@@ -565,6 +565,11 @@ here, at unit level or in a candidate that the check then rejected. The others n
   gone. Now such inputs get an eval of their own. Registers on such a clock that need a value of the same moment from another
   partition are put together with it (random designs 3003 and 3008; 3009 for a divider that a data input resets). None of the real
   designs has inputs of this kind.
+- A data input can also reset registers. It changes right after a falling edge, and a partition that had just evaluated that edge took
+  the new value only with its next eval, the one for the rising edge. What samples the reset registers at that edge still saw their old
+  values. Now such a partition settles in between (`pinrst`, random design 404). Of the designs here only Earl Grey has such inputs, two
+  pins that reach the reset of the JTAG logic through the pin multiplexer. Its published split had been compared with Verilator, and was
+  right.
 - A clock that one module inverts and another one uses is falling-edge logic without a falling-edge flop. Its partition took
   the new data inputs together with the edge (`negclk`).
 - Partitions skip falling edges on which they have nothing to do. Verilator can fold a clock multiplexer into the
@@ -603,6 +608,12 @@ here, at unit level or in a candidate that the check then rejected. The others n
   real designs here assert resets only at the start.
 - With exact resets, the end of the reset counted as an event for every register that it resets, and held up clock edges
   (random design 524).
+- A divider that a register on another clock resets. Its output can then change at two moments of a time step, after its own clock and
+  after that register, but with exact resets only the first one counted, and the second edge came too late (random design 535). It is
+  now one of the clocks without a level of their own ([below](#splits-that-could-not-be-built-or-were-slower-than-they-had-to-be)).
+- What such a clock runs, Verilator updates in the same eval as the clock itself. So it must not read anything from another partition that
+  can have changed before in the time step. The check for that took the last moment in which a value changes. A register that first takes
+  a new value and is then reset in the same time step has two, and the first one was overlooked (random design 716).
 - Registers with a start value and no reset lost it when their module was flattened, and logic behind such a register in
   another partition had the result for zero at the first edge. The runtime now builds the partitions again until the values
   they exchange before the start agree (`corner`).
@@ -748,7 +759,8 @@ other documents are that much too favourable to the splits.
   says. The flow notices that when it measures the split, and settles on two partitions.
 - **The moment of the reset.** A simulation starts with all registers at zero, and the reset is asserted at time 0. A latch that
   this closes keeps something that was computed from these zeros. If its enable comes from another partition, it can hold
-  the value from after the reset instead, until it opens again. A run says when the reset has changed such an enable.
+  the value from after the reset instead, until it opens again. A run says when the reset has changed such an enable. It does not say so
+  if only the data of the latch come from another partition, where the same can happen (random designs 620 and, cut into dies, 101).
 - **A clock that is high before the start**, such as an inverted one. Whether it has a rising edge at time 0 depends on how Verilator
   simplified the logic in front of it, in the monolithic model as well as in a partition. A memory, which has no reset, can then be
   written at time 0 in one of them and not in the other (random design 5014).
@@ -757,6 +769,7 @@ other documents are that much too favourable to the splits.
   that clock, which still see the old values. In another partition they can see the cleared ones. And a divider that is cleared
   while it rises shows this edge to nobody. Only registers that the reset does not clear as well can notice the difference. One
   random design was wrong for this reason (3041). The run does not say so, only the comparison with Verilator does.
+- **At most 32 clock inputs**, divided clocks not counted. The tool refuses more at the start.
 - **Constants across a cut** are sent like any other value, before the first eval. If an asynchronous reset is always active,
   Verilator notices that in the whole design and applies it once at the start. A partition that gets this reset through a port waits
   for an edge that never comes. One bit of Earl Grey's JTAG logic, in an instruction register that nothing clocks, is therefore 0

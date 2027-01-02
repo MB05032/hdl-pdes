@@ -2140,10 +2140,9 @@ class Split:
 
     def _early_reads(self, p, x, lv):
         """The boundary inputs that logic behind looped-back clock x (a Loop) of partition p takes values from and that can change in a
-        time step before it updates, if that is one level after lv. (Primary inputs and the reset change after the eval of a
-        falling edge.)"""
-        return {P for P in x.reads if (self.mods[p], P) not in self.loopkey
-                and any(self.port_phase.get(sq, (0, 0)) < (lv + 1, 0) for sq in self._insrc(p, P))}
+        time step before it updates, if that is one level after lv (and perhaps once more later: a register whose reset comes from a
+        derived clock). (Primary inputs and the reset change after the eval of a falling edge.)"""
+        return {P for P in x.reads if (self.mods[p], P) not in self.loopkey and any(self.port_lmin.get(sq, 0) < lv + 1 for sq in self._insrc(p, P))}
 
     @staticmethod
     def _tied(x, lx, y):
@@ -3331,8 +3330,8 @@ class Split:
         return res
 
     def _cklevels(self, a, pn, _seen=None):
-        """Levels at which partition a's clock output pn can change, from its clock path
-        only (gates and buffers followed, asynchronous resets not, except data inputs with a level of their own; see _netsup)."""
+        """Levels at which partition a's clock output pn can change, from its clock path only (gates and buffers followed, see _netsup).
+        Asynchronous resets do not count, except data inputs with a level of their own and, with exact_resets, all but the design's."""
         memo = self.__dict__.setdefault("_cklmemo", {})
         if (a, pn) in memo:
             return memo[(a, pn)]
@@ -3347,10 +3346,12 @@ class Split:
                 if it[0] in ("in", "clk"):
                     dl = it[3] if it[0] == "clk" else 0
                     lv |= {L + dl for L in self._inlevels(a, it[1])}
-            for it in self._netsup(mod, self._galias(mod, x)[0], 1) if self.latein else ():
-                r = self._source(a, it[1])[0] if it[0] == "rst" else (None,)
-                if r[0] == "pi" and r[4] in self.latein:
+            for it in self._netsup(mod, self._galias(mod, x)[0], 1) if self.latein or self.exact_resets else ():
+                r = self._source(a, it[1])[0] if it[0] in ("rst", "in") else (None,)
+                if it[0] == "rst" and r[0] == "pi" and r[4] in self.latein:
                     lv.add(self.latein[r[4]])
+                elif self.exact_resets and it[0] in ("in", "clk") and r[0] != "reset":
+                    lv |= {L + (it[3] if it[0] == "clk" else 0) for L in self._inlevels(a, it[1])}
         memo[(a, pn)] = lv
         return lv
 

@@ -133,11 +133,13 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
 # data inputs that make clock edges (3003, 3008), or reset a divider (3009); a partition that reads a clock as data and has nothing else to do at
 # its falling edge (6111). Cut die by die: a clock maker copied into a die that did not have it in the recording (207), outputs that another die
 # put out in the recording (217), a recording without exact resets for a die that needs them (219); data inputs that reset registers half a cycle
-# before others sample them (404)
+# before others sample them (404); a divider that a register on another clock resets (535), and a memory on such a clock that reads a register of
+# another partition which is reset in the same time step, after its new value (716)
 RANDOM = ["5 11 13 19 20 31 34 36 40 41:51 1097", "43 48 50 53 58 --with mux", "28 37 39 --with open", "10 21 36 --with div,free",
           "329 350 502 510 524 --with div,free,open", "715 --with mux,icg,open,free,rst", "1223 --with div,free,open,mux,icg", "934 1097 --auto",
           "3003 3008 3009 --with pin,mux", "6111 --with srst,ckd,rst,div", "1:12 --dies", "207 217 219 --dies --with init,nest",
-          "301:306 --whole --with nest,icg,mux,div", "404 --with nest,twin,rst,init,pin,mux"]
+          "301:306 --whole --with nest,icg,mux,div", "404 --with nest,twin,rst,init,pin,mux",
+          "535 --with neg,rst,pin,mem,nest", "716 --with rst,clk2,div,sync"]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
     (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),
