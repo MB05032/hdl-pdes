@@ -13,6 +13,8 @@ in mid-run, or that the reset at time 0 closed a latch from another partition (t
   tools/fuzz.py [SEED|FROM:TO ...] [--cycles N] [--jobs J] [--keep] [--modes 0,1,3,5] [--only F,...] [--with F,...] [--without F,...]
   tools/fuzz.py --again DIR [--modes ...] [--cycles N]      the design and split in this directory once more, with everything it prints
   tools/fuzz.py --auto ...                                  tools/autosplit.py finds the split instead of chance (a quick search)
+  tools/fuzz.py --dies ...                                  the units are two to four dies, and each die is cut for itself (at random) while the others
+                                                            are played from a recording; in the end the programs of all dies run connected
 
 A design and its split that fail (or all, with --keep) stay in build/fuzz/SEED, with the messages in log.txt. A cut that the tools
 refuse (a combinational loop between partitions, say) counts as refused, not as a failure.
@@ -22,6 +24,7 @@ import collections
 import contextlib
 import concurrent.futures
 import copy
+import fcntl
 import gzip
 import io
 import json
@@ -603,16 +606,23 @@ def make(seed, a):
         call = r.choice((1, 10, None))                   # (how much a function costs, see regroup.CALL: a cheap one can be small)
     with gzip.open(os.path.join(d, "rates.json.gz"), "wt") as f:
         json.dump(tab, f)
+    if a.dies:
+        r = random.Random(f"dies {seed}")                # (of its own, too)
+        k = min(len(g.units), r.randint(2, 4))
+        part = [*range(k), *(r.randrange(k) for _ in g.units[k:])]
+        r.shuffle(part)
+        spec, ix = {"units": dict(zip(g.units, part)), "record": True, **{x: spec[x] for x in ("exact_resets",) if x in spec}}, range(k)
     json.dump(spec, open(os.path.join(d, "cut.json"), "w"))
-    json.dump({"design": g.name, "seed": seed, "parts": len(ix), "call": call, "features": [k for k, v in g.f.items() if v],
+    json.dump({"design": g.name, "seed": seed, "parts": len(ix), "dies": a.dies, "call": call, "features": [k for k, v in g.f.items() if v],
                "ratio": ",".join(f"{c}={v}" for c, v in g.ratio.items())}, open(os.path.join(d, "run.json"), "w"))
     return d
 
 
 def again(d, modes, cycles):
     """Builds and runs the split in directory d; the result as in one()."""
+    d = os.path.abspath(d)
     j = json.load(open(os.path.join(d, "run.json")))
-    os.environ.update(HDLPDES_DEFS=os.path.join(d, "defs"), HDLPDES_GATECHECK="1", HDLPDES_NBAGATE="1")
+    os.environ.update(HDLPDES_DEFS=os.path.join(d, "defs"), HDLPDES_GATECHECK="1", HDLPDES_NBAGATE="1", HDLPDES_MODELS=os.path.join(d, "models"))
     os.environ.setdefault("HDLPDES_CFLAGS", "-O0")
     os.environ.setdefault("HDLPDES_STALL", "20")
     if j.get("call"):
@@ -621,30 +631,50 @@ def again(d, modes, cycles):
     import autosplit                                     # (they read the environment)
     import gsplit
     import statecheck
-    cut = os.path.join(d, "cut.json")
-    spec = json.load(open(cut))
 
-    def merged(split, what):
-        "What split(cut) returns; partitions that cannot be apart become one, as in the automatic flow."
-        nonlocal spec
+    def merged(cut, split, what):
+        """What split(cut) returns; partitions that cannot be apart become one, as in the automatic flow (but dies that are played stay as they are)."""
         while True:
             try:
                 return split()
             except (autosplit.Together, gsplit.Unsupported) as e:
                 print(e, e.groups, flush=True)
-                new, _ = autosplit.together(spec, e.groups)
+                spec = json.load(open(cut))
+                dies = {int(q) for q in spec.get("play", {"parts": ()})["parts"]}
+                new, _ = autosplit.together(spec, [[q for q in g if q not in dies] for g in e.groups])
                 if new == spec:
                     sys.exit("refused: " + " ".join(str(e).split()) + f" ({what})")
-                of = {q: i for i, q in enumerate(sorted({q for x in ("units", "glue", "expand") for q in new.get(x, {}).values()}))}
+                of = {q: i for i, q in enumerate(sorted({q for x in ("units", "glue", "expand") for q in new.get(x, {}).values()} - dies) + sorted(dies))}
                 spec = dict(new, **{x: {u: of[q] for u, q in new[x].items()} for x in ("units", "glue", "expand") if x in new})
+                if dies:
+                    spec["play"] = dict(spec["play"], parts={str(of[int(q)]): x for q, x in spec["play"]["parts"].items()})
                 json.dump(spec, open(cut, "w"))
-    if (spec.get("expand") or any("." in u for u in spec["units"])) and "glue" not in spec:   # registers of flattened units: each goes somewhere
-        r, sp = random.Random(j["seed"]), merged(lambda: gsplit.Split(j["design"], "inst:" + cut), "before any register was assigned")
-        k, some = max(spec["units"].values()) + 1, r.choice((0.1, 0.5, 1.0))
-        spec["glue"] = {c: r.randrange(k) if r.random() < some else q for c, q in sorted(sp.glue_seq.items())}
-        json.dump(spec, open(cut, "w"))
-    sp = merged(lambda: autosplit.analyse(j["design"], cut, False), "inside one partition")
+
+    def whole(cut, r):
+        "The split of a spec; registers of flattened units each go somewhere (those of dies that are played are where they were)."
+        spec = json.load(open(cut))
+        others = lambda: {c: q for c, q in spec.get("glue", {}).items() if str(q) in spec.get("play", {"parts": ()})["parts"]}  # noqa: E731
+        if (spec.get("expand") or any("." in u for u in spec["units"])) and len(others()) == len(spec.get("glue", {})):
+            sp = merged(cut, lambda: gsplit.Split(j["design"], "inst:" + cut), "before any register was assigned")
+            spec = json.load(open(cut))
+            back = {p: q for q, p in sp.unit_of.items()}
+            k = 1 + max(q for x in ("units", "expand") for q in spec.get(x, {}).values() if str(q) not in spec.get("play", {"parts": ()})["parts"])
+            some = r.choice((0.1, 0.5, 1.0))
+            spec["glue"] = {**{c: r.randrange(k) if r.random() < some else back[p] for c, p in sorted(sp.glue_seq.items()) if p not in sp.played}, **others()}
+            json.dump(spec, open(cut, "w"))
+        return merged(cut, lambda: autosplit.analyse(j["design"], cut, False), "inside one partition")
+    if j.get("dies"):
+        return dies(d, j, modes, cycles, whole, merged)
+    sp = whole(os.path.join(d, "cut.json"), random.Random(j["seed"]))
     print(sp.describe(), flush=True)
+    equal(sp, j, modes, cycles)
+    print("EQUAL", sp.k)
+
+
+def equal(sp, j, modes, cycles):
+    "Ends the program if a split is wrong with one of the settings of the gate."
+    import gsplit
+    import statecheck
     for m in modes:
         os.environ["HDLPDES_NBAGATE"] = m
         print(f"gate {m}:", flush=True)
@@ -657,25 +687,108 @@ def again(d, modes, cycles):
         if not same or statecheck.compare(sp, cycles, 1, j["ratio"], 1) not in ([], ["(nothing compared)"]):
             # (what a latch holds that the reset closes at the very start: see Split._latch_inputs)
             sys.exit("refused: the reset at time 0 closes a latch" if "the reset at time 0" in out.getvalue() else f"gate {m}: wrong")
-    print("EQUAL", sp.k)
+
+
+def dies(d, j, modes, cycles, whole, merged):
+    """The partitions of the cut are dies. Recorded together, then each taken apart at random while the others are played, then all of them connected."""
+    import autosplit
+    import boundary
+    cut, r = os.path.join(d, "cut.json"), random.Random(f"dies {j['seed']} cut")
+    merged(cut, lambda: autosplit.analyse(j["design"], cut, False), "inside one die")
+    spec = json.load(open(cut))
+    of = collections.defaultdict(list)
+    for u, q in spec["units"].items():
+        of[q].append(u)
+    if len(of) < 2:
+        sys.exit("refused: all units have to be one die")
+    a = autosplit.options(["dies", j["design"], "--dies", ",".join("+".join(us) for us in of.values()), "--window", f"100:{cycles}", "--threads", "1", "--reps", "1"]
+                          + ["--clock-ratio", j["ratio"]] * bool(j["ratio"]) + ["--exact-resets"] * bool(spec.get("exact_resets")))
+    try:
+        autosplit.cmd_dies(a)
+    except SystemExit as e:
+        if "the reset at time 0" in str(e):
+            sys.exit("refused: the reset at time 0 closes a latch")
+        sys.exit(f"refused: {e}" if "nobody reads" in str(e) else str(e))
+    x, built = json.load(open(os.path.join(autosplit.out_dir(j["design"]), "kinds.json"))), []
+    one, a.apart = os.path.join(d, "recorded"), True     # (and by a program for each die)
+    shutil.rmtree(one, ignore_errors=True)
+    shutil.copytree(os.path.join(x["dir"], "rec_w"), one)
+    autosplit.cmd_dies(a)
+    if bad := boundary.differ(x["dir"], one, os.path.join(x["dir"], "rec_w")):
+        sys.exit(f"programs for single dies record something else: {', '.join(bad)}")
+    a.apart = False
+    for q, name in enumerate(x["names"]):
+        autosplit.use_die(a, name)
+        autosplit.prepare(a, "w")
+        base, k = x["spec"], r.randint(1, 3)
+        mine = {y: {u: r.randrange(k) for u, p in base.get(y, {}).items() if p == q} for y in ("units", "glue", "expand")}
+        flat = [u for u in mine["units"] if r.random() < 0.5 and u not in base.get("dup", ())]      # (see autosplit.cmd_units)
+        if set(flat) == set(mine["units"]):              # (the die keeps an instance)
+            flat = flat[1:]
+        for u in flat:
+            mine["expand"][u] = mine["units"].pop(u)
+        ix = {p: i for i, p in enumerate(sorted(set((mine["units"] or mine["expand"]).values())))}      # (every partition keeps an instance, if there are some)
+        k, mine = len(ix), {y: {u: ix.get(p, 0) for u, p in v.items()} for y, v in mine.items()}
+        del mine["glue"]
+        spec = {y: v for y, v in mine.items() if v}
+        autosplit.others(j["design"], spec, k, False)
+        for y in "exact_resets",:
+            if base.get(y):
+                spec[y] = base[y]
+        f = os.path.join(autosplit.out_dir(j["design"]), f"{name}_cut.json")
+        json.dump(spec, open(f, "w"))
+        while True:
+            sp = whole(f, r)
+            print(sp.describe(), flush=True)
+            try:
+                equal(sp, j, modes, cycles)
+                break
+            except SystemExit as e:              # (as in the automatic flow: resets are signals like any other then)
+                if not sp.laxreset:
+                    raise
+                print(f"{e}\nonce more, with exact_resets", flush=True)
+                json.dump(dict(json.load(open(f)), exact_resets=True), open(f, "w"))
+        built.append(sp)
+        sp.exe = sp.build()
+    autosplit.use_die(a, None)
+    autosplit.linked(a, x, built)
+    for m, po in zip(modes * 2, "+-" * len(modes)):
+        autosplit.together_(a, built, cycles, {"HDLPDES_PLAY": os.path.join(x["dir"], "rec_w"), "HDLPDES_SUM": "1", "HDLPDES_NBAGATE": m}, po)
+    # (and what these record is what the whole dies do)
+    autosplit.recorded_apart(a, x, built, "w", one)
+    autosplit.together_(a, [autosplit.undivided(a, x, q) for q in range(len(built))], cycles, {"HDLPDES_PLAY": one, "HDLPDES_SUM": "1"}, "+")
+    print("EQUAL", sum(map(autosplit.live, built)), "partitions of", len(built), "dies")
 
 
 def auto(d, j, cycles):
     """The command that partitions the design in directory d automatically."""
+    of = collections.defaultdict(list)
+    for u, q in json.load(open(os.path.join(d, "cut.json")))["units"].items() if j.get("dies") else ():
+        of[q].append(u)
     return [sys.executable, os.path.join(ROOT, "tools", "autosplit.py"), "run", j["design"], "--window", f"100:{cycles}", "--clock-ratio", j["ratio"],
-            "--parts", str(2 + j["seed"] % 3), "--rounds", "1", "--effort", "4", "--top", "1", "--reps", "1", "--windows", "4", "--threads", "1"]
+            "--parts", str(2 + j["seed"] % 3), "--rounds", "1", "--effort", "4", "--top", "1", "--reps", "1", "--windows", "4", "--threads", "1",
+            *(["--dies", ",".join("+".join(us) for _, us in sorted(of.items()))] if of else [])]
 
 
 def one(seed, a):
+    "What check() returns. Another run with the same seed uses the same directories: one after the other."
+    os.makedirs(os.path.join(ROOT, "build", "fuzz"), exist_ok=True)
+    with open(os.path.join(ROOT, "build", "fuzz", f"{seed}.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return check(seed, a)
+
+
+def check(seed, a):
     """(seed, "EQUAL k" (partitions in the end), "refused: why" or what went wrong, number of partitions in the cut, features)"""
     d = make(seed, a)
     j = json.load(open(os.path.join(d, "run.json")))
     cmd, env = [sys.executable, os.path.abspath(__file__), "--again", d, "--modes", ",".join(a.modes), "--cycles", str(a.cycles)], dict(os.environ)
     if a.auto:
         cmd = auto(d, j, a.cycles)
-        env.update({"HDLPDES_DEFS": os.path.join(d, "defs"), "HDLPDES_CFLAGS": "-O0", "HDLPDES_STALL": "20", "HDLPDES_CALL": str(j["call"] or "")})
+        env.update({"HDLPDES_DEFS": os.path.join(d, "defs"), "HDLPDES_CFLAGS": "-O0", "HDLPDES_STALL": "20", "HDLPDES_CALL": str(j["call"] or ""),
+                    "HDLPDES_MODELS": os.path.join(d, "models")})
         env = {k: v for k, v in env.items() if v or k != "HDLPDES_CALL"}
-        print(" ".join([f"{k}={env[k]}" for k in ("HDLPDES_DEFS", "HDLPDES_CFLAGS", "HDLPDES_CALL") if k in env] + cmd), file=open(os.path.join(d, "cmd"), "w"))
+        print(" ".join([f"{k}={env[k]}" for k in ("HDLPDES_DEFS", "HDLPDES_CFLAGS", "HDLPDES_CALL", "HDLPDES_MODELS") if k in env] + cmd), file=open(os.path.join(d, "cmd"), "w"))
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, env=env)
         out = p.stdout + p.stderr
@@ -686,9 +799,11 @@ def one(seed, a):
     if p and not p.returncode:                    # (notes of the build, on stderr, come after the result here)
         last = next((x for x in reversed(p.stdout.splitlines()) if x.startswith("EQUAL ")), last)
     what = last if p and not p.returncode and last.startswith("EQUAL ") else last[:250] if last.startswith("refused: ") else ""
-    if a.auto and p and not p.returncode and any("monolithic" in x and "MATCH" in x and "MISMATCH" not in x for x in lines) and any("all equal" in x for x in lines):
+    if a.auto and a.dies and p and not p.returncode and any(": the same as in the recording" in x for x in lines):
+        what = "EQUAL " + (re.findall(r"one for each die, (\d+) partitions", out) or ["?"])[-1]
+    elif a.auto and p and not p.returncode and any("monolithic" in x and "MATCH" in x and "MISMATCH" not in x for x in lines) and any("all equal" in x for x in lines):
         what = "EQUAL " + (re.findall(r"unit-level split of (\d+) partitions", out) or ["?"])[-1]
-    elif a.auto and p and (last.endswith("(inside one unit)") or "after the reset at time 0" in last):
+    elif a.auto and p and (last.endswith(("(inside one unit)", "these dies cannot be simulated apart")) or "after the reset at time 0" in last or "nobody reads" in last):
         what = f"refused: {last}"[:250]
     if not what:
         why = [ln for ln in lines if re.search(r"mismatch|DIFFER|differ|publish|should be|rror|failed|waits|wrong|not match", ln)] or lines[-1:]
@@ -718,6 +833,7 @@ def main():
     ap.add_argument("--dir", default=os.path.join(ROOT, "build", "fuzz"))
     ap.add_argument("--again")
     ap.add_argument("--auto", action="store_true")
+    ap.add_argument("--dies", action="store_true")
     a = ap.parse_args()
     a.modes = a.modes.split(",")
     if a.again:

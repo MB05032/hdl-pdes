@@ -10,16 +10,19 @@ of the generic splits at the end as well. With --gated the generic splits are bu
 change-gated (tools/nbagate.py): as they normally run (HDLPDES_NBAGATE=1), and with a gate
 that changes its mode every few evals (5) and is checked after every eval (HDLPDES_GATECHECK).
 
---random runs tools/fuzz.py: random designs, cut at random, with all settings of the gate. And it groups random statements.
+--random runs tools/fuzz.py: random designs, cut at random, with all settings of the gate, some of them as several dies that are
+cut one by one. And it groups random statements.
 
 --auto partitions small designs automatically (tools/autosplit.py run: trace, search, build,
-measure) and compares the results with monolithic Verilator.
+measure) and compares the results with monolithic Verilator. Two of them die by die: the programs of the dies also run with TCP
+between them, and with recordings that are damaged, and one design is never in one program until the end.
 
 The cases of --split and --random run side by side, one per CPU (--jobs N: N of them), so any number of CPUs will do. The sweep
 is a test of src/ and the netlists. It takes all CPUs for itself, and is left out if it has passed with the same binary, netlists
 and configurations before (--sweep runs it anyway). --only RE: the cases whose name matches, without the sweep."""
 import collections
 import concurrent.futures
+import contextlib
 import hashlib
 import inspect
 import itertools
@@ -27,11 +30,13 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import types
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "build", "hdlpdes")
@@ -123,7 +128,7 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
 # its falling edge (6111)
 RANDOM = ["5 11 13 19 20 31 34 36 40 41:51 1097", "43 48 50 53 58 --with mux", "28 37 39 --with open", "10 21 36 --with div,free",
           "329 350 502 510 524 --with div,free,open", "715 --with mux,icg,open,free,rst", "1223 --with div,free,open,mux,icg", "934 1097 --auto",
-          "3003 3008 3009 --with pin,mux", "6111 --with srst,ckd,rst,div"]
+          "3003 3008 3009 --with pin,mux", "6111 --with srst,ckd,rst,div", "1:12 --dies"]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
     (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),
@@ -314,6 +319,101 @@ def auto(d, w, r, k):
                                       "--reps", "1", *(["--clock-ratio", r] if r else [])))
 
 
+def dies(d, names, w, r, k):
+    """Die by die: every kind of die is cut while the others are played from a recording, then the programs of all dies run connected, and all
+    dies in one program."""
+    opts = ["--window", w, "--parts", k, "--tag", "_test", "--reps", "1", *(["--clock-ratio", r] if r else [])]
+    out = tool("autosplit.py", "run", d, "--dies", names, "--rounds", "1", "--effort", "10", "--top", "1", *opts)
+    want = ("equal to monolithic Verilator", "vs the recording", "registers and memories compared", ": the same as in the recording")
+    found = [next((ln for ln in out.stdout.splitlines() if x in ln), None) for x in want]
+    res = [(out.returncode == 0 and ln is not None and ("vs the" not in ln or "MATCH" in ln) and ("compared" not in ln or "all equal" in ln),
+            f"dies   {ln or d + ': nothing ' + x + ': ' + str((out.stdout + out.stderr).strip().splitlines()[-1:])}") for x, ln in zip(want, found)]
+    return res + compared("dies  ", d, tool("autosplit.py", "join", d, *opts)) if out.returncode == 0 else res
+
+
+def die_runs(d):
+    """({name of a die: directory of its split}, the directory of the recordings) after dies()."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import autosplit
+    x = json.load(open(os.path.join(autosplit.out_dir(d), "kinds.json")))
+    return {n: os.path.join(ROOT, "build", "gsplit", d, f"{n}_best_test_inst{autosplit.vr.vtag()}_gated") for n in x["names"]}, os.path.join(x["dir"], "rec_w")
+
+
+def damaged(d, cycles):
+    """A bit that is wrong in a recording, of what a die gets or of what it sends, is noticed by the run that plays it; so are another seed
+    and clocks with other ratios."""
+    (name, split), rec = next(iter(die_runs(d)[0].items())), die_runs(d)[1]
+    links, res = json.load(open(os.path.join(split, "links.json"))), []
+
+    def code(play, seed="1", *ratios):
+        return subprocess.run([os.path.join(split, "Vsplit"), str(cycles), seed, "+", "1", *ratios], capture_output=True, env=dict(os.environ, HDLPDES_PLAY=play)).returncode
+    with tempfile.TemporaryDirectory() as td:
+        for what, k in ("gets", "needs"), ("sends", "gives"):
+            bad, (ci, runs) = shutil.copytree(rec, os.path.join(td, what)), next(iter(links[k].items()))
+            bit = sum(runs[-1]) - 1              # (the last one of a link says that there is something: it matters)
+            with open(os.path.join(bad, ci), "r+b") as f:
+                f.seek(8 * (2 + bit // 64) * 20 + 8 + bit // 8)                  # (the 21st message, if they have as many words as that)
+                x = f.read(1)
+                f.seek(-1, 1)
+                f.write(bytes([x[0] ^ 1 << bit % 8]))
+            res.append((code(bad) == 5, f"dies   {d} {name}: a wrong bit in the recording of what it {what}"))
+        res += [(code(rec) == 0, f"dies   {d} {name}: the recording as it was"), (code(rec, "2") == 2, f"dies   {d} {name}: a recording with another seed is refused"),
+                (code(rec, "1", "3") == 2, f"dies   {d} {name}: a recording with other clocks is refused")]
+    return res
+
+
+@contextlib.contextmanager
+def far():
+    "Two hosts that are this computer, for tools/connect.py: with a shell instead of ssh. They have their own rings, and TCP between them."
+    with tempfile.TemporaryDirectory() as td:
+        sh = os.path.join(td, "rsh")
+        with open(sh, "w") as f:
+            f.write('#!/bin/sh\nshift\nexec sh -c "$*"\n')
+        os.chmod(sh, 0o755)
+        with mock.patch.dict(os.environ, HDLPDES_RSH=sh, HDLPDES_CPUS="0"):      # (neither of the two has the CPUs for itself)
+            yield ["localhost", "127.0.0.1"]
+
+
+def relayed(d, cycles):
+    """The programs of two dies as on two computers. If one of them fails, everything ends."""
+    splits, rec = die_runs(d)
+    import connect
+    res, left = [], lambda: len([x for x in os.listdir("/dev/shm") if x.startswith("hdlpdes.")])  # noqa: E731
+    with far() as hosts:
+        n = left()
+        dies = [{"cmd": [os.path.join(x, "Vsplit"), str(cycles), "1", "+", "2"], "threads": 2, **{k: list(v) for k, v in json.load(open(os.path.join(x, "links.json"))).items()
+                                                                                                if k in ("gives", "needs")}} for x in splits.values()]
+        for what, env, want in (("the same as in the recording", {}, None), ("one of them stops, and so do all", {"HDLPDES_PLAY": "/dev/null"}, 2)):
+            try:
+                connect.run(dies, {"HDLPDES_PLAY": rec, "HDLPDES_SUM": "1", "HDLPDES_NBAGATE": "1", **env}, hosts)
+                got = None
+            except connect.Failed as e:
+                got = e.code
+            res.append((got == want and left() == n, f"dies   {d}: two programs with TCP between them, {cycles} cycles: {what}" + f" (ended with {got})" * (got != want)))
+    return res
+
+
+def apart(d, names, w, k):
+    """Die by die without a program that has all dies, each on a computer of its own, where it is cut. Then these programs record more cycles. Nothing of
+    that is compared with monolithic Verilator: this is done here, with all dies in one program."""
+    opts = ["--parts", k, "--tag", "_test", "--reps", "1", "--dies", names]
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import autosplit
+    shutil.rmtree(autosplit.out_dir(d))          # (from the start: it finds out by itself that the dies reset each other)
+    res, longer = [], f"{w}0"
+    with far() as hosts:
+        for cmd, want in ((["run", d, "--window", w, "--apart", "--rounds", "1", "--effort", "10", "--top", "1"],
+                           ("resets are signals like any other", "programs and not compared with monolithic Verilator", "@localhost: ", "@127.0.0.1: ", "on 2 computers")),
+                          (["dies", d, "--window", longer, "--recut"], (f"{longer.split(':')[1]} cycles recorded",)),
+                          (["connect", d, "--window", longer], (f"{longer.split(':')[1]} cycles: the same as in the recording",))):
+            out = tool("autosplit.py", *cmd, *opts, "--hosts", ",".join(hosts))
+            res += [(out.returncode == 0 and ln is not None, f"dies   {d}: {ln or 'nothing ' + x + ': ' + str((out.stdout + out.stderr).strip().splitlines()[-1:])}")
+                    for x in want for ln in [next((ln for ln in out.stdout.splitlines() if x in ln), None)]]
+            if out.returncode:
+                return res
+    return res + compared("dies  ", d, tool("autosplit.py", "join", d, "--window", longer, *opts))
+
+
 def cases():
     """[(name, what it shares its build directories with, function that returns [(ok, line)])]"""
     C = []
@@ -330,7 +430,7 @@ def cases():
         k = next((i for i, x in enumerate(a) if x.startswith("--")), len(a))
         for x in a[:k]:
             lo, _, hi = x.partition(":")
-            C += [(f"random {n} {' '.join(a[k:])}", f"fz{n}", lambda n=n, m=a[k:]: fuzz(n, m)) for n in range(int(lo), int(hi or lo) + 1)]
+            C += [(f"random {n} {' '.join(a[k:])}".strip(), f"fz{n}", lambda n=n, m=a[k:]: fuzz(n, m)) for n in range(int(lo), int(hi or lo) + 1)]
     return C
 
 
@@ -372,6 +472,11 @@ def main():
     fails += side_by_side([c for c in cases() if re.search(only, c[0])], int(option("--jobs", len(os.sched_getaffinity(0)))))
     for c in AUTO if "--auto" in sys.argv else ():       # (one after the other: they measure, and use all CPUs themselves)
         for ok, line in auto(*c) if re.search(only, f"auto {c[0]}") else ():
+            fails += not ok
+            print(f"{'PASS' if ok else 'FAIL'}  {line}", flush=True)
+    for run in (lambda: dies("mdsoc_2x2", "die0,die1", "2000:12000", "", "2"), lambda: damaged("mdsoc_2x2", 12000), lambda: relayed("mdsoc_2x2", 12000),
+                lambda: apart("softrst", "a+mon,b+ctl", "500:6500", "2")) if "--auto" in sys.argv and re.search(only, "auto dies") else ():
+        for ok, line in run():
             fails += not ok
             print(f"{'PASS' if ok else 'FAIL'}  {line}", flush=True)
     print(f"\n{fails} failure(s)")

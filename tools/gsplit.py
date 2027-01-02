@@ -95,6 +95,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verilator_ref as vr  # noqa: E402
+import boundary  # noqa: E402
 import cut  # noqa: E402
 import icogate  # noqa: E402
 import nbagate  # noqa: E402
@@ -102,6 +103,8 @@ import rtlil  # noqa: E402
 
 ROOT = vr.ROOT
 BUILD = os.path.join(ROOT, "build", "gsplit")
+MODELS = os.path.abspath(os.environ.get("HDLPDES_MODELS") or os.path.join(os.path.dirname(BUILD), "models"))     # compiled partition models, by what they are made of (see Split.build)
+ME = f"{os.uname().nodename}.{os.getpid()}"       # (for names of files that are not complete yet: nobody else uses them, on another computer neither)
 VINC = vr.vinfo()[1]
 CFLAGS = vr.CFLAGS
 SEQ = {"$dff": ("Q", "CLK", "CLK_POLARITY")}
@@ -212,7 +215,7 @@ def library(cflags):
         d = os.path.join(ROOT, "build", "vlrt", h.hexdigest()[:12])
         src = ("verilated.cpp", "verilated_threads.cpp")
         if not os.path.exists(d):
-            t = f"{d}.{os.getpid()}"
+            t = f"{d}.{ME}"
             os.makedirs(t)
             try:
                 open(os.path.join(t, "runtime.h"), "w").write("\n".join(HEADERS) + "\n")
@@ -273,7 +276,7 @@ def hierarchy(design, contents=()):
         Elaborated.last = None                   # (the memory)
         # (under names of its own, and in this order: neither an interrupted run nor a second one beside this may leave the result of
         # one script with the text of another)
-        t = f"{hj}.{os.getpid()}"
+        t = f"{hj}.{ME}"
         try:
             open(t + ".ys", "w").write(script.replace(hj + ".tmp", t))
             sh(["yosys", "-q", "-s", t + ".ys"])
@@ -459,12 +462,13 @@ SEQ_TYPES = {"$dff", "$dffe", "$sdff", "$sdffe", "$sdffce", "$adff", "$adffe", "
 CONTROL = {"CLK", "ARST", "SRST", "SET", "CLR", "RD_CLK", "RD_ARST", "RD_SRST", "WR_CLK"}
 
 
-def settle(cells, units, assign, drv_of, ibits):
+def settle(cells, units, assign, drv_of, ibits, no=(), more=()):
     """Adds to assign the partitions of the flip-flops, latches and memories between the units that have none yet: each goes where
     it leaves the fewest bits to send. A bit that it reads (through logic) counts twice, because it would be sent as a result of
     logic, late in the cycle; if several of them read it, each has its share. A bit of its own counts for every partition that
-    reads it. Those without a connection to a placed unit are left out."""
-    seq = {cn for cn, c in cells.items() if cn not in units and c["type"] in SEQ_TYPES}
+    reads it. Those without a connection to a placed unit are left out. no: partitions that get nothing; more: units to be placed
+    in the same way."""
+    seq = {cn for cn, c in cells.items() if cn not in units and c["type"] in SEQ_TYPES} | set(more)
     todo = [cn for cn in cells if cn in seq and cn not in assign]
     if not todo:
         return
@@ -504,7 +508,10 @@ def settle(cells, units, assign, drv_of, ibits):
                 v[assign[d]] += 2 / shared[x]
         for rd in readers[cn].values():
             v.update({assign[r] for r in rd if r in assign})
-        return v, sum(v.values()) / max(n, 1e-9)
+        known = sum(v.values()) / max(n, 1e-9)
+        for q in no:
+            v.pop(q, None)
+        return v, known if v else 0.0
 
     def best(v):
         return min(v, key=lambda q: (-round(v[q], 6), q))
@@ -546,14 +553,16 @@ def gate_latches(F, top, fixed):
     return {cn for cn in la if any(x in ck for x in F["modules"][top]["cells"][cn]["connections"]["Q"])}
 
 
-def replicate(F, top, assign, fixed, dup=()):
+def replicate(F, top, assign, fixed, dup=(), inner=(), played=()):
     """Cut only at registers: every combinational glue cell moves to the partitions of
     the registers / memories / unit instances its outputs reach through combinational
     logic, and is replicated (RepCut-style) when they lie in several partitions. Then
     no partition passes a value combinationally from one boundary to another through
     glue logic. Unit instances in `dup` and the latches of clock gates are treated the same
     way (copied whole, with their state, into every partition that reads them: every copy
-    sees the same inputs, so all hold the same state). Returns the number of replicas."""
+    sees the same inputs, so all hold the same state). The cells `inner` come from a die that
+    is taken apart: for the partitions `played` they stay where they are, and send what they
+    put out, as the die did in the recording. Returns the number of replicas."""
     sys.setrecursionlimit(1000000)
     mods = F["modules"]
     T = mods[top]
@@ -635,6 +644,8 @@ def replicate(F, top, assign, fixed, dup=()):
                     for r in succ[w]:
                         if r in S:
                             out |= S[r]
+                if played and any(w in inner for w in comp):
+                    out = {q for q in out if q not in played} or {assign[w] for w in comp}
                 for w in comp:
                     S[w] = out
             if work:
@@ -912,8 +923,9 @@ class Split:
         self.design, self.mode, self.replicate, self.expand_comb = design, mode, replicate, expand_comb
         self.seed = seed or os.environ.get("HDLPDES_SEED_FROM")
         self.trace = trace                       # record every eval (tools/autosplit.py)
-        self.exact_resets = EXACT_RESETS
+        self.exact_resets, self.whole = EXACT_RESETS, False
         self.ungated, self.built_in = [], []
+        self.records, self.play, self.played = False, None, {}     # see boundary.py
         self.dup_max = dup_max
         self.notes = []
         if spec.endswith(".json") and ":" not in spec:
@@ -949,7 +961,11 @@ class Split:
         flip-flops and memories of flattened instances (net[i]: the one whose lowest bit is bit i of the net), "expand" {instance: partition} flattens further instances,
         "dup" [instance] copies clock-making instances into every partition that uses them, "rates" FILE (relative to
         the spec) says how often the signals change, for the change gate (see _rates), "ungated" [partition]: these do without
-        the gate's code (see NBAGATE), "exact_resets" true: see _trace."""
+        the gate's code (see NBAGATE), "exact_resets" true: see _trace.
+        "record" true: a run can record what crosses the cuts (HDLPDES_RECORD=DIR). "play" {"from": the build directory of such a split,
+        "parts": {partition: the partition in the spec of that split}}: these are not simulated, but send what they sent in the recording
+        HDLPDES_PLAY=DIR (default: the directory rec in "from"). They have to hold the same as there. See boundary.py.
+        "whole" true (always with "play"): a unit stays one if other instances of its module are opened. Otherwise all of them are."""
         if spec.startswith("ipart:"):
             algo, _, k = spec[6:].rpartition(":")
             spec = "inst:" + ipart_partition(design, algo, int(k))
@@ -959,6 +975,10 @@ class Split:
         self.la_decl = sj.get("lookahead", [])
         self.exact_resets |= bool(sj.get("exact_resets"))
         self.ungated = sj.get("ungated", [])     # (in the numbers of the spec)
+        self.records, self.play = bool(sj.get("record")), sj.get("play")
+        if self.play:
+            self.play = dict(self.play, **{"from": os.path.join(os.path.dirname(os.path.abspath(f)), self.play["from"])})
+        self.whole = bool(sj.get("whole") or self.play)
         self.ratefile = os.path.join(os.path.dirname(os.path.abspath(f)), sj["rates"]) if sj.get("rates") else None
         self.glue_spec = {P: int(q) for P, q in sj.get("glue", {}).items()}
         tag = tag or re.sub(r"[^A-Za-z0-9_]+", "_", os.path.basename(f).replace(".json", ""))
@@ -1155,6 +1175,9 @@ class Split:
                                  f"instance(s), duplicated {len(dup)} instance(s), kept {len(keep)} "
                                  f"({rounds} round(s))" + (f"; kept: {', '.join(sorted(keep)[:4])}" if keep else ""))
         self.expanded, self.duplicated, self.kept, self.expand_all = expand, dup | cd, keep, expand_all
+        if self.play:
+            of = boundary.Recording(self.play["from"]).parts
+            self.played = {self.unit_of[int(q)]: of[x] for q, x in self.play["parts"].items() if int(q) in self.unit_of}
 
     def _finish(self, F, single, split):
         """Cut the design F (it is used up), whose cells have the names of their partitions, and find out what crosses the
@@ -1228,14 +1251,14 @@ class Split:
             E.loose = loose_outputs(E.mods)
         return E
 
-    def _flatten(self, unit_types, unread):
-        """The design as one module, by Yosys, and next to it the modules of the units: ({"modules"}, see loose_outputs). unread:
+    def _flatten(self, H, unit_types, unread):
+        """The design H as one module, by Yosys, and next to it the modules of the units: ({"modules"}, see loose_outputs). unread:
         instances that have to stay, [(module, cell)].
 
         A module of a unit is the same in every round, as long as the same units are in it: nothing outside has to do with it. So
         it goes through Yosys once, and after that only has its ports there. In a chip, all but one or two of 100 MB are in them."""
         E = self._elaborate()
-        H, flat = E.mods, E.flat
+        flat = E.flat
         fj, tj, kj, ys = (os.path.join(self.dir, x) for x in ("flat.json", "top.json", "keep.il", "flat.ys"))
 
         def below(m):
@@ -1246,7 +1269,7 @@ class Split:
         def on(t):
             return below(t) & unit_types, {x for x in unread if x[0] in below(t)}
         mods = {t: flat[t][1] for t in unit_types if t in flat and flat[t][0] == on(t)}
-        key = (frozenset(unit_types), frozenset(unread))
+        key = (frozenset(unit_types), frozenset(unread), tuple(c["type"] for c in H[self.design]["cells"].values()))
         if getattr(self, "flatkey", None) == key:        # (a later round often flattens the same instances)
             F = rtlil.load(tj)
             F["modules"].update(mods)
@@ -1297,7 +1320,7 @@ class Split:
         seen = set()
         forced = set()
         while True:
-            units, glue = {}, set()
+            units, glue, opened = {}, set(), collections.defaultdict(dict)
 
             def walk(m, prefix, inh):
                 for cn, c in H[m]["cells"].items():
@@ -1308,12 +1331,13 @@ class Split:
                     q = spec.get(P, inh)
                     if P in anc or c["type"] in forced:
                         glue.add(c["type"])
+                        opened[prefix][cn] = c["type"]
                         walk(c["type"], P + ".", q)
                     else:
                         units[P] = (c["type"], q)
             walk(design, "", None)
             bad = {t for t, _ in units.values()} & glue
-            if not bad:
+            if not bad or self.whole:
                 break
             forced |= bad
         missing = [P for P in spec if P not in seen]
@@ -1325,7 +1349,25 @@ class Split:
         self._contents(H, {design} | glue)
         H = None                                 # (the memory)
         H = self._elaborate().mods
+        if bad:
+            H = self._apart(H, opened, bad)
         return self._place(H, units, {}, None, glue_hint=expand, dup=dup)
+
+    def _apart(self, H, opened, bad):
+        """The modules H of the design if instances of the modules `bad` are opened in one place and units in another. The opened ones get
+        modules of their own, and so does whatever contains them ({path of an opened instance, with a dot: {cell: module of an opened one}})."""
+        H = dict(H)
+
+        def module(t, prefix):
+            new = {cn: x for cn, u in opened.get(prefix, {}).items() for x in [module(u, f"{prefix}{cn}.")] if x != u}
+            if not new and t not in bad:
+                return t
+            # (the same name if the same is opened in it)
+            x = f"{t}$open{hashlib.sha1(json.dumps(sorted(new.items())).encode()).hexdigest()[:8]}" if prefix else t
+            H[x] = {**H[t], "cells": {cn: {**c, "type": new[cn]} if cn in new else c for cn, c in H[t]["cells"].items()}}
+            return x
+        module(self.design, "")
+        return H
 
     def _contents(self, H, types):
         """Of the modules that a split takes apart (types), it has the netlist, and in that what their memories had read from files when the
@@ -1452,7 +1494,7 @@ class Split:
         unread = getattr(self, "unread", set()) & set(units)
         while True:
             F = top = None
-            F, n = self._flatten(unit_types, {instance(design, P) for P in unread})
+            F, n = self._flatten(H, unit_types, {instance(design, P) for P in unread})
             top = F["modules"][design]
             missing = {P for P in units if P not in top["cells"]}
             if missing <= unread:
@@ -1485,6 +1527,8 @@ class Split:
             return c.get("port_directions", {})
         assign, obits, ibits = {}, {}, {}
         glue_spec = getattr(self, "glue_spec", {})
+        # partitions that are played hold what the spec says, and nothing else (else they would need what the recording does not have)
+        played = {int(q): int(x) for q, x in self.play["parts"].items()} if self.play else {}
         home = collections.defaultdict(set)      # instances whose flip-flops lie in several partitions have none themselves
         self.glue_name, placed = net_names(top, units), {}
         for k, q in glue_spec.items():
@@ -1532,8 +1576,8 @@ class Split:
             # instance flow: state cells go to a partition that they exchange many bits with, and every
             # other unplaced cell joins its nearest placed neighbour
             # (breadth first from the named units, through glue and unnamed units)
-            settle(top["cells"], units, assign, drv_of, ibits)
-            frontier = collections.deque(assign)
+            settle(top["cells"], units, assign, drv_of, ibits, played, [cn for cn in units if cn not in assign] if self.records else ())
+            frontier = collections.deque(cn for cn, q in assign.items() if q not in played)
             while frontier:
                 cn = frontier.popleft()
                 for x in obits[cn] + ibits[cn]:
@@ -1543,7 +1587,7 @@ class Split:
                             frontier.append(nb)
             if not assign:
                 sys.exit("partition names no instance")
-            first = collections.Counter(assign.values()).most_common(1)[0][0]
+            first = collections.Counter(q for q in assign.values() if q not in played).most_common(1)[0][0]
             glue_part = lambda cn: first  # noqa: E731
             for cn, (t, q) in units.items():
                 units[cn] = (t, assign.get(cn, first))
@@ -1560,6 +1604,8 @@ class Split:
                     for r in rd_of[x]:
                         if r in assign and r not in units:
                             votes[assign[r]] += 1
+                for q in played:
+                    votes.pop(q, None)
                 if votes:
                     assign[cn] = votes.most_common(1)[0][0]
                     changed = True
@@ -1573,12 +1619,19 @@ class Split:
         for cn, c in top["cells"].items():
             if c["type"] == "$mem_v2" and cn not in units:
                 votes = collections.Counter(assign[r] for x in c["connections"].get("RD_DATA", [])
-                                            if isinstance(x, int) for r in rd_of.get(x, []) if r in assign)
+                                            if isinstance(x, int) for r in rd_of.get(x, []) if r in assign and assign[r] not in played)
                 if votes and cn not in placed:
                     assign[cn] = votes.most_common(1)[0][0]
         seq = {cn: assign[cn] for cn, c in top["cells"].items() if cn not in units and c["type"] in SEQ_TYPES}
-        # logic that a primary output follows goes with most of the state that it reads (replicate() leaves it in place)
+        # logic that a primary output follows goes with most of the state that it reads (replicate() leaves it in place). The partitions
+        # of a die that is taken apart count as one first, as they did in the recording
+        rec = boundary.Recording(self.play["from"]) if played else None
+        die = min(set(rec.parts) - set(played.values()), default=-1) if played else None
         pos = {x for q in top["ports"].values() if q["direction"] == "output" for x in q["bits"] if isinstance(x, int)}
+        # (and so does logic of this die that something outside of it reads: what the die puts out)
+        mine = {cn for cn in top["cells"] if rec.inside(f"{cell_path(cn)}.")} if played else set()
+        inner = {cn for cn in mine if cn not in units}
+        pos |= {x for cn in inner if cn not in seq for x in obits[cn] if any(r not in mine for r in rd_of.get(x, ()))}
         for cn in top["cells"]:
             if cn in units or cn in seq or pos.isdisjoint(obits[cn]):
                 continue
@@ -1594,10 +1647,18 @@ class Split:
                     elif d not in seen:
                         seen.add(d)
                         todo.append(d)
+            if cn in inner:
+                votes = {q: n for q, n in votes.items() if q not in played}
+            elif votes and played:
+                of = collections.Counter()
+                for q, n in votes.items():
+                    of[played.get(q, die)] += n
+                w = min(of, key=lambda q: (-of[q], q))
+                votes = {q: n for q, n in votes.items() if played.get(q, die) == w}
             if votes:
                 assign[cn] = min(votes, key=lambda q: (-votes[q], q))
         if self.replicate:
-            nrep = replicate(F, design, assign, set(units), set(dup))
+            nrep = replicate(F, design, assign, set(units), set(dup), inner, played)
             if nrep:
                 self.notes.append(f"replicated {nrep} combinational glue cell(s) / duplicated unit(s) "
                                   "so that cuts fall on registers")
@@ -4178,8 +4239,9 @@ class Split:
         return out
 
     def _write_verilog(self):
-        """One Verilog file per partition, ports renamed to plain identifiers."""
-        pm = set(self.mods.values())
+        """One Verilog file per partition that is simulated, ports renamed to plain identifiers."""
+        mods = {p: mn for p, mn in self.mods.items() if p not in self.played}
+        pm = set(mods.values())
         # (the partitions with cells of their own; the lists of bits stay those of self.post)
         post = {"modules": {mn: {**m, "cells": {cn: dict(c) for cn, c in m["cells"].items()}} for mn, m in self.post["modules"].items() if mn in pm}}
         units = 0
@@ -4202,11 +4264,17 @@ class Split:
         self.nunits = units
         # canonical names (ports bp<i>, wires n<i>, cells c<i>) so that structurally
         # identical partitions produce identical Verilog and share one compiled model
-        self.pname, self.netbits, self.nets = {}, {}, {}
+        self.pname, self.netbits, self.nets = {(p, pn): f"bp{i}" for p in self.played for i, pn in enumerate(self.post["modules"][self.mods[p]]["ports"])}, {}, {}
+        # (In a split of dies the units have the first numbers: the same parts of two equal dies are the same text then, although
+        # logic that is left out has numbers too, and not the same ones.)
+        num = {}
+        for mn in self.mods.values():
+            cells = self.post["modules"][mn]["cells"]
+            first = [cn for cn, c in cells.items() if c["type"] in self.post["modules"]] if self.whole or self.records else []
+            num[mn] = {cn: i for i, cn in enumerate(dict.fromkeys([*first, *cells]))}
         # the instance behind each cell c<i> of the partitions' Verilog
-        self.cells = {p: {i: cn for i, (cn, c) in enumerate(self.post["modules"][mn]["cells"].items()) if c["type"] in self.post["modules"]}
-                      for p, mn in self.mods.items()}
-        for p, mn in self.mods.items():
+        self.cells = {p: {i: cn for cn, i in num[mn].items() if self.post["modules"][mn]["cells"][cn]["type"] in self.post["modules"]} for p, mn in self.mods.items()}
+        for p, mn in mods.items():
             m = post["modules"][mn]
             order = list(m["ports"])
             pren = {pn: f"bp{i}" for i, pn in enumerate(order)}
@@ -4227,7 +4295,7 @@ class Split:
             self.netbits[p] = {k: v["bits"] for k, v in nn.items()}
             m["netnames"] = nn
             m["ports"] = {pren[pn]: m["ports"][pn] for pn in order}
-            m["cells"] = {f"c{i}": c for i, c in enumerate(m["cells"].values())}
+            m["cells"] = {f"c{num[mn][cn]}": c for cn, c in m["cells"].items()}
             for c in m["cells"].values():
                 c["attributes"] = {}
             m["attributes"] = {}
@@ -4237,22 +4305,22 @@ class Split:
             self.pname[(p, v)], self.width[(p, v)] = self.pname[(p, pn)], self.width[(p, pn)]
         rj = os.path.join(self.dir, "parts.il")
         rtlil.dump(post, rj)
-        tmp = {p: os.path.join(self.dir, f"{mn}.v") for p, mn in self.mods.items()}
+        tmp = {p: os.path.join(self.dir, f"{mn}.v") for p, mn in mods.items()}
         ys = os.path.join(self.dir, "write.ys")
         L = [f"read_rtlil {rj}", *rtlil.contents(post)]
-        for p, mn in self.mods.items():
+        for p, mn in mods.items():
             L += [f"select {mn}", f"write_verilog -noattr -selected {tmp[p]}", "select -clear"]
         open(ys, "w").write("\n".join(L) + "\n")
         sh(["yosys", "-q", "-s", ys])
-        groups, self.cls, self.vfiles = {}, {}, {}
-        for p, mn in sorted(self.mods.items()):
+        groups, self.cls, self.vfiles = {}, dict.fromkeys(self.played), {}
+        for p, mn in sorted(mods.items()):
             text = re.sub(r"^/\*.*?\*/\s*", "", open(tmp[p]).read(), flags=re.S).replace(mn, "@M@")
             if text not in groups:
                 groups[text] = mn
                 self.vfiles[mn] = tmp[p]
             self.cls[p] = groups[text]
         self.nclasses = len(groups)
-        self.negedge = {p for p in self.mods if self._falling(p)}
+        self.negedge = {p for p in mods if self._falling(p)}
 
     def _falling(self, p):
         """Can something in partition p sample when a primary clock falls? Data inputs change right after that edge, so they
@@ -4268,6 +4336,9 @@ class Split:
              + (f", {self.nunits} unit instance(s) compiled from source" if self.mode == "rtl" else "")]
         L += [f"  note: {n}" for n in self.notes[:8]]
         for p, mn in self.mods.items():
+            if p in self.played:
+                L.append(f"  p{p}: played, partition {self.played[p]} of {os.path.basename(self.play['from'])}")
+                continue
             m = top[mn]
             ncell = sum(1 for c in m["cells"].values() if c["type"] not in top)
             nunit = sum(1 for c in m["cells"].values() if c["type"] in top)
@@ -4306,7 +4377,7 @@ class Split:
         K = len(self.clocks)
         k = self.k
         L = list(HEADERS)
-        for mn in self.vfiles:
+        for mn in dict.fromkeys(x for x in self.cls.values() if x):
             L.append(f'#include "V{mn}.h"')
             L.append(f'#include "V{mn}___024root.h"')
             if mn in getattr(self, "gated", ()):
@@ -4468,14 +4539,18 @@ class Split:
                 L.append(f'static inline int64_t nxt{ci}(int64_t t) {{ return {expr}; }}')
             else:
                 L.append(f'static inline int64_t nxt{ci}(int64_t) {{ return INT64_MAX; }}')
-        L += ['#ifdef HDLPDES_STATE', *(f'void V{mn}_state(const void* root, FILE* f);' for mn in dict.fromkeys(self.cls.values())), '#endif']
-        self.stepmask = {}
+        L += ['#ifdef HDLPDES_STATE', *(f'void V{mn}_state(const void* root, FILE* f);' for mn in dict.fromkeys(self.cls.values()) if mn), '#endif']
+        self.stepmask = dict.fromkeys(self.played, 0)
+        taped = self.records or bool(self.played)
+        L += boundary.runtime(self) if taped else []
         for p in range(k):
-            L += self._stepper(p)
+            L += boundary.player(self, p) if p in self.played else self._stepper(p)
         L += self._dist_main()
         L += ['int main(int argc, char** argv) {', '  argv0 = argv[0];',
               '  cycles = strtoull(argv[1], 0, 10); seed = strtoull(argv[2], 0, 10);',
-              '  const char* pof = strcmp(argv[3], "-") ? argv[3] : nullptr; dump = pof != nullptr;',
+              *(['  const char* pof = strcmp(argv[3], "-") ? argv[3] : nullptr; dump = pof != nullptr;'] if not taped else
+                ['  const char *pof = strcmp(argv[3], "-") && strcmp(argv[3], "+") ? argv[3] : nullptr, *recd = getenv("HDLPDES_RECORD");',
+                 '  dump = recd || strcmp(argv[3], "-");   // ("+": as if the outputs were written)']),
               '  int nthr = atoi(argv[4]); prof = getenv("HDLPDES_PROF") != nullptr; sums = getenv("HDLPDES_SUM") != nullptr;' + (" trInit();" if self.trace else ""),
               '  ckt = getenv("HDLPDES_CKPT_TEST") ? atoi(getenv("HDLPDES_CKPT_TEST")) : 0;',
               '  for (int c = 0; c < K; c++) r[c] = argc > 5 + c ? strtoll(argv[5 + c], 0, 10) : 1;',
@@ -4491,8 +4566,12 @@ class Split:
         for ci, ch in enumerate(self.chans):
             nw = max(1, (ch["bits"] + 63) // 64)
             L.append(f'  chan[{ci}].init({nw}, room({self._evmask([ci])[0]:#x}ull, {self.stepmask[ch["dst"]]:#x}ull));')
+        before, settled = boundary.begin(self) if taped else ([], [])
+        serve = ["      if (live) any |= serve(all);"] * bool(self.played)
+        L += before
         if self.chans:
             L.append('  startValues();')
+        L += settled
         L += ['  if (getenv("HDLPDES_PROCS") && strchr(getenv("HDLPDES_PROCS"), \',\')) return dmain(pof);']
         # (trace builds: time in steps that got somewhere, within the windows)
         go = "any |= P[p]->step();" if not self.trace else \
@@ -4508,7 +4587,7 @@ class Split:
               '  std::vector<std::vector<int>> mine(nthr);',
               '  { const char* e = getenv("HDLPDES_MAP");',
               f'    for (int p = 0; p < {k}; p++) {{ int h = p % nthr; if (e && *e) {{ h = atoi(e) % nthr; while (*e && *e != \',\') e++; if (*e) e++; }}',
-              '      mine[h].push_back(p); } }',
+              '      mine[h].push_back(p); } }', *(boundary.serve(self) if self.played else []),
               '  std::atomic<int> ready{0}, half{0}, go{0};',
               '  // If no partition has got on for HDLPDES_STALL seconds (60), they wait for each other in a circle, which is a bug of',
               '  // the split or of the runtime: say who waits for whom, and stop',
@@ -4533,15 +4612,15 @@ class Split:
               '    if (seg && warm) { half.fetch_add(1); while (!go.load()) spin(); }',
               '    Idle w; for (uint64_t a_ = prof ? __rdtsc() : 0;;) {   // (a_: end of the last round; idle = rounds without progress)',
               '      bool any = false, all = true;',
-              '      for (int p : mine[i]) if (!P[p]->done) { ' + go + ' all = false; }',
+              '      for (int p : mine[i]) if (!P[p]->done) { ' + go + ' all = false; }', *serve,
               '      if (all) break;',
               '      if (any) w.n = 0; else wait(w, i);',
-              '      if (prof) { const uint64_t n_ = __rdtsc(); if (!any) P[mine[i][0]]->idle += n_ - a_; a_ = n_; }',
+              '      if (prof) { const uint64_t n_ = __rdtsc(); if (!any && !mine[i].empty()) P[mine[i][0]]->idle += n_ - a_; a_ = n_; }',
               '    } } };',
               '  std::vector<std::thread> th;',
               '  for (int i = 1; i < nthr; i++) th.emplace_back(work, i);',
               '  { // thread 0 starts the clock once everyone has built its models',
-              '    for (int p : mine[0]) mk(p);',
+              '    for (int p : mine[0]) mk(p);', *(['    if (live) for (int p : players) mk(p);'] if self.played else []),
               '    ready.fetch_add(1); while (ready.load() < nthr) spin();',
               '    t0 = std::chrono::steady_clock::now(); c0 = __rdtsc();',
               '    for (int seg = warm ? 0 : 1; seg < 2; seg++) {',
@@ -4553,7 +4632,7 @@ class Split:
               '      cycles -= warm; T = Tend; t0 = std::chrono::steady_clock::now(); c0 = __rdtsc(); go.store(1); }',
               '    Idle w; for (uint64_t a_ = prof ? __rdtsc() : 0;;) {   // (a_: end of the last round; idle = rounds without progress)',
               '      bool any = false, all = true;',
-              '      for (int p : mine[0]) if (!P[p]->done) { ' + go + ' all = false; }',
+              '      for (int p : mine[0]) if (!P[p]->done) { ' + go + ' all = false; }', *serve,
               '      if (all) break;',
               '      if (any) w.n = 0; else wait(w, 0);',
               '      if (prof) { const uint64_t n_ = __rdtsc(); if (!any) P[mine[0][0]]->idle += n_ - a_; a_ = n_; }',
@@ -4575,12 +4654,12 @@ class Split:
               '      fprintf(f, "%llu ", (unsigned long long)c);']
         recpos = self._po_layout()
         for item in self.po:
-            if item[0] == "const":
-                L.append(f"      fputc('{item[1]}', f);")
+            if item[0] == "const" or item[1] in self.played:
+                L.append(f"      fputc('{item[1] if item[0] == 'const' else '?'}', f);")
             else:
                 _, p, pn, i = item
                 L.append(f"      fputc(P[{p}]->po[c * w[{p}] + {recpos[(p, pn)] + i}], f);")
-        L += ["      fputc('\\n', f);", '    }', '    fclose(f);', '  }',
+        L += ["      fputc('\\n', f);", '    }', '    fclose(f);', '  }', *(boundary.end(self) if taped else []),
               '  if (prof) {',
               '    printf("{\\"prof\\": [");',
               f'    for (int p = 0; p < {k}; p++) printf("%s[%llu, %llu, %llu, %llu, %llu, %llu, %llu, %llu]", p ? ", " : "",',
@@ -4648,12 +4727,13 @@ class Split:
               '// other partitions follows them: build every partition with the start values known so far, until none changes. (The',
               '// partitions that run are built by their own threads and processes, from the result.)',
               'static void startValues() {',
-              f'  std::vector<char> todo({k}, 1); int n = 0;',
+              f'  std::vector<char> todo({k}, 1); int n = 0;'] + ["again:"] * bool(self.played) + [
               '  for (bool any = true; any; n++) { any = false;',
               f'    if (n > {k} + 64) {{ fprintf(stderr, "note: the values before the first clock edge do not settle\\n"); break; }}',
               f'    for (int p = 0; p < {k}; p++) if (todo[p]) {{ todo[p] = 0; delete mkp(p);',
               f'      for (int ci = 0; ci < {nch}; ci++) if (CS[ci] == p) {{ Chan& C = chan[ci]; const uint64_t* w = C.slot(0) + 3;',
-              '        if (memcmp(C.first.data(), w, 8 * C.nw)) { memcpy(C.first.data(), w, 8 * C.nw); todo[CD[ci]] = 1; any = true; } } } }',
+              '        if (memcmp(C.first.data(), w, 8 * C.nw)) { memcpy(C.first.data(), w, 8 * C.nw); todo[CD[ci]] = 1; any = true; } } } }'] + (
+                  boundary.starts(self) if self.played else []) + [
               '  for (Chan& C : chan) { memset(C.buf, 0, C.nr * C.st * 8); C.prod = 0; } }',
               '// frame: [records, messages], then per record either a changed message {c, h, 1, values}',
               '// or a run of unchanged messages {RUN | n}: the receiver regenerates their times and',
@@ -4746,8 +4826,8 @@ class Split:
               '      fprintf(f, "%llu ", (unsigned long long)c);']
         recpos = self._po_layout()
         for item in self.po:
-            if item[0] == "const":
-                L.append(f"      fputc('{item[1]}', f);")
+            if item[0] == "const" or item[1] in self.played:
+                L.append(f"      fputc('{item[1] if item[0] == 'const' else '?'}', f);")
             else:
                 _, p, pn, i = item
                 L.append(f"      fputc(pos[{p}][c * w[{p}] + {recpos[(p, pn)] + i}], f);")
@@ -5204,6 +5284,8 @@ class Split:
             return self.chans[ci]["src"] == p_
         # optimism (HDLPDES_OPT=1 at generation): see _opt_members
         opt = bool(os.environ.get("HDLPDES_OPT")) and vthreads(p) == 1 and not defer
+        if self.records and (opt or self._lookahead()):
+            sys.exit("a split that records does not send anything ahead of time (HDLPDES_OPT, a spec with lookahead)")
         if opt and (self.early or self.latein):
             sys.exit("HDLPDES_OPT: boundary values that are published several times in a time step, or after all of its clock events, are not supported")
         # Signals of this partition that a receiver gets several times in a step, all for the same input: the channels share the
@@ -5359,7 +5441,8 @@ class Split:
                              " ".join(f'for (const uint64_t x : {a}) sum = ((sum ^ x) * 0x9e3779b97f4a7c15ull) ^ (sum >> 32);' for _, _, a, _ in mem) + ' }')
                 L += [f'    uint64_t* s = chan[{ci}].slot(pr[{j}]); const bool d = c < 0 || df != 0;',
                       f'    s[0] = (uint64_t)c; s[1] = (uint64_t)(c == t ? {nxt(ci)} : nxt{ci}(c)); s[2] = d;',
-                      f'    {"" if nw_ <= 4 else "if (d) "}{{ ' + " ".join(f"memcpy(s + {3 + w0}, {a}, {8 * n});" for w0, n, a, _ in mem) + ' }',   # (up to 4 words: the same cache line)
+                      f'    {"" if nw_ <= 4 or ch["blocks"] and (self.records or self.played) else "if (d) "}{{ ' + " ".join(f"memcpy(s + {3 + w0}, {a}, {8 * n});" for w0, n, a, _ in mem) + ' }',   # (up to 4 words: the same cache line)
+                      *([f'    if ({"" if ch["blocks"] else "d && "}!recf.empty()) rec({ci}, s, {nw_});'] if self.records and ch["src"] != ch["dst"] else []),
                       f'    chan[{ci}].pub(pr[{j}]++);', '  }',
                       *([f'  uint64_t last{j}[{ch["own"]}] = {{}}, le{j} = ~0ull;   // the last values sent, and after which eval they were read'] if ch["own"] else [])]
                 continue
@@ -5739,10 +5822,10 @@ class Split:
         return L
 
     # -----------------------------------------------------------------------------------
-    def signal_names(self, p):
-        """A function from the member names of partition p's Verilated model to names that are the same in every split of
-        the design: instance path and signal (None: something without a stable name)."""
-        top = self.cls[p] + "__DOT__"
+    def signal_names(self, p, top=None):
+        """A function from the member names of partition p's Verilated model (top: its name, if it does not have it yet) to names that
+        are the same in every split of the design: instance path and signal (None: something without a stable name)."""
+        top = (top or self.cls[p]) + "__DOT__"
         cells, nets = self.cells[p], self.nets[p]
         ports = {b: pn for (q, pn), b in self.pname.items() if q == p and (q, pn) not in getattr(self, "early", {})}
 
@@ -5762,8 +5845,8 @@ class Split:
             return nm and pre + nm
         return name
 
-    def _rates(self, mn):
-        """How often the signals of a partition model change, for the change gate: a function from the model's member names
+    def _rates(self, mn, top=None):
+        """How often the signals of a partition model (top: its name in Verilator's code, if it is not mn) change, for the change gate: a function from the model's member names
         to {name: changes per cycle, one value per workload}. They come from the spec's "rates" file (JSON {"workloads":
         [name], "rates": {signal name (signal_names): [changes per cycle]}, "cycles": number of recorded cycles, "sets":
         [set of these cycles (hexadecimal, one bit each)], "changed": {signal name: the set in which it changed}}, gzipped),
@@ -5775,7 +5858,7 @@ class Split:
             sets = [int(x, 16) for x in tab.get("sets", ())]
             self.sigtab = tab.get("cycles", 0), {x: sets[i] for x, i in tab.get("changed", {}).items()}
             self.ratetab = tab["rates"]          # (last: other threads of build() take it as the sign that both are there)
-        fs = [self.signal_names(p) for p in range(self.k) if self.cls[p] == mn]
+        fs = [self.signal_names(p, top) for p in range(self.k) if self.cls[p] == mn]
 
         def of(names):
             out = {}
@@ -5800,10 +5883,45 @@ class Split:
         of.changed = changed if self.sigtab[0] else None
         return of
 
+    def _rates_sum(self, mn):
+        """A hash of what the table of change rates says about the signals of a partition model, by the numbers that its cells and nets have in
+        the partition: the same for the same model in another split of the design, or in another die like this one."""
+        if not getattr(self, "ratefile", None):
+            return ""
+        self._rates(mn)                          # (reads the table)
+        tab, (n, sets), out, plain = self.ratetab, self.sigtab, {}, lambda cn: re.sub(r"\$rep\d+$", "", cn)
+        if not hasattr(self, "below"):           # (the signals in every instance that is a cell of a partition)
+            below = {plain(cn): [] for cs in self.cells.values() for cn in cs.values()}
+            for x in tab:
+                i = x.find(".")
+                while i > 0 and x[:i] not in below:
+                    i = x.find(".", i + 1)
+                if i > 0:
+                    below[x[:i]].append(x)
+            self.below = below
+
+        def add(k, x):
+            x = x if x in tab else whole_name(x)
+            if x in tab:
+                r, s = out.get(k, (tab[x], 0))
+                out[k] = [*map(max, r, tab[x])], s | sets.get(x, 0)
+        for p in range(self.k):
+            if self.cls[p] == mn:
+                top, name = mn + "__DOT__", self.signal_names(p)
+                for x in [*(b for (q, _), b in self.pname.items() if q == p), *(f"{top}n{i}" for i in self.nets[p])]:
+                    z = name(x)
+                    if z:
+                        add(x.replace(top, ""), z)
+                for i, cn in self.cells[p].items():
+                    cn = plain(cn)
+                    for x in self.below.get(cn, ()):
+                        add(f"c{i}{x[len(cn):]}", x)
+        return hashlib.sha1(json.dumps([n, sorted((k, r, f"{s:x}") for k, (r, s) in out.items())]).encode()).hexdigest()[:16]
+
     def _gated(self):
         """Partition models built with change gating."""
         out = set()
-        for mn in self.vfiles:
+        for mn in dict.fromkeys(x for x in self.cls.values() if x):
             h = os.path.join(self.dir, f"obj_{mn}", f"V{mn}___024root.h")
             if NBAGATE and os.path.exists(h) and nbagate.MARK in open(h).read():
                 out.add(mn)
@@ -5815,18 +5933,31 @@ class Split:
         m = re.search(r"uint64_t __VgDirty\[(\d+)\];", h)
         return int(m.group(1)) if m else 0
 
-    def build(self):
+    def build(self, program=True):
+        """Compiles the partitions and the runtime; returns the program. program=False: only what others need of a split that records (boundary.write)."""
         if self.comb_through:                    # (the runtime would silently drop a dependency)
             sys.exit(f"{self.design} [{os.path.basename(self.dir)}]: not runnable conservatively, combinational cycle "
                      f"between partitions: {self.comb_through[0][2][1]}")
         for e in self.conflicts():               # (before hours of compiling)
             raise e
+        if self.records:
+            boundary.write(self)
+        if not program:
+            return None
+        # The models have names that say what they are made of (a hash), and lie in MODELS: a partition that another split of the design has too, or a
+        # die like this one, is compiled once. self.cls, {partition: its model}, has these names from here on
+        names = os.path.join(self.dir, "models.json")
+        self.parts = getattr(self, "parts", None) or dict(self.cls)
+        self.cls = dict(self.parts)
         if Elaborated.last:
             Elaborated.last.mods = None          # (the compilers need the memory)
         exe = os.path.join(self.dir, "Vsplit")
         rf = getattr(self, "ratefile", None) if NBAGATE else None
-        deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.inputs(self.design) + self.built_in + GATESRC + [rf] * bool(rf)
-        if fresh(exe, deps) and os.path.exists(exe):
+        deps = list(self.vfiles.values()) + [os.path.abspath(__file__)] + vr.inputs(self.design) + self.built_in + GATESRC + [rf] * bool(rf) + \
+            [boundary.__file__] * (self.records or bool(self.play)) + ([os.path.join(self.play["from"], "crossing.json")] if self.play else [])
+        if fresh(exe, deps) and os.path.exists(exe) and os.path.exists(names):
+            to = json.load(open(names))
+            self.cls = {p: to.get(mn, mn) for p, mn in self.parts.items()}
             self.gated = self._gated()
             return exe
         rsum = hashlib.sha1(open(rf, "rb").read()).hexdigest()[:12] if rf else ""
@@ -5834,8 +5965,10 @@ class Split:
         plain = {self.unit_of.get(q) for q in self.ungated}
         asks = {mn: self._asks(mn) if NBAGATE else None for mn in self.vfiles}
 
+        made = hashlib.sha1(json.dumps([vr.vinfo()[0], [hashlib.sha1(open(x, "rb").read()).hexdigest() for x in vr.inputs(self.design)]]).encode()).hexdigest()
+
         def one(mn, vf, jobs):
-            """Verilate and compile one partition class; returns (model directory, library)."""
+            """Verilate and compile one partition class; returns (name of the model, its directory, library)."""
             md = os.path.join(self.dir, f"obj_{mn}")
             VTHREADS = max(vthreads(p) for p in range(self.k) if self.cls[p] == mn)
             srcs = [vf] + (vr.sources(self.design) if self.mode == "rtl" else [])
@@ -5850,59 +5983,100 @@ class Split:
             if ng and vr.vversion() >= (5, 50):
                 # nbagate needs the logic in functions of their own (5.050+ inlines small ones)
                 cmd.insert(cmd.index("-O3") + 1, "-fno-inline-cfuncs")
-            key = " ".join(cmd + vr.MAKE_OPT) + (" +icogate" if icog else "") + \
-                (" +nbagate:" + hashlib.sha1(b"".join(open(x, "rb").read() for x in GATESRC)).hexdigest()[:12] if ng else "") + \
-                (" +trace6" if self.trace else "") + (" +check" if ng and CHECK else "") + (" +rates:" + rsum if ng and rf else "") + \
-                (" +asks:" + hashlib.sha1(json.dumps(asks[mn]).encode()).hexdigest()[:12] if ng else "") + "\n" + open(vf).read()
-            if os.path.exists(lib) and fresh(lib, srcs[1:]) and os.path.exists(stamp) and open(stamp).read() == key:
-                return md, lib                   # unchanged partition: keep its build
+            def what(rsum):
+                return " ".join(cmd + vr.MAKE_OPT) + (" +icogate" if icog else "") + \
+                    (" +nbagate:" + hashlib.sha1(b"".join(open(x, "rb").read() for x in GATESRC)).hexdigest()[:12] if ng else "") + \
+                    (" +trace6" if self.trace else "") + (" +check" if ng and CHECK else "") + (" +rates:" + rsum if ng and rf else "") + \
+                    (" +asks:" + hashlib.sha1(json.dumps(asks[mn]).encode()).hexdigest()[:12] if ng else "") + "\n" + open(vf).read()
+            if os.path.exists(lib) and fresh(lib, srcs[1:]) and os.path.exists(stamp) and open(stamp).read() == what(rsum):
+                return mn, md, lib               # (built before there was MODELS)
+            key = what(self._rates_sum(mn) if ng and rf else "").replace(md, "@D@").replace(vf, "@V@").replace(mn, "@M@").replace(ROOT, "@R@")
+            name = "M" + hashlib.sha1(f"{made}\n{key}".encode()).hexdigest()[:16]
+            here, home = os.path.join(self.dir, f"obj_{name}"), os.path.join(MODELS, name)
             shutil.rmtree(md, ignore_errors=True)
+            os.makedirs(MODELS, exist_ok=True)
+            if not os.path.exists(here):
+                if os.path.islink(here):
+                    os.remove(here)
+                os.symlink(home, here)
+            if os.path.exists(home):
+                return name, here, os.path.join(here, f"V{name}__ALL.a")
+            # (in a directory of its own until it is complete: somebody else may be at the same model)
+            md, old, to = f"{home}.{ME}", md, {mn: name}
+            os.makedirs(md, exist_ok=True)
+            open(os.path.join(md, f"{name}.v"), "w").write(open(vf).read().replace(mn, name))
+            srcs[0], text = os.path.join(md, f"{name}.v"), f"{made}\n{key}"
+            cmd = [os.path.join(md, f"{name}.v") if x == vf else md if x == old else to.get(x, x) for x in cmd]
+            try:
+                compiled(name, md, cmd, icog, ng, mn, jobs)
+                open(os.path.join(md, "cmd.txt"), "w").write(text)
+                os.rename(md, home)
+            except OSError:
+                if not os.path.exists(home):
+                    raise
+            finally:
+                shutil.rmtree(md, ignore_errors=True)
+            return name, here, os.path.join(here, f"V{name}__ALL.a")
+
+        def compiled(name, md, cmd, icog, ng, mn, jobs):
+            """Verilates the model `name` into the directory md, which has its source, transforms and compiles it. mn: the partition class."""
+            vf = os.path.join(md, f"{name}.v")
+            text = open(vf).read()
+
+            def clear():
+                shutil.rmtree(md)
+                os.makedirs(md)
+                open(vf, "w").write(text)
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode and "Internal Error" in r.stdout + r.stderr:
                 # a Verilator 5.032 internal error in gate optimization (V3Gate) on some
                 # partitions of OpenTitan: retry without it
-                log(f"{mn}: Verilator internal error, retrying with -fno-gate")
-                shutil.rmtree(md, ignore_errors=True)
+                log(f"{name}: Verilator internal error, retrying with -fno-gate")
+                clear()
                 i = cmd.index("-O3") + 1                  # (after -O3, which enables it)
                 cmd.insert(i, "-fno-gate")
                 r = subprocess.run(cmd, capture_output=True, text=True)
-            if ng and not r.returncode and re.search(r"\bVl(NbaGeneric|NBACommit)Queue\b", open(os.path.join(md, f"V{mn}___024root.h")).read()):
+            if ng and not r.returncode and re.search(r"\bVl(NbaGeneric|NBACommit)Queue\b", open(os.path.join(md, f"V{name}___024root.h")).read()):
                 # A loop of more than 64 rounds assigns a memory. Verilator does not unroll it and queues the assignments, which
                 # is slower and keeps the gate out. Unrolled, they mostly become a plain loop again
-                shutil.rmtree(md, ignore_errors=True)
+                clear()
                 cmd[1:1] = ["--unroll-count", "1024"]
                 r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode:
                 sys.exit(f"command failed: {' '.join(cmd)[:300]}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
             if icog:                             # change-gated ico region (tools/icogate.py)
-                log(f"{mn}: " + icogate.transform(md))
+                log(f"{name}: " + icogate.transform(md))
             if ng:                               # change-gated logic functions (tools/nbagate.py)
-                msg = nbagate.transform(md, count=self.trace, rates=self._rates(mn), asks=asks[mn])
-                log(f"{mn}: " + msg)
+                msg = nbagate.transform(md, count=self.trace, rates=self._rates(mn, name), asks=asks[mn])
+                log(f"{name}: " + msg)
                 if "skipped" in msg:
-                    print(f"{mn}: {msg}", file=sys.stderr)
-            sh(["make", "-s", "-C", md, "-f", f"V{mn}.mk", "-j", str(jobs), *vr.MAKE_OPT, f"V{mn}__ALL.a"])
-            open(stamp, "w").write(key)
-            return md, lib
+                    print(f"{name}: {msg}", file=sys.stderr)
+            sh(["make", "-s", "-C", md, "-f", f"V{name}.mk", "-j", str(jobs), *vr.MAKE_OPT, f"V{name}__ALL.a"])
         # many small partitions build side by side; a few large ones one after the other (memory)
-        ncpu = min(len(os.sched_getaffinity(0)), int(os.environ.get("HDLPDES_CPUS", 1024)))
+        ncpu = max(1, min(len(os.sched_getaffinity(0)), int(os.environ.get("HDLPDES_CPUS", 1024))))
         nw = int(os.environ.get("HDLPDES_JOBS", ncpu if len(self.vfiles) > 8 else 1))
         with concurrent.futures.ThreadPoolExecutor(nw) as ex:
             objs = [f.result() for f in [ex.submit(one, mn, vf, max(1, ncpu // nw)) for mn, vf in self.vfiles.items()]]
+        to = dict(zip(self.vfiles, (x for x, _, _ in objs)))
+        self.cls = {p: to.get(mn, mn) for p, mn in self.parts.items()}
+        write_if_changed(names, json.dumps(to))
         self.gated = self._gated()
         self.skipfall = {}
         if os.environ.get("HDLPDES_NO_SKIPFALL") is None:
             for p, mn in self.cls.items():
-                self.skipfall[p] = self._skip_fall(p, os.path.join(self.dir, f"obj_{mn}"))
+                if mn:
+                    self.skipfall[p] = self._skip_fall(p, os.path.join(self.dir, f"obj_{mn}"))
         flags, vobjs = library(CFLAGS)
         # (every run begins with an analysis, which writes all its files again: mostly the same ones)
         cpp, new = write_if_changed(os.path.join(self.dir, "runtime.cpp"), f"// {' '.join(flags)}\n{self.runtime()}"), exe + ".new"
-        if fresh(exe, [cpp, *vobjs, *(a for _, a in objs)]):
+        if self.played:
+            write_if_changed(os.path.join(self.dir, "links.json"), json.dumps(self.links))
+        if fresh(exe, [cpp, *vobjs, *(a for _, _, a in objs)]):
             return exe
         cmd = ["g++", *flags, cpp, "-o", new]
-        for md, _ in objs:
+        for _, md, _ in objs:
             cmd += ["-I", md]
-        cmd += [vr.whole(a) for _, a in objs] + vobjs + ["-latomic"]
+        cmd += [vr.whole(a) for _, _, a in objs] + vobjs + ["-latomic"]
         sh(cmd)
         os.replace(new, exe)
         return exe
@@ -5912,7 +6086,7 @@ class Built(Split):
     """What the runs of a built split need of it, without its netlist. Analysing a chip takes one core for minutes and some gigabytes, and
     all the other cores that the run was given wait for it. So this is kept (see kept, main), until something changes that the split depends on."""
     KEEP = ("design", "mode", "dir", "k", "cls", "mods", "clocks", "chans", "nclasses", "unit_part", "laxreset", "gated", "comb_through", "built_in",
-            "cells", "nets", "pname", "early")   # (the last four: signal_names)
+            "played", "play", "cells", "nets", "pname", "early")   # (the last four: signal_names)
 
     def __init__(self, sp):
         self.exe, self.text, self.waits = sp.build(), sp.describe(), sp.same_step()
@@ -5934,13 +6108,15 @@ def kept(a):
     spec = os.path.abspath(a.partition.removeprefix("inst:"))
     if a.mode == "predict" or ":" in a.partition.removeprefix("inst:") or not spec.endswith(".json"):
         return None, None, None
-    env = sorted(x for x in os.environ.items() if x[0].startswith("HDLPDES_") and x[0][8:] not in ("CPUS", "FNSTAT", "JOBS", "PROCS", "PROF", "STATE", "SUM", "VERBOSE", "WARM"))
+    env = sorted(x for x in os.environ.items() if x[0].startswith("HDLPDES_") and x[0][8:] not in (
+        "CPUS", "FNSTAT", "JOBS", "PLAY", "PROCS", "PROF", "RECORD", "STATE", "SUM", "VERBOSE", "WARM"))
     line = json.dumps([a.design, spec, a.tag, a.flow, a.no_replicate, a.expand_comb, a.dup_max, env])
     f = os.path.join(BUILD, a.design, f"built_{hashlib.sha1(line.encode()).hexdigest()[:12]}.pkl")
-    here, rates = os.path.dirname(os.path.abspath(__file__)), json.load(open(spec)).get("rates")
+    here, sj = os.path.dirname(os.path.abspath(__file__)), json.load(open(spec))
+    more = [os.path.join(os.path.dirname(spec), x) for x in [sj.get("rates"), "play" in sj and os.path.join(sj["play"]["from"], "crossing.json")] if x]
     tools = {os.path.abspath(m.__file__) for m in [*sys.modules.values()] if getattr(m, "__file__", None)}
     h = hashlib.sha1(json.dumps([line, vr.vinfo()[0], vr.definition(a.design)]).encode())
-    for x in [spec, *([os.path.join(os.path.dirname(spec), rates)] if rates else []), *vr.sources(a.design), *sorted(x for x in tools if os.path.dirname(x) == here)]:
+    for x in [spec, *more, *vr.sources(a.design), *sorted(x for x in tools if os.path.dirname(x) == here)]:
         h.update(open(x, "rb").read())
     try:
         key, sp = pickle.load(open(f, "rb"))
@@ -5999,6 +6175,15 @@ def profile(sp, cycles, ratios, threads=1, env=None):
 
 
 def xcheck(sp, cycles, seed, ratios, threads):
+    if sp.played:                                # (the program itself compares everything with the recording)
+        for th in threads:
+            s1, s2 = (run(sp.build(), cycles, seed, po, th, vr.ratio_args(sp.design, ratios), True)["sums"] for po in ("+", None))
+            other = [f"p{p}" for p, (x, y) in enumerate(zip(s1, s2)) if x != y]
+            print(f"{sp.design} [{os.path.basename(sp.dir)}, {sp.k} part, {len(sp.played)} of them played]: {th} thread(s) vs the recording, {cycles} cycles: " +
+                  (f"{', '.join(other)} publish{'es' if len(other) == 1 else ''} other values when the outputs are not recorded" if other else "MATCH"), flush=True)
+            if other:
+                return False
+        return True
     exe, ref = sp.build(), vr.build(sp.design, 1)
     ra = vr.ratio_args(sp.design, ratios)
     ok = True

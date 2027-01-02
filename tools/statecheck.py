@@ -124,7 +124,7 @@ class Registers:
         return None
 
 
-def table(md, top, fn, want):
+def table(md, top, fn, want, f=None):
     """Writes the C++ source of `void FN(const void* root, FILE*)` for the Verilated model in the directory md, which prints
     the variables that `want` (a function of a member's path) says. Returns (file, their paths)."""
     cls = {}
@@ -146,7 +146,7 @@ def table(md, top, fn, want):
             if sub in cls and sub != root and not sub.endswith("__Syms"):
                 walk(sub, f"({expr})->{x}", pre + x + "__DOT__")
     walk(root, "r", "")
-    f = os.path.join(md, "state.cpp")
+    f = f or os.path.join(md, "state.cpp")
     s = ("#include <cstddef>\n#include <cstdio>\n" + "".join(f'#include "{c}.h"\n' for c in sorted(cls)) + TABLE + "\n".join(tabs) +
          f"\nvoid {fn}(const void* v, FILE* f) {{\n  const {root}* const r = (const {root}*)v; (void)r;\n" + "\n".join(body) + "\n}\n")
     if not os.path.exists(f) or open(f).read() != s:
@@ -183,8 +183,8 @@ def dump(cmd, path):
 
 
 def compare(sp, cycles, seed, ratios, threads):
-    """The registers of split sp against those of monolithic Verilator after so many cycles, bit by bit. Prints the result, returns
-    the names that differ."""
+    """The registers of split sp (of the partitions that it simulates: see boundary.py) against those of monolithic Verilator after so
+    many cycles, bit by bit. Prints the result, returns the names that differ."""
     regs, d = Registers(sp.design), os.path.dirname(vr.build(sp.design, 1))
     ra = list(vr.ratio_args(sp.design, ratios))
     top = sp.design + "."
@@ -201,7 +201,8 @@ def compare(sp, cycles, seed, ratios, threads):
             n = int(v.split()[1], 16)
             bit.update((b, n >> i & 1) for i, b in enumerate(regs.of(x) or regs.of(x, True)) if b)
 
-    ident = {p: sp.signal_names(p) for p in range(sp.k)}
+    here = [p for p in range(sp.k) if p not in sp.played]
+    ident = {p: sp.signal_names(p) for p in here}
 
     def own(p, x):                               # (a member of the partition's module itself, not of an instance in it)
         return "__DOT__" not in x.split(sp.cls[p] + "__DOT__", 1)[-1]
@@ -209,21 +210,22 @@ def compare(sp, cycles, seed, ratios, threads):
     def clean(p, x):                             # (what has no other name: a memory of a flattened block, which kept its own)
         return nice(ident[p](x) or ("" if re.search(r"(^|__DOT__)(n|bp)\d+$", x) else x.split(sp.cls[p] + "__DOT__", 1)[-1]))
     tabs, var = [], {}
-    for mn in dict.fromkeys(sp.cls.values()):
-        ps = [p for p in range(sp.k) if sp.cls[p] == mn]
+    for mn in dict.fromkeys(sp.cls[p] for p in here):
+        ps = [p for p in here if sp.cls[p] == mn]
         # The module of the partition itself comes from Yosys (the instances in it are the design's own source): a register that
         # the design assigns in parts is several registers there, and Verilator keeps the net that joins them only as far as
         # something reads it. So of that module only registers, memories and outputs count
-        real = set(re.findall(r"^  (?:reg|output) (?:\[\d+:\d+\] )?\\?(\S+?)[ ;]", open(os.path.join(sp.dir, mn + ".v")).read(), re.M))
+        real = set(re.findall(r"^  (?:reg|output) (?:\[\d+:\d+\] )?\\?(\S+?)[ ;]", open(next(x for x in (os.path.join(sp.dir, f"obj_{mn}", mn + ".v"), os.path.join(sp.dir, mn + ".v")) if os.path.exists(x))).read(), re.M))
         f, var[mn] = table(os.path.join(sp.dir, f"obj_{mn}"), mn, f"V{mn}_state", lambda x: any(
-            (nice(x.split(mn + "__DOT__")[-1]) in real or not own(p, x)) and (regs.memory(clean(p, x)) or regs.of(clean(p, x), own(p, x))) for p in ps))
+            (nice(x.split(mn + "__DOT__")[-1]) in real or not own(p, x)) and (regs.memory(clean(p, x)) or regs.of(clean(p, x), own(p, x))) for p in ps),
+                           os.path.join(sp.dir, f"state_{mn}.cpp"))
         tabs.append(f)
     dirs = [os.path.join(sp.dir, f"obj_{mn}") for mn in var]
     exe = os.path.join(sp.dir, "Vstate")
     link(exe, os.path.join(sp.dir, "runtime.cpp"), tabs, dirs, [os.path.join(sp.dir, f"obj_{mn}", f"V{mn}__ALL.a") for mn in var])
     seen, names, more, bad = set(), set(), 0, {}
     for p, vals in enumerate(dump([exe, str(cycles), str(seed), "-", str(threads)] + ra, os.path.join(sp.dir, "state.txt"))):
-        for x, v in zip(var[sp.cls[p]], vals):
+        for x, v in zip(var[sp.cls[p]] if p in ident else (), vals):
             nm = clean(p, x)
             bs, size = regs.of(nm, own(p, x)), regs.memory(nm)
             if size or bs and "#" in v:          # (by its name: a memory, or a long array)
