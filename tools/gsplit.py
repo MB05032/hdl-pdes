@@ -37,6 +37,7 @@ Flow (roadmap phases 2-3):
     (Split._early_versions). Data inputs change after all clock events of a step; where
     that matters they have a level of their own (Split._late_inputs). If they make clock edges themselves
     (a clock that was not declared, the select of a clock mux), they are applied in an eval of their own (Split._pin_clocks).
+    If they reset registers, a partition settles before the next clock edge (arst in Split._stepper).
  6. An asynchronous reset from another partition sets no phase: it is taken to change only
     while the design starts, when what follows it is in reset anyway. If one is asserted
     later, the run says so (what follows it reached other partitions one clock edge late);
@@ -4132,6 +4133,19 @@ class Split:
             self._lmemo[key] = res
         return self._lmemo[key]
 
+    @of_ports
+    def _asyncbits(self, m):
+        "The bits of the ports of _asyncports that do so: {port: positions}."
+        out = collections.defaultdict(set)
+        for c in self.post["modules"][m]["cells"].values():
+            t, con = c["type"], c["connections"]
+            pins = {q: None for q in self.ASYNC.get(t, ())} if t not in self.post["modules"] else self._asyncbits(t) if self._asyncports(t) else {}
+            for x in {x for q, ix in pins.items() for i, x in enumerate(con.get(q, ())) if isinstance(x, int) and (ix is None or i in ix)}:
+                for it in self._netsup(m, x, 1):
+                    if it[0] in ("in", "rst"):
+                        out[pname(it[1])].add(int(it[1].rsplit("#", 1)[1]) if "#" in it[1] else 0)
+        return dict(out)
+
     def _haslatch(self, m):
         return bool(self._latches(m))
 
@@ -5286,6 +5300,10 @@ class Split:
         pis = [r for r in self.pin[p] if r[0] == "pi"]
         rst = [r for r in self.pin[p] if r[0] == "reset"]
         consts = [r for r in self.pin[p] if r[0] == "const"]
+        # Data inputs change when their clock has fallen. Registers that they reset there have to be in their new state before the next
+        # clock edge, which samples them: if no eval has come in between, one more is needed (arst; the bits that matter, per port)
+        arst = self._asyncbits(mn) if any(r[1] in self._asyncports(mn) for r in pis) else {}
+        arst = {r[1]: arst[r[1]] for r in pis if arst.get(r[1], set()) & {*range(r[2], r[2] + r[3])}}
         ev = {self.clocks.index(c) for c, _ in clocks} | {self.dom[r[4]] for r in pis}
         if rst:
             ev.add(0)
@@ -5349,9 +5367,10 @@ class Split:
              '  VerilatedContext ctx;',
              f'  V{self.cls[p]} top{{vthreads(&ctx, {vthreads(p)})}};',
              '  int64_t t = 0, rect = -1; bool pend = false; int rstv = -1, nrst = 0; int ph = 0;',
+             *(['  bool arst = false;   // a data input that resets registers has changed since the last eval'] if arst else []),
              '  uint32_t ti = 0; uint64_t ev = 0;   // t modulo the hyperperiod, the clock edges at t',
              '  void sync() { if (LP) { ti = (uint32_t)(t % LP); ev = evt[ti]; } else ev = evOf(t); }',
-             '  void tick() { t++; if (LP) { if (++ti == LP) ti = 0; ev = evt[ti]; } else ev = evOf(t); }',
+             f'  void tick() {{ {"arst &= pend; " if arst else ""}t++; if (LP) {{ if (++ti == LP) ti = 0; ev = evt[ti]; }} else ev = evOf(t); }}',
              f'  uint64_t cur[{NI}] = {{}}; int64_t lh[{NI}];',
              f'  uint64_t pr[{NO}] = {{}}, cc[{NO}] = {{}};']
         if opt:
@@ -5682,7 +5701,9 @@ class Split:
                     b0 = self.base[rr[4]] + rr[5]
                     for lo in range(0, rr[3], 64):
                         n = min(64, rr[3] - lo)
-                        out.append(f'        wr(top.{pn_(rr[1])}, {rr[2] + lo}, {n}, bits({b0 + lo}, {n}, cyc));')
+                        at, m = f"top.{pn_(rr[1])}, {rr[2] + lo}, {n}", sum(1 << i for i in range(n) if rr[2] + lo + i in arst.get(rr[1], ()))
+                        out.append(f'        {{ const uint64_t v = bits({b0 + lo}, {n}, cyc); if ((rd({at}) ^ v) & {m:#x}ull) arst = true; wr({at}, v); }}' if m else
+                                   f'        wr({at}, bits({b0 + lo}, {n}, cyc));')
                 out += [f'        {flag} = true;', '      }']
             return out
 
@@ -5752,6 +5773,8 @@ class Split:
             L.append(f'      if (pr[{j}] - cc[{j}] >= chan[{ci}].nr && ({chg([ci])}) && pr[{j}] - (cc[{j}] = chan[{ci}].cons.load(std::memory_order_acquire)) >= chan[{ci}].nr) {{ why = ~{j}; return prog; }}')
         if resets:
             L.append(f'      if (rch) {{ {settle} if (t > rstT) late += differs(); rch = false; }}')
+        if arst:
+            L.append(f'      {settle}' if opt else f'      if (arst) {{ {settle} arst = false; }}')
         if ens:
             L.append('      if (on0 && t > 0) { on0 = false; ' + " ".join(f"shut0 += rd(top.{a}, {b}, {n}) != en0[{k}];" for k, (a, b, n) in enumerate(ens)) + ' }')
         # Evals: Verilator settles input changes before it processes a clock edge in the

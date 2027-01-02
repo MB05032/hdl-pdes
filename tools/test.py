@@ -97,6 +97,7 @@ GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threa
     ("idle", "inst:designs/specs/idle_4.json", 3000, "1,4", "clk=1,cks=200", {"HDLPDES_RING": "2"}),    # partitions that hardly ever look at their inputs
     ("latches", "inst:designs/specs/latches_2.json", 5000, "1,2", ""),        # latches that are open when their data changes
     ("queues", "inst:designs/specs/queues_2.json", 5000, "1,2", ""),          # a bus goes through a queue, and behind it only a part of it is read
+    ("pinrst", "inst:designs/specs/pinrst_2.json", 5000, "1,2", ""),          # data inputs reset registers, half a cycle before others sample them
 ]
 WHOLE = [("mdsoc_4x2", "hier:4"), ("mdsoc_2x2", "partan:hier:4"), ("picorv32_mc4", "inst:designs/specs/picorv32_mc4_cores.json"),      # see whole()
          ("clksoc", "inst:designs/specs/clksoc_gen5.json"), ("clksoc_c8", "inst:designs/specs/clksoc_c8_cores.json"),
@@ -131,11 +132,12 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
 # or when a unit settles before one of its phases (1097);
 # data inputs that make clock edges (3003, 3008), or reset a divider (3009); a partition that reads a clock as data and has nothing else to do at
 # its falling edge (6111). Cut die by die: a clock maker copied into a die that did not have it in the recording (207), outputs that another die
-# put out in the recording (217), a recording without exact resets for a die that needs them (219)
+# put out in the recording (217), a recording without exact resets for a die that needs them (219); data inputs that reset registers half a cycle
+# before others sample them (404)
 RANDOM = ["5 11 13 19 20 31 34 36 40 41:51 1097", "43 48 50 53 58 --with mux", "28 37 39 --with open", "10 21 36 --with div,free",
           "329 350 502 510 524 --with div,free,open", "715 --with mux,icg,open,free,rst", "1223 --with div,free,open,mux,icg", "934 1097 --auto",
           "3003 3008 3009 --with pin,mux", "6111 --with srst,ckd,rst,div", "1:12 --dies", "207 217 219 --dies --with init,nest",
-          "301:306 --whole --with nest,icg,mux,div"]
+          "301:306 --whole --with nest,icg,mux,div", "404 --with nest,twin,rst,init,pin,mux"]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
     (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),
