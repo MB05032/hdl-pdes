@@ -369,57 +369,78 @@ def clock_bits(F, top):
     """Bits of the top module that reach a clock pin (flop or memory clock, latch enable,
     or such a pin inside an instance) through combinational cells: a clock or something
     that makes one. Each gets its own boundary port, so that a bus carrying
-    several clocks (a clock manager's output struct) has one support per clock."""
+    several clocks (a clock manager's output struct) has one support per clock.
+    An input port of a unit counts as a whole. A module that stays one in a unit (Split._repeated) is seen as if it were flattened."""
     mods = F["modules"]
-    memo = {}
-    ckpins = {"$dlatch": ["EN"], "$adlatch": ["EN"]}
+    memo, drvs, pdir = {}, {}, {}
 
-    def marked(m):
-        M = mods[m]
-        drv = {}
-        for cn, c in M["cells"].items():
-            dirs = ({pn: q["direction"] for pn, q in mods[c["type"]]["ports"].items()}
-                    if c["type"] in mods else c.get("port_directions", {}))
-            for pn, d in dirs.items():
-                if d == "output":
-                    for x in c["connections"].get(pn, []):
-                        if isinstance(x, int):
-                            drv[x] = cn
-        seeds = []
-        for cn, c in M["cells"].items():
-            t, con = c["type"], c["connections"]
-            if t in mods:
-                for pn in ports(t):
-                    seeds += con.get(pn, [])
-            elif t == "$mem_v2":
-                seeds += con.get("WR_CLK", []) + con.get("RD_CLK", [])
-            elif t in SEQ_TYPES:
-                for pn in ckpins.get(t, ["CLK"]):
-                    seeds += con.get(pn, [])
-        mk, stack = set(), [x for x in seeds if isinstance(x, int)]
-        while stack:
-            x = stack.pop()
+    def dirs(c):
+        t = c["type"]
+        if t not in mods:
+            return c.get("port_directions", {})
+        if t not in pdir:
+            pdir[t] = {pn: q["direction"] for pn, q in mods[t]["ports"].items()}
+        return pdir[t]
+
+    def drivers(m):
+        return {x: cn for cn, c in mods[m]["cells"].items() for pn, d in dirs(c).items() if d == "output"
+                for x in c["connections"].get(pn, []) if isinstance(x, int)}
+
+    def back(m, drv, todo):
+        "The nets of module m that reach the nets todo through combinational cells."
+        cells, mk, todo = mods[m]["cells"], set(), [x for x in todo if isinstance(x, int)]
+        while todo:
+            x = todo.pop()
             if x in mk:
                 continue
             mk.add(x)
-            cn = drv.get(x)
-            if cn is None:
+            if x not in drv:
                 continue
-            c = M["cells"][cn]
-            if c["type"] in mods or c["type"] in SEQ_TYPES:
+            c = cells[drv[x]]
+            t, con = c["type"], c["connections"]
+            if t in SEQ_TYPES or t in mods and m == top:
                 continue
-            for pn, d in c.get("port_directions", {}).items():
-                if d == "input":
-                    stack += [y for y in c["connections"].get(pn, []) if isinstance(y, int)]
+            if t in mods:
+                got = [con.get(pn, [])[i:i + 1] for q, d in dirs(c).items() if d == "output"
+                       for k, y in enumerate(con.get(q, [])) if y == x for pn, i in follows(t, q, k)]
+            else:
+                got = [con.get(pn, []) for pn, d in dirs(c).items() if d == "input"]
+            todo += [y for v in got for y in v if isinstance(y, int)]
         return mk
 
-    def ports(m):
+    def inputs(m, mk):
+        return {(pn, i) for pn, q in mods[m]["ports"].items() if q["direction"] == "input" for i, x in enumerate(q["bits"]) if x in mk}
+
+    def follows(m, pn, i):
+        "The input bits of module m that bit i of its output pn follows, {(port, position)}."
+        if (m, pn, i) not in memo:
+            memo[m, pn, i] = set()
+            if m not in drvs:
+                drvs[m] = drivers(m)
+            memo[m, pn, i] = inputs(m, back(m, drvs[m], mods[m]["ports"][pn]["bits"][i:i + 1]))
+        return memo[m, pn, i]
+
+    def pins(m):
         if m not in memo:
             memo[m] = set()
-            mk = marked(m)
-            memo[m] = {pn for pn, q in mods[m]["ports"].items()
-                       if q["direction"] == "input" and mk.intersection(x for x in q["bits"] if isinstance(x, int))}
+            memo[m] = inputs(m, marked(m))
         return memo[m]
+
+    def marked(m):
+        todo = []
+        for c in mods[m]["cells"].values():
+            t, con = c["type"], c["connections"]
+            if t in mods and m == top:
+                for pn in {pn for pn, _ in pins(t)}:
+                    todo += con.get(pn, [])
+            elif t in mods:
+                for pn, i in pins(t):
+                    todo += con.get(pn, [])[i:i + 1]
+            elif t == "$mem_v2":
+                todo += con.get("WR_CLK", []) + con.get("RD_CLK", [])
+            elif t in SEQ_TYPES:
+                todo += con.get("EN" if t in ("$dlatch", "$adlatch") else "CLK", [])
+        return back(m, drivers(m), todo)
     return marked(top)
 
 
@@ -3811,7 +3832,8 @@ class Split:
 
     def _edges(self, m, x, r, ck):
         """One step of a support trace from net bit x of module m (r: reset-class):
-        (support items found here, (net, r) pairs to follow)."""
+        (support items found here, (net, r) pairs to follow). Per output bit also goes a trace for data (ck 0) through a module
+        that stays one in a unit, as if it were flattened."""
         M, drv, inbit = self._modinfo(m)
         if x in inbit:
             pb = M["ports"][inbit[x]]["bits"]
@@ -3830,7 +3852,7 @@ class Split:
             if g != x:                            # a (gated) copy of another net
                 return sup, [(g, r)]
         if t in self.post["modules"]:            # submodule instance
-            for item in (self._instsup(t, con, opn, x, min(ck, 2)) if ck else self._modsup(t, opn)):
+            for item in (self._instsup(t, con, opn, x, min(ck or 1, 2)) if ck or m in self.known else self._modsup(t, opn)):
                 if item[0] in ("in", "rst"):
                     kids += [(y, r or item[0] == "rst") for y in pbits(con, item[1]) if isinstance(y, int)]
                 elif not r:
@@ -4128,8 +4150,11 @@ class Split:
             res = set()
             for c in self.post["modules"][m]["cells"].values():
                 t, con = c["type"], c["connections"]
-                pins = self.ASYNC.get(t) or (self._asyncports(t) if t in self.post["modules"] else ())
-                for x in {x for q in pins for x in con.get(q, []) if isinstance(x, int)}:
+                if t in self.known and m in self.known:      # (a module that stays one in a unit: as if it were flattened)
+                    pins = [con.get(q, [])[i:i + 1] for q, ix in self._asyncbits(t).items() for i in ix]
+                else:
+                    pins = [con.get(q, []) for q in self.ASYNC.get(t) or (self._asyncports(t) if t in self.post["modules"] else ())]
+                for x in {x for v in pins for x in v if isinstance(x, int)}:
                     res |= {pname(it[1]) for it in self._netsup(m, x) if it[0] in ("in", "rst")}
             self._lmemo[key] = res
         return self._lmemo[key]
