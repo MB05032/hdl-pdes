@@ -4703,7 +4703,7 @@ class Split:
               '  std::vector<std::thread> th;',
               '  for (int i = 1; i < nthr; i++) th.emplace_back(work, i);',
               '  { // thread 0 starts the clock once everyone has built its models',
-              '    for (int p : mine[0]) mk(p);', *(['    if (live) for (int p : players) mk(p);'] if self.played else []),
+              '    for (int p : mine[0]) mk(p);', *(['    if (live) for (int p : players) { mk(p); linked.push_back(static_cast<Player*>(P[p])); }'] if self.played else []),
               '    ready.fetch_add(1); while (ready.load() < nthr) spin();',
               '    t0 = std::chrono::steady_clock::now(); c0 = __rdtsc();',
               '    for (int seg = warm ? 0 : 1; seg < 2; seg++) {',
@@ -5714,6 +5714,11 @@ class Split:
             x = extra[P]
             return chg([ci for _, ci, _ in x["outs"]] + x["ck"] + x["latch"])
 
+        def onward(cis, ind):
+            "In a connected run, what was just sent to other dies goes there before the next eval."
+            far = [ci for ci in cis if self.chans[ci]["dst"] in self.played]
+            return [f'{ind}if (live && ({chg(far)})) {{ bool all_; serve(all_, true); }}'] if far else []
+
         def data(late, flag):
             "The data inputs of the clocks that fall now (late: those that change after all clock events, see _late_inputs)."
             bydom, out = collections.defaultdict(list), []
@@ -5776,7 +5781,7 @@ class Split:
                 L.append(f'          if (pend{owes}) {{ EV(1); pend = false; }}')
             for j, ci, ch in x["outs"]:
                 L.append(f'          if ({chg([ci])}) publish{j}(t);')
-            L.append('        }')
+            L += onward([ci for _, ci, _ in x["outs"]], '          ') + ['        }']
             if li + 1 < len(levels):
                 L += [f'        ph = {at}; prog = true; continue;', '      }']
             else:
@@ -5876,6 +5881,7 @@ class Split:
                       f'          if (k_ == 0) publish{j}(c_); else publishAt{j}(c_, k_); lpub{j} = c_; }} }}']
             else:
                 L.append(f'      if ({chg([ci])}) publish{j}(t);')
+        L += onward([ci for _, ci, _ in plain], '      ')
         if levels:
             L.append('      if (' + " || ".join(active(P) for P in levels) + ') { ph = 1; prog = true; continue; }')
         L += lastin + ['      tick(); prog = true;', '    }']

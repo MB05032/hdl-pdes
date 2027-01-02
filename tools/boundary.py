@@ -223,25 +223,30 @@ static void playOpen(const std::string& d, const std::vector<std::array<int, 2>>
     t.n = s.st_size / (8 * t.st); void* m = mmap(nullptr, s.st_size, PROT_READ, MAP_SHARED, fd, 0); close(fd);
     if (m == MAP_FAILED) { perror(d.c_str()); exit(2); } madvise(m, s.st_size, MADV_SEQUENTIAL); t.b = (const uint64_t*)m; } }
 // HDLPDES_LINK=DIR: the other dies are not played but simulated at the same time, by programs of their own, and a recording is only needed for a run
-// that checks. DIR/<recorded channel> is a ring with
-// what that channel carries: a message for every time at which it can change, {number + 1 | time, next time, changed, words}, as in Chan.
-// The sender makes it. (Another computer: tools/relay.cpp keeps the rings of two directories the same)
-static std::vector<Wire> wires;
-static Wire::Run thisRun(int nw) { Wire::Run x{}; snprintf(x.key, sizeof x.key, "%s", RECKEY); x.cycles = cycles; x.seed = seed; x.nw = nw; x.nr = std::max<uint64_t>(NR, 16);
+// that checks. A recorded channel between two of them has a ring for each channel here that brings a part of it, DIR/<recorded channel>.<part>: its
+// part of the message for every time at which the recorded channel can change, {number + 1 | time, next time, changed, words}, as in Chan. The sender
+// makes them. (Another computer: tools/relay.cpp keeps the rings of two directories the same)
+struct Ring : Wire { int of, from; };                                    // (the recorded channel; the channel here that brings it, -1: it comes from there)
+static std::vector<Ring> rings;
+static Wire::Run thisRun() { Wire::Run x{}; snprintf(x.key, sizeof x.key, "%s", RECKEY); x.cycles = cycles; x.seed = seed; x.nr = std::max<uint64_t>(NR, 16);
   double most = 0, rate = 0; for (int c = 0; c < K; c++) { most = std::max(most, 2.0 * r[c]); rate += 1.0 / r[c]; if (c < 32) x.ratio[c] = r[c]; }
   while (x.nr < 2 * most * rate + 8 && x.nr < 65536) x.nr *= 2;          // (what comes between two edges of the slowest clock, twice)
   return x; }
+static void ringMake(const std::string& d, int of, int from, int part, int parts, const std::vector<Wire::Piece>& ps) { Ring w; w.of = of; w.from = from;
+  Wire::Run x = thisRun(); x.parts = parts; x.nb = ps.size(); for (const auto& p : ps) if (p.here != Wire::CONST) x.nw = std::max(x.nw, (p.here + p.n + 63) / 64);
+  w.make(d + "/" + std::to_string(of) + "." + std::to_string(part), x, ps.data()); rings.push_back(w); }
+// needs: {first bit, bits} of what this program reads. (If nothing of that is in a ring, its sender waits for nobody)
+static void ringOpen(const std::string& d, int of, const std::vector<std::array<uint64_t, 2>>& needs) { const Wire::Run x = thisRun(); uint64_t parts = 1;
+  for (uint64_t k = 0; k < parts; k++) { Ring w; w.of = of; w.from = -1;
+    w.open(d + "/" + std::to_string(of) + "." + std::to_string(k), getenv("HDLPDES_STALL") ? atof(getenv("HDLPDES_STALL")) : 60);
+    if (memcmp(&x, &w.h->run, offsetof(Wire::Run, parts))) {
+      fprintf(stderr, "%s: that die was built for another split into dies, or runs for other cycles, with another seed or other clock ratios\n", w.name.c_str()); exit(2); }
+    bool any = false; for (auto [bit, n] : needs) for (auto* p = w.at(bit); p < w.end() && p->there < bit + n; p++) any |= p->here != Wire::CONST;
+    if (!any) w.h->cons.store(Wire::NOBODY, std::memory_order_release);
+    parts = w.h->run.parts; rings.push_back(w); } }
 // The values before the first clock edge depend on each other across the dies, as they do across partitions (startValues). So the first START messages of
 // every ring are rounds in which each die says what it starts with, as far as it knows what the others start with
-static std::vector<std::vector<uint64_t>> starts;                        // by recorded channel
-static Wire& wire(int ci) { if (ci >= (int)wires.size()) wires.resize(ci + 1); return wires[ci]; }
-static void wireMake(const std::string& d, int ci, int nw) { wire(ci).make(d + "/" + std::to_string(ci), thisRun(nw)); }
-static void wireOpen(const std::string& d, int ci, int nw) { Wire& w = wire(ci); w.open(d + "/" + std::to_string(ci), getenv("HDLPDES_STALL") ? atof(getenv("HDLPDES_STALL")) : 60);
-  Wire::Run x = thisRun(nw); x.nr = w.nr; x.st = w.st;
-  if (memcmp(&x, &w.h->run, sizeof x)) {
-    fprintf(stderr, "%s: that die was built for another split into dies, or runs for other cycles, with another seed or other clock ratios\n", w.name.c_str()); exit(2); } }
-// (a channel of which this program needs nothing: its sender waits for nobody)
-static void wireDeaf(const std::string& d, int ci, int nw) { wireOpen(d, ci, nw); wires[ci].h->cons.store(Wire::NOBODY, std::memory_order_release); }
+static std::vector<std::vector<uint64_t>> starts;                        // by ring
 // what this die puts out as constants in recorded channels: {channel, first bit, bits, value, name}
 struct Fixed { int w, bit, n; uint64_t v; const char* name; };
 static std::vector<Fixed> fixeds;
@@ -251,12 +256,13 @@ struct Player : Stepper {
     int64_t c = -1; uint64_t i = 0, cc = 0; std::vector<uint64_t> w, x; std::vector<int> to; bool any = false;
     bool upTo(int64_t t) { bool any = false; for (Src& a : s) while (a.b + a.st < a.e && (int64_t)a.b[a.st] <= t) { a.b += a.st; any = true; } return any; }
     void value(std::vector<uint64_t>& v, bool early = true) const { for (const auto& p : ps) if (early || !p[4]) put(v.data(), p[2], p[3], get(s[p[0]].b + 1, p[1], p[3])); } };
-  // HDLPDES_LINK. A ring from there, as far as one line from there has read it ({time, words}: what it said last), and a ring to there: what comes in
-  // here, put together as that die expects it {line, its bit, bit there, bits}
-  struct Feed { int w; uint64_t i = 0; int64_t h = -2; std::vector<uint64_t> v; };
-  struct Post { int w, nw; std::vector<std::array<int, 4>> ps; std::vector<int> ls; int64_t c = -1; uint64_t i = 0, cc = 0; std::vector<uint64_t> x, y; };
+  // HDLPDES_LINK. A ring from there, as far as one line from there has read it ({time, words}: what it said last), and what goes there, put together from
+  // what comes in here {line, its bit, bit there, bits}: a part of recorded channel `of`, for ring w, or if this run records, all of it (w = -1)
+  struct Feed { int w; uint64_t i = START; int64_t h = -2; std::vector<uint64_t> v; };
+  struct Post { int w, of, nw; std::vector<std::array<int, 4>> ps{}; std::vector<int> ls{}; int64_t c = -1; uint64_t i = START, cc = 0;
+    std::vector<uint64_t> x = std::vector<uint64_t>(nw + 1), y = x, s = std::vector<uint64_t>(nw + 3); };
   std::vector<Feed> feeds; std::vector<Post> posts; std::map<int, std::vector<int>> fw; mutable int64_t early = 0;
-  std::vector<Line> out, in; const char* const* names = nullptr; unsigned calls = 0; std::atomic<bool> held{false};   // (by a thread: see serve)
+  std::vector<Line> out, in; const char* const* names = nullptr; unsigned calls = 0; std::atomic<bool> held{false}, more{false};   // (see serve)
   uint64_t nbad = 0; int64_t tbad = INT64_MAX; std::string bad;           // messages that differ from the recording, the first one
   // v: for every channel {sends?, number, words, shares words with others?, sender, recorded channels, their numbers.., pieces, {which of them, bit there,
   // bit here, bits, comes once more in the same time step?}..}, then -1; the recorded channels to there from the die that is simulated, then -1. nm: the names of the pieces that come in
@@ -265,32 +271,45 @@ struct Player : Stepper {
       const int* cs = v + 1;
       for (int n = *v++; n--; v++) { if (*v >= (int)tapes.size()) tapes.resize(*v + 1);
         const Tape& t = tapes[*v]; l.s.push_back({t.b, t.b + t.n * t.st, t.st, -1}); }
-      for (int n = *v++; n--; v += 5) { l.ps.push_back({v[0], v[1], v[2], v[3], v[4]}); at += !o; if (live && !o) post(cs[v[0]], l, v); }
-      if (live && o) for (Src& a : l.s) { const int w = cs[&a - l.s.data()]; a.feed = feeds.size(); fw[w].push_back(a.feed);
-          if (w >= (int)starts.size()) starts.resize(w + 1);
-          starts[w].resize(wires[w].nw); feeds.push_back({w, START, -2, {(uint64_t)-1}}); feeds.back().v.insert(feeds.back().v.end(), starts[w].begin(), starts[w].end()); }
+      for (int n = *v++; n--; v += 5) { l.ps.push_back({v[0], v[1], v[2], v[3], v[4]}); at += !o; if (live && !o && !recf.empty()) whole(cs[v[0]], l, v); }
+      if (live) { if (o) feed(l, cs); else post(l); }
       (o ? out : in).push_back(l); }
-    if (live) for (v++; *v >= 0; v++) posted(*v);                          // (all that the recorded partition got from here, if only constants)
+    if (live && !recf.empty()) for (v++; *v >= 0; v++) whole(*v);          // (all that the recorded partition got from here, if only constants)
     for (Line& l : out) { for (Src& a : l.s) if (live) a.b = feeds[a.feed].v.data();
       l.value(l.w); send(l, true); } }
+  // what this line sends comes from rings: of recorded channels cs[..], those with its bits, and the constants in them
+  void feed(Line& l, const int* cs) { std::vector<std::array<int, 5>> ps; l.s.clear(); starts.resize(rings.size());
+    for (int w = 0; w < (int)rings.size(); w++) { const Ring& R = rings[w]; const size_t n = ps.size(); if (R.from >= 0) continue;
+      for (const auto& p : l.ps) if (const uint64_t lo = p[1], hi = lo + p[3]; cs[p[0]] == R.of) for (auto* q = R.at(lo); q < R.end() && q->there < hi; q++) {
+            const uint64_t a = std::max(lo, q->there), b = std::min(hi, q->there + q->n); const int to = p[2] + (a - lo), at = a - q->there, n = b - a;
+            if (q->here == Wire::CONST) put(l.w.data(), to, n, q->from >> at); else ps.push_back({(int)l.s.size(), (int)q->here + at, to, n, 0}); }
+      if (ps.size() == n) continue;
+      starts[w].resize(R.nw); fw[w].push_back(feeds.size()); l.s.push_back({nullptr, nullptr, 0, (int)feeds.size()});
+      feeds.push_back({w}); feeds.back().v = starts[w]; feeds.back().v.insert(feeds.back().v.begin(), (uint64_t)-1); }
+    l.ps = ps; }
+  // what comes in on this line goes into the rings of its own ...
+  void post(Line& l) { const int me = in.size();
+    for (int w = 0; w < (int)rings.size(); w++) if (const Ring& R = rings[w]; R.from == l.ci) { l.to.push_back(posts.size()); posts.push_back({w, R.of, R.nw});
+        posts.back().ls = {me}; for (const auto& p : R) if (p.here != Wire::CONST) posts.back().ps.push_back({me, (int)p.from, (int)p.here, (int)p.n}); } }
+  // ... and into the recording, with what comes in on the others
+  int whole(int of) { for (size_t o = 0; o < posts.size(); o++) if (posts[o].w < 0 && posts[o].of == of) return o;
+    posts.push_back({-1, of, NWW[of]}); for (const Fixed& k : fixeds) if (k.w == of) put(posts.back().x.data(), k.bit, k.n, k.v);
+    return posts.size() - 1; }
+  void whole(int of, Line& l, const int* v) { const int o = whole(of), me = in.size(); Post& q = posts[o]; q.ps.push_back({me, v[2], v[1], v[3]});
+    if (q.ls.empty() || q.ls.back() != me) { q.ls.push_back(me); l.to.push_back(o); } }
   // round n of the start: to the others, what this die starts with, as far as it is known (Chan::first); from them, has anything changed?
-  void startSend(int n) { for (Post& o : posts) { for (const auto& p : o.ps) put(o.x.data(), p[2], p[3], get(chan[in[p[0]].ci].first.data(), p[1], p[3]));
-      Wire& w = wires[o.w]; while (!w.room(n, o.cc)) usleep(10);
+  void startSend(int n) { for (Post& o : posts) { if (o.w < 0) continue;
+      for (const auto& p : o.ps) put(o.x.data(), p[2], p[3], get(chan[in[p[0]].ci].first.data(), p[1], p[3]));
+      Wire& w = rings[o.w]; while (!w.room(n, o.cc)) usleep(10);
       uint64_t* s = w.slot(n); s[0] = s[1] = (uint64_t)-1; s[2] = 1; memcpy(s + 3, o.x.data(), 8 * o.nw); w.pub(n); } }
   bool startGet(int n) { bool any = false;
-    for (const auto& [ci, fs] : fw) { Wire& w = wires[ci]; for (uint64_t i = 0; !w.has(n); i++) if (i > 1000) usleep(10);
-      if (memcmp(starts[ci].data(), w.slot(n) + 3, 8 * w.nw)) { memcpy(starts[ci].data(), w.slot(n) + 3, 8 * w.nw); any = true; }
+    for (const auto& [k, fs] : fw) { Wire& w = rings[k]; for (uint64_t i = 0; !w.has(n); i++) if (i > 1000) usleep(10);
+      if (memcmp(starts[k].data(), w.slot(n) + 3, 8 * w.nw)) { memcpy(starts[k].data(), w.slot(n) + 3, 8 * w.nw); any = true; }
       w.h->cons.store(n + 1, std::memory_order_release); }
     return any; }
-  int posted(int w) { for (size_t o = 0; o < posts.size(); o++) if (posts[o].w == w) return o;
-    const int nw = wires[w].nw; posts.push_back({w, nw, {}, {}, -1, START, 0, std::vector<uint64_t>(nw + 1), std::vector<uint64_t>(nw + 1)});
-    for (const Fixed& k : fixeds) if (k.w == w) put(posts.back().x.data(), k.bit, k.n, k.v);
-    return posts.size() - 1; }
-  void post(int w, Line& l, const int* v) { const int o = posted(w), me = in.size(); Post& q = posts[o]; q.ps.push_back({me, v[2], v[1], v[3]});
-    if (q.ls.empty() || q.ls.back() != me) { q.ls.push_back(me); l.to.push_back(o); } }
   // all that this line needs for its message of time t has come (or, if it has sent its last one, all that there is)
   bool come(Line& l, int64_t t) { bool all = true;
-    for (Src& a : l.s) { Feed& f = feeds[a.feed]; Wire& w = wires[f.w];
+    for (Src& a : l.s) { Feed& f = feeds[a.feed]; Wire& w = rings[f.w];
       while (f.h <= t) { if (!w.has(f.i)) { all = false; break; }
         const uint64_t* s = w.slot(f.i);
         if (s[2]) { if (f.i > START) l.any = true;
@@ -299,7 +318,7 @@ struct Player : Stepper {
         f.h = (int64_t)s[1]; if (!(++f.i & (w.nr / 8 - 1))) { uint64_t n = UINT64_MAX; for (int x : fw[f.w]) n = std::min(n, feeds[x].i); w.h->cons.store(n, std::memory_order_release); } } }
     return all; }
   bool talk() { bool any = false, all = true;
-    if (!early) { early = 1; for (const Post& o : posts) __atomic_store_n(&wires[o.w].h->ready, 1, __ATOMIC_RELEASE); }   // (this program has built its models)
+    if (!early) { early = 1; for (Ring& w : rings) if (w.from >= 0) __atomic_store_n(&w.h->ready, 1, __ATOMIC_RELEASE); }   // (this program has built its models)
     for (Line& l : out) { const uint64_t nr = chan[l.ci].nr;
       while (l.c < T) { if (l.i - l.cc >= nr && l.i - (l.cc = chan[l.ci].cons.load(std::memory_order_acquire)) >= nr) break;
         if (!come(l, l.c)) break;
@@ -313,13 +332,14 @@ struct Player : Stepper {
         const uint64_t* s = C.slot(l.i); if (check) compare(l, s); else if (s[2] || l.all || l.nw <= 4) memcpy(l.w.data(), s + 3, 8 * l.nw);
         l.c = (int64_t)s[1]; __atomic_store_n(&l.i, l.i + 1, __ATOMIC_RELAXED); C.cons.store(l.i, std::memory_order_release); any = true; }
       all &= l.i && l.c >= T; }
-    for (Post& o : posts) { Wire& w = wires[o.w];
+    for (Post& o : posts) { Ring* w = o.w < 0 ? nullptr : &rings[o.w];
       while (o.c < T) { bool ok = true; for (int i : o.ls) ok &= in[i].i && in[i].c > o.c;
-        if (!ok || !w.room(o.i, o.cc)) break;
+        if (!ok || (w && !w->room(o.i, o.cc))) break;
         for (const auto& p : o.ps) put(o.x.data(), p[2], p[3], get(in[p[0]].w.data(), p[1], p[3]));
-        uint64_t* s = w.slot(o.i); const bool d = o.c < 0 || o.x != o.y; const int64_t n = nxtw(o.w, o.c);
-        s[0] = (uint64_t)o.c; s[1] = (uint64_t)n; s[2] = d; if (d) { memcpy(s + 3, o.x.data(), 8 * o.nw); o.y = o.x; if (!recf.empty()) rec(o.w, s, o.nw); }
-        o.c = n; w.pub(o.i); __atomic_store_n(&o.i, o.i + 1, __ATOMIC_RELAXED); any = true; }
+        uint64_t* s = w ? w->slot(o.i) : o.s.data(); const bool d = o.c < 0 || o.x != o.y; const int64_t n = nxtw(o.of, o.c);
+        s[0] = (uint64_t)o.c; s[1] = (uint64_t)n; s[2] = d; if (d) { memcpy(s + 3, o.x.data(), 8 * o.nw); o.y = o.x; }
+        if (w) w->pub(o.i); else if (d) rec(o.of, s, o.nw);
+        o.c = n; __atomic_store_n(&o.i, o.i + 1, __ATOMIC_RELAXED); any = true; }
       all &= o.c >= T; }
     __atomic_store_n(&done, all, __ATOMIC_RELAXED); return any; }
   void send(Line& l, bool d) { Chan& C = chan[l.ci]; uint64_t* s = C.slot(l.i);
@@ -351,17 +371,27 @@ struct Player : Stepper {
           (unsigned long long)a, l.from, (unsigned long long)b), z); tbad = t; return; } } }
   // (a die whose program is not ready yet: time goes on)
   int64_t at() const override { int64_t n = 0; for (auto* v : {&out, &in}) for (const Line& l : *v) n += __atomic_load_n(&l.i, __ATOMIC_RELAXED);
-    for (const Feed& f : feeds) if (!__atomic_load_n(&wires[f.w].h->ready, __ATOMIC_RELAXED)) return n + ++early;
+    for (const Feed& f : feeds) if (!__atomic_load_n(&rings[f.w].h->ready, __ATOMIC_RELAXED)) return n + ++early;
     for (const Post& o : posts) n += __atomic_load_n(&o.i, __ATOMIC_RELAXED);
     return n; }
   void stuck(int p) const override { if (!live) { fprintf(stderr, "  partition %d is played and waits for nothing\n", p); return; }
     for (const Line& l : out) if (l.c < T) for (const Src& a : l.s) if (const Feed& f = feeds[a.feed]; f.h <= l.c) {
-          fprintf(stderr, "  partition %d is simulated elsewhere: nothing from there in %s after time %lld\n", p, wires[f.w].name.c_str(), (long long)f.h); return; }
+          fprintf(stderr, "  partition %d is simulated elsewhere: nothing from there in %s after time %lld\n", p, rings[f.w].name.c_str(), (long long)f.h); return; }
     fprintf(stderr, "  partition %d is simulated elsewhere, and has sent all that it can\n", p); }
 #ifdef HDLPDES_STATE
   void state(FILE*) override {}
 #endif
 };
+// In a connected run, the players belong to no thread. Every thread looks after them between its evals, one at a time, so that what comes from other dies
+// does not wait for the end of an eval as long as any thread is idle; and when it has just sent something to them, before its next eval (must: a thread
+// that is at it already goes through them once more)
+static std::vector<Player*> linked;
+static bool serve(bool& all, bool must = false) { bool any = false;
+  for (Player* q : linked) { if (__atomic_load_n(&q->done, __ATOMIC_RELAXED)) continue;
+    all = false; if (must) q->more.store(true);
+    while (!q->held.load() && !q->held.exchange(true)) {
+      q->more.store(false); any |= q->talk(); q->held.store(false); if (!q->more.load()) break; } }
+  return any; }
 // Was everything as in the recording?
 static bool playSame(const std::string& d, const std::vector<Stepper*>& P, const std::vector<const std::string*>& po) {
   bool ok = true;
@@ -449,7 +479,7 @@ def link(sp, rec, X, arrive):
     for ci in sorted({*io["needs"], *io["gives"]}):
         ev = ["nextRst(t)" if c is None else f"nextEdge(t, {sp.clocks.index(c)}, {e})" for c, e in rec.chans[ci]["at"]]
         L.append(f"    case {ci}: " + " ".join(f"n = std::min<int64_t>(n, {x});" for x in ev) + " break;")
-    return L + ["  } return n; }"]
+    return L + ["  } return n; }", f"static const int NWW[] = {{{', '.join(str(ch['nw'] if ch else 0) for ch in rec.chans)}}};   // words of the recorded channels"]
 
 
 def table(sp, rec, X):
@@ -527,15 +557,19 @@ def player(sp, p):
 
 
 def serve(sp):
-    """C++ for main(): in a connected run, the players belong to no thread. Every thread looks after them between its evals, one at a time: what comes
-    from other dies or goes to them does not wait for the end of an eval, as long as any thread is idle."""
+    "C++ for main(): in a connected run, the players belong to no thread (see serve in PLAYER)."
     return [f"  const std::vector<int> players{{{', '.join(map(str, sp.played))}}};",
-            "  if (live) for (auto& m : mine) m.erase(std::remove_if(m.begin(), m.end(), [&](int p) { return std::count(players.begin(), players.end(), p) > 0; }), m.end());",
-            "  auto serve = [&](bool& all) { bool any = false;",
-            "    for (int p : players) { auto* q = static_cast<Player*>(P[p]); if (__atomic_load_n(&q->done, __ATOMIC_RELAXED)) continue;",
-            "      all = false; if (q->held.load(std::memory_order_relaxed) || q->held.exchange(true, std::memory_order_acquire)) continue;",
-            "      any |= q->talk(); q->held.store(false, std::memory_order_release); }",
-            "    return any; };"]
+            "  if (live) for (auto& m : mine) m.erase(std::remove_if(m.begin(), m.end(), [&](int p) { return std::count(players.begin(), players.end(), p) > 0; }), m.end());"]
+
+
+def made(sp, ci):
+    "C++ that makes the rings of a recorded channel to another die."
+    by = [(c, v) for c, x in sorted(sp.taken.items()) for v in [[q for q in x if q[0] == ci]] if v] or [(-1, [])]
+    out, fixed = [], [(bit, n, "Wire::CONST", f"{v}u") for w, bit, n, v, _ in sp.links["fixed"] if w == ci]
+    for i, (c, v) in enumerate(by):
+        ps = [(q[1], q[3], sum(x[3] for x in v[:j]), q[2]) for j, q in enumerate(v)] + fixed * (not i)
+        out.append(f"ringMake(d, {ci}, {c}, {i}, {len(by)}, {{{', '.join('{%s, %s, %s, %s}' % p for p in sorted(ps))}}});")
+    return out
 
 
 def begin(sp):
@@ -544,14 +578,14 @@ def begin(sp):
     sends, n = [ci for ci, ch in enumerate(sp.chans) if ch["src"] != ch["dst"]], len(sp.chans)
     if sp.played:
         sends, n = sp.links["gives"], 1 + max([*sp.links["gives"], *sp.links["needs"]], default=-1)
-        nw, k = dict(sp.needs), sp.links
-        rings = [f"wireMake(d, {ci}, {nw[ci]});" for ci in k["gives"]] + [f"{'wireOpen' if x else 'wireDeaf'}(d, {ci}, {nw[ci]});" for ci, x in k["needs"].items()]
+        k = sp.links
+        rings = [x for ci in k["gives"] for x in made(sp, ci)] + [f"ringOpen(d, {ci}, {{{', '.join(f'{{{bit}, {n}}}' for bit, n in x)}}});" for ci, x in k["needs"].items()]
         a += [f'  const std::string playd = getenv("HDLPDES_PLAY") ? getenv("HDLPDES_PLAY") : {json.dumps(os.path.join(os.path.abspath(sp.play["from"]), "rec"))};',
               "  live = getenv(\"HDLPDES_LINK\"); check = (dump || sums) && !recd;",
               '  if (recd && !live) { fprintf(stderr, "HDLPDES_RECORD: the other dies are played, and what they send is recorded already\\n"); return 2; }',
               "  if (check || !live) playOpen(playd, {" + ", ".join(f"{{{ci}, {n}}}" for ci, n in sp.needs) + "});"] + \
             ["  fixeds = {" + ", ".join(f"{{{ci}, {bit}, {n}, {v}u, {json.dumps(nm)}}}" for ci, bit, n, v, nm in k["fixed"]) + "};"] * bool(k["fixed"]) + \
-            ['  if (live) { const std::string d = getenv("HDLPDES_LINK"); ' + " ".join(rings) + " }"]
+            ['  if (live) { const std::string d = getenv("HDLPDES_LINK");', *("    " + x for x in rings), "  }"]
     return a, [f"  if (recd) recOpen(recd, {{{', '.join(map(str, sends))}}}, {n});"]
 
 

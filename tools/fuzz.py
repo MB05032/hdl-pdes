@@ -759,6 +759,8 @@ def dies(d, j, modes, cycles, whole, merged):
                 break
             except SystemExit as e:              # (as in the automatic flow: resets are signals like any other then)
                 if not sp.laxreset:
+                    if "the reset at time 0" in str(e):
+                        sys.exit("refused: the reset at time 0 closes a latch")
                     raise
                 if x["lax"]:
                     return followed(e)
@@ -819,7 +821,8 @@ def check(seed, a):
         what = "EQUAL " + (re.findall(r"one for each die, (\d+) partitions", out) or ["?"])[-1]
     elif a.auto and p and not p.returncode and any("monolithic" in x and "MATCH" in x and "MISMATCH" not in x for x in lines) and any("all equal" in x for x in lines):
         what = "EQUAL " + (re.findall(r"unit-level split of (\d+) partitions", out) or ["?"])[-1]
-    elif a.auto and p and (last.endswith(("(inside one unit)", "these dies cannot be simulated apart")) or "after the reset at time 0" in last or "nobody reads" in last):
+    elif a.auto and p and (last.endswith(("(inside one unit)", "these dies cannot be simulated apart")) or "nobody reads" in last
+                           or any("the reset at time 0" in x for x in lines[-4:])):
         what = f"refused: {last}"[:250]
     if not what:
         why = [ln for ln in lines if re.search(r"mismatch|DIFFER|differ|publish|should be|rror|failed|waits|wrong|not match", ln)] or lines[-1:]
