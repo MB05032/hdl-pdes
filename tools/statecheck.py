@@ -11,6 +11,7 @@ import re
 import subprocess
 
 import costs
+import cut
 import gsplit
 import verilator_ref as vr
 
@@ -91,6 +92,11 @@ class Registers:
         at = self._find(x, 1)
         return at and at[1]
 
+    def place(self, x):
+        "(instance, name) of the memory x."
+        P = self._find(x, 1)[0]
+        return P, x[len(P) + bool(P):]
+
     def of(self, x, full=False):
         """The flip-flops that the signal x holds, or a part of one (x[7:0]), from its lowest bit on (None: a constant). None if it
         is not made of flip-flops alone, or if the simulator may not keep all of it: a net that joins several registers has
@@ -169,6 +175,22 @@ def link(out, main, tables, dirs, libs):
     os.replace(out + ".new", out)
 
 
+def unread(sp, bad):
+    """Those of the registers bad, {name: [(instance, net or name of a memory)]}, that nothing in their unit reads, over any number of others. What
+    they would get from other partitions is not sent (cut.unread)."""
+    tree, dead, cell, units = costs.Tree(sp.design), {}, {}, getattr(sp, "unit_part", None) or ()
+
+    def idle(P, y):
+        m, u = tree.mod[P], next((P[:i] for i in [*(i for i, x in enumerate(P) if x == "."), len(P)] if P[:i] in units), "")
+        if m not in cell:
+            cell[m] = {c["parameters"]["MEMID"].lstrip("\\"): cn for cn, c in tree.H[m]["cells"].items() if c["type"] == "$mem_v2"}
+            cell[m].update((x, cn) for cn, c in tree.H[m]["cells"].items() if c["type"] in gsplit.SEQ_TYPES for x in c["connections"].get("Q", ()))
+        if u not in dead:
+            dead[u] = cut.idle(tree.H, tree.mod, u)
+        return dead[u](P, cell[m][y])
+    return {x for x, v in bad.items() if all(idle(P, y) for P, y in v)}
+
+
 def dump(cmd, path):
     """Runs a simulator; the values it writes at the end: per model a list."""
     subprocess.run(cmd, check=True, capture_output=True, env=dict(os.environ, HDLPDES_STATE=path))
@@ -223,7 +245,7 @@ def compare(sp, cycles, seed, ratios, threads):
     dirs = [os.path.join(sp.dir, f"obj_{mn}") for mn in var]
     exe = os.path.join(sp.dir, "Vstate")
     link(exe, os.path.join(sp.dir, "runtime.cpp"), tabs, dirs, [os.path.join(sp.dir, f"obj_{mn}", f"V{mn}__ALL.a") for mn in var])
-    seen, names, more, bad = set(), set(), 0, {}
+    seen, names, more, bad, where = set(), set(), 0, {}, {}
     for p, vals in enumerate(dump([exe, str(cycles), str(seed), "-", str(threads)] + ra, os.path.join(sp.dir, "state.txt"))):
         for x, v in zip(var[sp.cls[p]] if p in ident else (), vals):
             nm = clean(p, x)
@@ -234,14 +256,19 @@ def compare(sp, cycles, seed, ratios, threads):
                     names.add(nm)
                     if v != ref[nm]:
                         bad.setdefault(nm, (v, ref[nm]))
+                        where.setdefault(nm, []).extend([regs.place(nm)] if size else [b for b in bs if b])
             elif bs and any(b in bit for b in bs):
                 n = int(v.split()[1], 16)
                 seen.update(b for b in bs if b in bit)
                 names.add(nm)
-                if any(bit.get(b, n >> i & 1) != n >> i & 1 for i, b in enumerate(bs)):
+                if wrong := [b for i, b in enumerate(bs) if bit.get(b, n >> i & 1) != n >> i & 1]:
                     bad.setdefault(nm, (v, f"0 {sum(bit.get(b, 0) << i for i, b in enumerate(bs)):x}"))
+                    where.setdefault(nm, []).extend(wrong)
+    free = unread(sp, where) if bad else ()
+    bad = {x: v for x, v in bad.items() if x not in free}
     print(f"{sp.design} [{os.path.basename(sp.dir)}]: after {cycles} cycles {len(names):,} registers and memories compared, "
           + ("all equal" if not bad else f"{len(bad)} DIFFER: " + ", ".join(f"{x} ({v.split()[1]} instead of {r.split()[1]})" for x, (v, r) in sorted(bad.items())[:8]))
+          + f" (and {len(free)} that nobody reads, which are not: {', '.join(sorted(free)[:3])})" * bool(free)
           + f"; they hold {100 * (len(seen) + more) / max(1, regs.total):.1f}% of the design's {regs.total:,} bits of state", flush=True)
     if regs.total and not names:                 # (a model that this file does not understand is no agreement)
         return ["(nothing compared)"]

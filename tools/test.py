@@ -96,7 +96,11 @@ GSPLIT = [  # generic split (tools/gsplit.py): (design, partition, cycles, threa
     ("negclk", "inst:designs/specs/negclk_3.json", 5000, "1,3", ""),          # an inverted clock, a reset that ends at a falling edge
     ("idle", "inst:designs/specs/idle_4.json", 3000, "1,4", "clk=1,cks=200", {"HDLPDES_RING": "2"}),    # partitions that hardly ever look at their inputs
     ("latches", "inst:designs/specs/latches_2.json", 5000, "1,2", ""),        # latches that are open when their data changes
+    ("queues", "inst:designs/specs/queues_2.json", 5000, "1,2", ""),          # a bus goes through a queue, and behind it only a part of it is read
 ]
+WHOLE = [("mdsoc_4x2", "hier:4"), ("mdsoc_2x2", "partan:hier:4"), ("picorv32_mc4", "inst:designs/specs/picorv32_mc4_cores.json"),      # see whole()
+         ("clksoc", "inst:designs/specs/clksoc_gen5.json"), ("clksoc_c8", "inst:designs/specs/clksoc_c8_cores.json"),
+         ("queues", "inst:designs/specs/queues_2.json")]
 AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock ratios, partitions)
     ("mdsoc_2x2", "2000:12000", "", "3"),
     ("clksoc", "2000:12000", "clk=1,clk_aon=7", "4"),
@@ -130,7 +134,8 @@ AUTO = [  # automatic partitioning (tools/autosplit.py): (design, window, clock 
 # put out in the recording (217), a recording without exact resets for a die that needs them (219)
 RANDOM = ["5 11 13 19 20 31 34 36 40 41:51 1097", "43 48 50 53 58 --with mux", "28 37 39 --with open", "10 21 36 --with div,free",
           "329 350 502 510 524 --with div,free,open", "715 --with mux,icg,open,free,rst", "1223 --with div,free,open,mux,icg", "934 1097 --auto",
-          "3003 3008 3009 --with pin,mux", "6111 --with srst,ckd,rst,div", "1:12 --dies", "207 217 219 --dies --with init,nest"]
+          "3003 3008 3009 --with pin,mux", "6111 --with srst,ckd,rst,div", "1:12 --dies", "207 217 219 --dies --with init,nest",
+          "301:306 --whole --with nest,icg,mux,div"]
 RTL_EXTRA = [  # delta-cycle (event-driven) scheduling of RTL netlists
     (4, 4, "multilevel", "lazy", "unit", 4, ["--sched", "event"]),
     (4, 8, "random", "aggressive", "typed", 0, ["--sched", "event"]),
@@ -230,6 +235,17 @@ def between():
     got = sorted(set(re.findall(r"p(\d) -> p(\d):", out.stdout)))
     ok = got == [("0", "1"), ("1", "2"), ("2", "3"), ("3", "0")]
     return compared("gsplit", "picorv32_mc4", out) + [(ok, f"gsplit picorv32_mc4: the registers between the cores are{'' if ok else ' NOT'} with the core that writes them")]
+
+
+def whole(d, part):
+    """A large module that the design has in several places stays a module in the analysis (Split._repeated in tools/gsplit.py). The split has to be
+    the same with every module whole as with all of them flattened into their units."""
+    code = ('import sys; sys.path.insert(0, "tools"); import gsplit; sp = gsplit.Split(*sys.argv[1:]); print(len(sp.post["modules"]), file=sys.stderr); '
+            'print(sp.describe(), sp.runtime(), *(open(f).read() for _, f in sorted(sp.vfiles.items())))')
+    a, b = (subprocess.run([sys.executable, "-c", code, d, part], cwd=ROOT, capture_output=True, text=True, env=dict(os.environ, HDLPDES_KEEP=x)) for x in ("0", str(1 << 60)))
+    n, k = ((x.stderr.split() or ["?"])[-1] for x in (a, b))
+    ok = a.returncode == b.returncode == 0 and a.stdout == b.stdout and int(n) > int(k)
+    return [(ok, f"gsplit {d} [{part}]: {'the same' if ok else 'NOT the same'} split from an analysis with {n} modules and with {k}")]
 
 
 def memories():
@@ -424,6 +440,7 @@ def cases():
             C.append((f"gsplit {d} {part}" + f" gate {g}" * bool(g), d, lambda a=(d, part, n, th, r, more[0] if more else {}, g): gsplit(*a)))
         C += [("gsplit softrst reported", "softrst", reported), ("gsplit negclk unneeded", "negclk", unneeded),
               ("gsplit picorv32_mc4 between", "picorv32_mc4", between), ("gsplit memories", "rom", memories)]
+        C += [(f"gsplit {d} {part} whole", d, lambda a=(d, part): whole(*a)) for d, part in WHOLE]
     if "--random" in sys.argv:
         C.append(("random statements", "", pieces))
     for args in RANDOM if "--random" in sys.argv else ():

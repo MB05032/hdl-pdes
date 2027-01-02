@@ -67,22 +67,105 @@ def slice_of(nm, w, lo, n):
 
 def unread(mods, t, memo):
     "Input bits of the module t that nothing in it reads: {port: {position}}."
-    if t not in memo:
-        memo[t], rd = {}, set()
-        for c in mods[t]["cells"].values():
-            sub = c["type"] in mods
-            dirs = {p: q["direction"] for p, q in mods[c["type"]]["ports"].items()} if sub else c.get("port_directions", {})
-            skip = unread(mods, c["type"], memo) if sub else {}
+    got = used(mods, t, None, memo)[0]
+    return {p: s for p, q in mods[t]["ports"].items() if q["direction"] == "input" for s in [{i for i in range(len(q["bits"])) if (p, i) not in got}] if s}
+
+
+def used(mods, t, want, memo):
+    """What is read in the module t if its outputs `want`, {(port, position)}, are (None: all of them): (the input bits, {(port, position)}; the cells, None
+    for all of them; {instance: its `want`}). What a cell reads does not count if nobody reads the cell, over any number of others. Yosys has
+    removed such cells, but it does not see what is left unread of a module that stays one in t: a bus goes through a queue, and behind it
+    somebody needs a part of it."""
+    if (t, want) in memo:
+        return memo[t, want]
+    m, pdir = mods[t], {}
+    cells, ports = m["cells"], m["ports"]
+
+    def dirs(c):
+        k = c["type"]
+        if k not in mods:
+            return c.get("port_directions", {})
+        if k not in pdir:
+            pdir[k] = {p: q["direction"] for p, q in mods[k]["ports"].items()}
+        return pdir[k]
+    outs = [x for p, q in ports.items() if q["direction"] != "input" for i, x in enumerate(q["bits"]) if want is None or (p, i) in want]
+    live, asks = None, {}
+    if any(m.get("attributes", {}).get(x) for x in ("blackbox", "whitebox")):
+        got = lambda x: True  # noqa: E731
+    elif want is None and not any(c["type"] in mods for c in cells.values()):
+        rd = set(outs)
+        for c in cells.values():
+            d = dirs(c)
             for p, v in c["connections"].items():
-                if p in skip:
-                    rd.update(x for i, x in enumerate(v) if i not in skip[p])
-                elif dirs.get(p) != "output":
+                if d.get(p) != "output":
                     rd.update(v)
-        ports, a = mods[t]["ports"].items(), mods[t].get("attributes", {})
-        rd.update(x for _, q in ports if q["direction"] != "input" for x in q["bits"])
-        if not a.get("blackbox") and not a.get("whitebox"):
-            memo[t] = {p: s for p, q in ports if q["direction"] == "input" for s in [{i for i, x in enumerate(q["bits"]) if x not in rd}] if s}
-    return memo[t]
+        got = rd.__contains__
+    else:
+        n = 1 + max([x for g in (ports, m["netnames"]) for q in g.values() for x in _nets(q["bits"])] +
+                    [x for c in cells.values() for v in c["connections"].values() for x in _nets(v)], default=0)
+        drv, seen, live, todo, subs, kept = [()] * n, bytearray(n), set(), [], set(), {}         # (drv: net -> the cells that drive it)
+        for cn, c in cells.items():
+            d, me = dirs(c), (cn,)
+            for p, v in c["connections"].items():
+                if d.get(p) != "input":
+                    for x in _nets(v):
+                        drv[x] = drv[x] + me if drv[x] and cn not in drv[x] else drv[x] or me
+
+        def need(v):
+            for x in v:
+                if x.__class__ is int and not seen[x]:
+                    seen[x] = 1
+                    for cn in drv[x]:
+                        if cells[cn]["type"] in mods:
+                            subs.add(cn)
+                        elif cn not in live:
+                            live.add(cn)
+                            todo.append(cn)
+        need(outs)
+        for w in m["netnames"].values():
+            if _keep(w):
+                need(w["bits"])
+        for cn, c in cells.items():
+            if c["type"] in mods and stays(mods, c, kept):
+                subs.add(cn)
+            elif stays(mods, c, kept):
+                live.add(cn)
+                todo.append(cn)
+        while todo or subs:
+            cn = todo.pop() if todo else subs.pop()
+            c, d, v = cells[cn], dirs(cells[cn]), cells[cn]["connections"]
+            if c["type"] in mods:
+                ask = frozenset((p, i) for p, y in v.items() if d.get(p) != "input" for i, x in enumerate(y) if x.__class__ is int and seen[x])
+                if _keep(c) or len(ask) == sum(len(q["bits"]) for p, q in mods[c["type"]]["ports"].items() if d[p] != "input"):
+                    ask = None
+                asks[cn] = ask
+                need([v[p][i] for p, i in used(mods, c["type"], ask, memo)[0] if i < len(v.get(p, ()))])
+            else:
+                for p, y in v.items():
+                    if d.get(p) != "output":
+                        need(y)
+        got = lambda x: x.__class__ is int and seen[x]  # noqa: E731
+    memo[t, want] = {(p, i) for p, q in ports.items() if q["direction"] == "input" for i, x in enumerate(q["bits"]) if got(x)}, live, asks
+    return memo[t, want]
+
+
+def idle(mods, mod, root=""):
+    """A function of (instance, cell in its module): is that a cell inside of the instance `root` whose result never gets to an output of `root`?
+    mod: {path of an instance: its module}."""
+    memo, at = {}, {root: (mod[root], None)}
+
+    def want(P):
+        if P not in at:
+            i = P.rfind(".")
+            while i >= 0 and not (P[:i] in mod and P[i + 1:] in mods[mod[P[:i]]]["cells"]):      # (names can have dots)
+                i = P.rfind(".", 0, i)
+            at[P] = mod[P], used(mods, *want(P[:max(i, 0)]), memo)[2].get(P[i + 1:], frozenset())
+        return at[P]
+
+    def dead(P, cell):
+        live = used(mods, *want(P), memo)[1]
+        return live is not None and cell not in live
+    return dead
 
 
 def cut(F, top, single=frozenset(), split=None):

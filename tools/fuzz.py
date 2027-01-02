@@ -15,6 +15,8 @@ in mid-run, or that the reset at time 0 closed a latch from another partition (t
   tools/fuzz.py --auto ...                                  tools/autosplit.py finds the split instead of chance (a quick search)
   tools/fuzz.py --dies ...                                  the units are two to four dies, and each die is cut for itself (at random) while the others
                                                             are played from a recording; in the end the programs of all dies run connected
+  tools/fuzz.py --whole ...                                 all modules in the units stay modules in the analysis, not only large ones that
+                                                            are in several places (HDLPDES_KEEP=0)
 
 A design and its split that fail (or all, with --keep) stay in build/fuzz/SEED, with the messages in log.txt. A cut that the tools
 refuse (a combinational loop between partitions, say) counts as refused, not as a failure.
@@ -613,7 +615,7 @@ def make(seed, a):
         r.shuffle(part)
         spec, ix = {"units": dict(zip(g.units, part)), "record": True, **{x: spec[x] for x in ("exact_resets",) if x in spec}}, range(k)
     json.dump(spec, open(os.path.join(d, "cut.json"), "w"))
-    json.dump({"design": g.name, "seed": seed, "parts": len(ix), "dies": a.dies, "call": call, "features": [k for k, v in g.f.items() if v],
+    json.dump({"design": g.name, "seed": seed, "parts": len(ix), "dies": a.dies, "whole": a.whole, "call": call, "features": [k for k, v in g.f.items() if v],
                "ratio": ",".join(f"{c}={v}" for c, v in g.ratio.items())}, open(os.path.join(d, "run.json"), "w"))
     return d
 
@@ -627,6 +629,8 @@ def again(d, modes, cycles):
     os.environ.setdefault("HDLPDES_STALL", "20")
     if j.get("call"):
         os.environ["HDLPDES_CALL"] = str(j["call"])
+    if j.get("whole"):
+        os.environ["HDLPDES_KEEP"] = "0"
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import autosplit                                     # (they read the environment)
     import gsplit
@@ -799,8 +803,8 @@ def check(seed, a):
         cmd = auto(d, j, a.cycles)
         env.update({"HDLPDES_DEFS": os.path.join(d, "defs"), "HDLPDES_CFLAGS": "-O0", "HDLPDES_STALL": "20", "HDLPDES_CALL": str(j["call"] or ""),
                     "HDLPDES_MODELS": os.path.join(d, "models")})
-        env = {k: v for k, v in env.items() if v or k != "HDLPDES_CALL"}
-        print(" ".join([f"{k}={env[k]}" for k in ("HDLPDES_DEFS", "HDLPDES_CFLAGS", "HDLPDES_CALL", "HDLPDES_MODELS") if k in env] + cmd), file=open(os.path.join(d, "cmd"), "w"))
+        env = {**{k: v for k, v in env.items() if v or k != "HDLPDES_CALL"}, **({"HDLPDES_KEEP": "0"} if j["whole"] else {})}
+        print(" ".join([f"{k}={env[k]}" for k in ("HDLPDES_DEFS", "HDLPDES_CFLAGS", "HDLPDES_CALL", "HDLPDES_MODELS", "HDLPDES_KEEP") if k in env] + cmd), file=open(os.path.join(d, "cmd"), "w"))
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, env=env)
         out = p.stdout + p.stderr
@@ -846,6 +850,7 @@ def main():
     ap.add_argument("--again")
     ap.add_argument("--auto", action="store_true")
     ap.add_argument("--dies", action="store_true")
+    ap.add_argument("--whole", action="store_true")
     a = ap.parse_args()
     a.modes = a.modes.split(",")
     if a.again:

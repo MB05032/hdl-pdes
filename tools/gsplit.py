@@ -172,6 +172,7 @@ def vthreads(p):
 # are compiled without the gate in any case
 NBAGATE = os.environ.get("HDLPDES_NBAGATE", "0") not in ("", "0")
 EXACT_RESETS = os.environ.get("HDLPDES_EXACT_RESETS") == "1"      # see Split._trace
+KEEP_BITS = int(os.environ.get("HDLPDES_KEEP") or 50_000)         # see Split._repeated
 CHECK = "_check" if NBAGATE and nbagate.CHECK else ""      # models that check their gate after every eval (see nbagate.py)
 GATESRC = [os.path.join(os.path.dirname(os.path.abspath(nbagate.__file__)), x) for x in ("nbagate.py", "regroup.py")] if NBAGATE else []
 _T0 = __import__("time").time()
@@ -912,7 +913,7 @@ class Elaborated:
         self.key, self.mods, self.loose = key, None, 0
         self.flat = {}                           # module of a unit -> (what is in it, the module, loose outputs, what is known about
         self.below, self.auto = {}, None         # its ports without and with exact_resets), see Split._flatten; module -> it and
-                                                 # the modules in it; see rtlil.dump
+        self.often = None                        # the modules in it; see rtlil.dump; see Split._repeated
 
 
 class Split:
@@ -1255,14 +1256,48 @@ class Split:
             E.loose = loose_outputs(E.mods)
         return E
 
+    def _repeated(self):
+        """The modules that the design has in several places and that are large: one that stays a module saves KEEP_BITS bits of netlist. 50 copies
+        have to be enough for that, so a clock gate does not count, however many there are."""
+        E = self._elaborate()
+        if E.often is None:
+            M, kids, n, size, todo = E.mods, {}, collections.Counter(), {}, [self.design]
+            while todo:                          # (n: places in the text of the design, not instances)
+                m = todo.pop()
+                if m not in kids:
+                    kids[m] = collections.Counter(c["type"] for c in M[m]["cells"].values() if c["type"] in M)
+                    n.update(kids[m])
+                    todo += kids[m]
+            E.often = set()
+
+            def bits(m):                         # (of its netlist, without the modules that stay)
+                if m not in size:
+                    size[m] = sum(len(v) for c in M[m]["cells"].values() for v in c["connections"].values()) + \
+                        sum(len(q["bits"]) for q in M[m]["netnames"].values()) + sum(k * bits(t) for t, k in kids[m].items())
+                    if m != self.design and size[m] * min(n[m] - 1, 50) >= KEEP_BITS:
+                        E.often.add(m)
+                        size[m] = 0
+                return size[m]
+            bits(self.design)
+        return E.often
+
     def _flatten(self, H, unit_types, unread):
         """The design H as one module, by Yosys, and next to it the modules of the units: ({"modules"}, see loose_outputs). unread:
         instances that have to stay, [(module, cell)].
 
         A module of a unit is the same in every round, as long as the same units are in it: nothing outside has to do with it. So
-        it goes through Yosys once, and after that only has its ports there. In a chip, all but one or two of 100 MB are in them."""
+        it goes through Yosys once, and after that only has its ports there. In a chip, all but one or two of 100 MB are in them.
+
+        A large module that is in several places (_repeated) stays a module in the units as well. Otherwise a unit would have the same
+        netlist as often as it has the module: in OpenPiton, 32 copies of one memory were 88% of everything."""
         E = self._elaborate()
         flat = E.flat
+        opened, todo = {self.design}, [self.design]
+        while todo:                              # (what is opened above the units becomes part of the design)
+            new = {c["type"] for c in H[todo.pop()]["cells"].values() if c["type"] in H} - unit_types - opened
+            opened |= new
+            todo += new
+        unit_types = unit_types | self._repeated() - opened
         fj, tj, kj, ys = (os.path.join(self.dir, x) for x in ("flat.json", "top.json", "keep.il", "flat.ys"))
 
         def below(m):
