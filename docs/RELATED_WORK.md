@@ -36,12 +36,13 @@ here, and they cannot be compared directly with each other or with this reposito
    different workload. Only one design with one test driver can settle the order. The harness here has no
    DPI calls (`tools/gen_rocket.py`) and would do.
 
-4. **That gating does not help on Rocket is probably a limit of the gate, not of the design.**
-   `tools/nbagate.py` skips whole functions as Verilator emits them, and on Rocket only 1–9% of the
-   function runs change nothing. GSIM skips much smaller groups, 20 to 50 nodes at most, and reports that
-   this "significantly improves performance for all designs", Rocket among them. The `autosplit` branch
-   (not merged) follows the same idea from its own measurements: its `tools/regroup.py` cuts Verilator's
-   functions by activity before gating them.
+4. **That gating did not help on Rocket was a limit of the gate, not of the design.** `tools/nbagate.py` used to
+   skip whole functions as Verilator emits them, and on Rocket only 1–9% of the function runs changed nothing. GSIM
+   skips much smaller groups, 20 to 50 nodes at most, and reports that this "significantly improves performance for
+   all designs", Rocket among them. The same now holds here: `tools/regroup.py` cuts Verilator's functions into
+   groups of statements that have to run in the same cycles. With it, the automatic splits of Rocket run 1.78 times
+   (four cores) and 1.47 times (eight) as fast as the best Verilator, and one partition on one core 1.7 and 1.3
+   times as fast as Verilator with one thread.
 
 5. **A conservative protocol is a sound choice at this grain.** The well-known negative result (Soulé and
    Gupta, 1991) is about one logical process per logic element. Here a logical process is a compiled
@@ -54,13 +55,12 @@ here, and they cannot be compared directly with each other or with this reposito
    link, with rollback on a miss, was published for simulator–accelerator links in 2005. What is missing
    here is a result on two real machines; Metro-MPI and FireAxe have such results.
 
-7. **Most of the Earl Grey gain comes from skipping work, not from running in parallel.** On `base`, 2.40×
-   is about 2.1× (gated on one core against Verilator on one thread, 12.7k and 6.0k cycles/s) times 1.13×
-   (better scaling to 4 cores, 3.2× against Verilator's own 2.8×). This is an estimate: the one-core run
-   used cry3n, not x4cp, and another session. Verilator has gated its input logic since 5.050. If it gated
-   its clocked logic too, about 1.1× would remain on this design. That is a reason to measure the gate and
-   the runtime separately, and to offer the gate upstream (ROADMAP, phase 5). For regressions, which run
-   many simulations side by side, the gate is already the larger part of the result
+7. **Most of the Earl Grey gain comes from skipping work, not from running in parallel.** One gated partition on
+   one core is 6.8 to 9.1 times as fast as Verilator with one thread on the four busy workloads, and the four
+   partitions on four cores are 2.1 to 3.1 times as fast as that one. Verilator has gated its input logic since
+   5.050. If it gated its clocked logic as well, only the second factor would remain, and only as far as it exceeds
+   what Verilator's own threads give. That is a reason to offer the gate upstream (ROADMAP, phase 5). For
+   regressions, which run many simulations side by side, the gate is already the larger part of the result
    ([Throughput](#what-the-literature-says-about-our-claims)).
 
 The experiments that follow from this are in the ROADMAP, under
@@ -104,7 +104,7 @@ WSE-2 at up to 18.5× Verilator. FoldSim folds repeated instances onto one FPGA.
 | same-step channels stay in one process (`procmap`) | Lotus: "any two tasks that communicate with a same-cycle edge must be placed on the same FPGA" |
 | lookahead from a pipeline of registers | Lotus: coarsening and temporal unrolling, found by its compiler. Here the spec declares it |
 
-P²SIM is closest to the automatic partitioner on the `autosplit` branch. The differences: P²SIM partitions
+P²SIM is closest to the automatic partitioner here (`tools/autosplit.py`). The differences: P²SIM partitions
 a graph whose weights come from co-activity signatures, while `autosplit` searches by replaying the
 asynchronous runtime on a trace. P²SIM's units are blocks of logic, while `autosplit` starts from module
 instances. P²SIM profiles the first 2% of the cycles, which on Earl Grey would be mostly boot.
@@ -138,13 +138,12 @@ instances. P²SIM profiles the first 2% of the cycles, which on Earl Grey would 
   Verilator's models as 76% front-end bound (47.6% for its own). Cutting and gating a model both relieve
   the instruction cache, and every result here comes from one CPU with 6 MiB of L3. A CPU with larger
   caches could change the ratios.
-- **Throughput.** Regressions run many independent simulations side by side, and there the best use of four
-  cores is not a split. Measured on 2026-12-21 on Earl Grey `base` (cycles 150k–300k, two runs each): four
-  Verilators with one thread each reach 22.0–22.6k cycles/s together, and four copies of the gated split
-  cry3n on one core each reach 47.2k. One x4cp on all four cores gives 40.8k (cycles 150k–400k, another
-  session). Gating alone therefore doubles the throughput (2.1×), and the split pays when a single long
-  run has to finish sooner. Sharing the cache costs about 7% per copy here, far less than in Dedup's
-  experiment, which used 48 cores.
+- **Throughput.** Regressions run many independent simulations side by side, and there a split is not always the
+  best use of four cores. Four copies of one gated partition, one per core, simulate 1.5 times as many cycles per
+  second together as the split on Earl Grey and the C910, and 0.83 to 0.92 times as many on Rocket with eight
+  cores, BlackParrot and `mdsoc_4x2` ([PARTITIONING.md](PARTITIONING.md#one-long-run-or-many-short-ones)). Four
+  gated copies are 1.3 to 8.4 times as fast as four copies of Verilator with one thread. Sharing the cache costs
+  about 6% per copy here, far less than in Dedup's experiment, which used 48 cores.
 - **Scale.** On Parendi's x64 machines, hiding the cost of a barrier takes "hundreds of thousands of
   instructions per thread". `mdsoc_4x2` scales 4.4× from 1 to 4 threads here at only about 2,800 TSC
   cycles per simulated cycle, without a barrier. That suggests that this runtime can use finer partitions
@@ -152,8 +151,9 @@ instances. P²SIM profiles the first 2% of the cycles, which on Earl Grey would 
 - **Load balance after gating.** Lotus reports the effect seen here: skipping inactive work cut the
   instructions 3.3× on its multicore benchmark but gave only 2.3× in speed, because idle time grew to 60%,
   "primarily due to load imbalance". P²SIM gains 20–30% from balancing by activity.
-- **Designs.** The real designs here are two SoCs. RTLMeter is the benchmark suite of Verilator's own
-  developers, and results on it would be easier to compare. The `autosplit` branch has begun to use it.
+- **Designs.** RTLMeter is the benchmark suite of Verilator's own developers. Five of the designs here come
+  from it, with its programs: C906, C910, EH1, OpenPiton and Vortex. They run in this repository's own test
+  bench, though, so their speeds cannot be set against results published for RTLMeter.
 
 ## Protocols: what changed since the 1990s
 

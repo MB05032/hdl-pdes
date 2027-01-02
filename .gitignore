@@ -6,3 +6,4 @@ designs/netlists/*.json
 designs/netlists/*.log
 designs/netlists/*
 !designs/netlists/.gitkeep
+designs/third_party/rtlmeter/

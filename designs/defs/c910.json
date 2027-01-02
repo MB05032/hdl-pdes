@@ -1,0 +1,5 @@
+{
+ "sources": ["build/rtlmeter/c910/c910.v", "build/rtlmeter/c910/c910_core.v"],
+ "clocks": ["clk"],
+ "reset": ["rst_b", 0]
+}

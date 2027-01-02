@@ -1,0 +1,1 @@
+{"sources": ["designs/rtl/mesh16.v"], "clocks": ["clk"], "reset": ["rst", 1]}

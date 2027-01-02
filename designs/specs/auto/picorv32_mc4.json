@@ -1,0 +1,22 @@
+{
+ "units": {
+  "core[0].cpu.cpu": 0,
+  "core[1].cpu.cpu": 1,
+  "core[2].cpu.cpu": 2,
+  "core[3].cpu.cpu": 3
+ },
+ "from": "tools/autosplit.py, workload w",
+ "rates": "picorv32_mc4_rates.json.gz",
+ "glue": {
+  "@": 3,
+  "last_store[0]": 0,
+  "last_store[1]": 1,
+  "last_store[2]": 2
+ },
+ "ungated": [
+  0,
+  1,
+  2,
+  3
+ ]
+}

@@ -1,0 +1,34 @@
+{
+ "units": {
+  "die0.core[0].cpu": 0,
+  "die0.core[1].cpu": 0,
+  "die1.core[0].cpu": 1,
+  "die1.core[1].cpu": 1,
+  "die2.core[0].cpu": 2,
+  "die2.core[1].cpu": 2,
+  "die3.core[0].cpu": 3,
+  "die3.core[1].cpu": 3,
+  "link0to1": 0,
+  "link1to2": 1,
+  "link2to3": 2,
+  "link3to0": 3
+ },
+ "from": "tools/autosplit.py, workload w",
+ "rates": "mdsoc_4x2_rates.json.gz",
+ "glue": {
+  "@die0": 3,
+  "@die1": 0,
+  "@die2": 1,
+  "@die3": 2,
+  "die0.rr": 0,
+  "die1.rr": 1,
+  "die2.rr": 2,
+  "die3.rr": 3
+ },
+ "ungated": [
+  0,
+  1,
+  2,
+  3
+ ]
+}

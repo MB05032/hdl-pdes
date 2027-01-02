@@ -1,0 +1,1 @@
+{"sources": ["designs/rtl/corner.v"], "clocks": ["clk"], "reset": ["rst", 1]}

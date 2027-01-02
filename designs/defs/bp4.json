@@ -1,0 +1,5 @@
+{
+ "sources": ["build/rtlmeter/bp4/bp4.v", "build/rtlmeter/bp4/bp4_core.v"],
+ "clocks": ["clk"],
+ "reset": ["rst_n", 0]
+}

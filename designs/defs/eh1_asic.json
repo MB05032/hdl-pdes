@@ -1,0 +1,1 @@
+{"sources": ["build/rtlmeter/eh1_asic/eh1_asic.v", "build/rtlmeter/eh1_asic/eh1_asic_core.v"], "clocks": ["clk"], "reset": ["rst_n", 0]}

@@ -1,0 +1,1 @@
+{"sources": ["designs/rtl/loops.v"], "clocks": ["clk"], "reset": ["rst", 1]}

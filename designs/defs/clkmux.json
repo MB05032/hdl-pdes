@@ -1,0 +1,1 @@
+{"sources": ["designs/rtl/clkmux.v"], "clocks": ["clk"], "reset": ["rst", 1]}

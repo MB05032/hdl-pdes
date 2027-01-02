@@ -1,0 +1,1 @@
+{"sources": ["build/rtlmeter/vortex4/vortex4.v", "build/rtlmeter/vortex4/vortex4_core.v"], "clocks": ["clk"], "reset": ["rst_n", 0]}

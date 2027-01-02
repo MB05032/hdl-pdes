@@ -1,0 +1,1 @@
+{"sources": ["designs/rtl/latein.v"], "clocks": ["clk", "clkb"], "reset": ["rst", 1]}

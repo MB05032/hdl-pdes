@@ -1,0 +1,1 @@
+{"sources": ["designs/rtl/softrst.v"], "clocks": ["clk"], "reset": ["rst", 1]}

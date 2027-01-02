@@ -1,0 +1,25 @@
+{
+ "units": {
+  "die0.core[0].cpu.cpu": 0,
+  "die0.core[1].cpu.cpu": 1,
+  "die1.core[0].cpu.cpu": 2,
+  "die1.core[1].cpu.cpu": 3,
+  "die2.core[0].cpu.cpu": 4,
+  "die2.core[1].cpu.cpu": 5,
+  "die3.core[0].cpu.cpu": 6,
+  "die3.core[1].cpu.cpu": 7,
+  "link0to1": 8,
+  "link1to2": 9,
+  "link2to3": 10,
+  "link3to0": 11,
+  "u_aon": 12,
+  "u_clkmgr": 13,
+  "u_ctl": 14,
+  "u_mux": 15,
+  "u_rmux": 16,
+  "u_xp0": 17,
+  "u_xp1": 18,
+  "u_xp2": 19,
+  "u_xp3": 20
+ }
+}

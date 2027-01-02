@@ -1,0 +1,1 @@
+{"sources": ["build/rtlmeter/piton4/piton4.v", "build/rtlmeter/piton4/piton4_core.v"], "clocks": ["clk", "clk_io"], "reset": ["rst_n", 0]}

@@ -41,6 +41,9 @@ python3 experiments/time_warp/bench.py earlgrey      # about an hour, alone on t
 python3 experiments/time_warp/tables.py
 ```
 
+The generator uses internals of `tools/gsplit.py` as they are at commit 6670521. The automatic partitioner has changed them since, and the
+prototype was not moved along: check that commit out to run it (`git worktree add ../tw 6670521`).
+
 The designs come from the main README (*OpenTitan Earl Grey*, *Rocket Chip*). `bench.py` needs unprivileged user namespaces, `ip`
 and `tc`.
 
